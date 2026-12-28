@@ -76,6 +76,7 @@ pub struct ClientOptions {
     pub timeout_ms: i64 = 5_000i64
     pub max_response_bytes: u64 = 4_194_304u64
     pub max_redirects: u64 = 5u64
+    pub follow_redirects: bool = true
     pub headers: Vec<HttpHeader> = []
 }
 
@@ -85,6 +86,8 @@ pub struct ClientResponse {
     pub status_text: str = ""
     pub headers: Vec<HttpHeader> = []
     pub body: str = ""
+    pub final_url: str = ""
+    pub redirects_followed: u64 = 0u64
 }
 
 @derive(Copy, Eq, Show)

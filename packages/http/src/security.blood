@@ -9,6 +9,7 @@ pub struct ParsedClientUrl {
     pub scheme: str = "http"
     pub host: str = ""
     pub ip_v4: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0u32 }
+    pub resolved_v4: Vec<std.sys.Ipv4Addr> = []
     pub port: u16 = 80u16
     pub path: str = "/"
     pub host_header: str = ""
@@ -520,10 +521,12 @@ priv fn finish_parsed_client_url(
         url[auth_end..bs.len].clone()
     }
     let host_header = format_host_header(host_lower, port, default_port)
+    let resolved_v4: Vec<std.sys.Ipv4Addr> = if ip.addr != 0u32 { [ip] } else { [] }
     ParsedClientUrl {
         scheme: scheme.clone(),
         host: host_lower,
         ip_v4: ip,
+        resolved_v4: resolved_v4,
         port: port,
         path: path,
         host_header: host_header,
@@ -553,39 +556,6 @@ pub fn parse_client_url_parts(url: str, allow_loopback: bool) -> Result<ParsedCl
     .Ok(finish_parsed_client_url(url, bs, scheme, default_port, slash_pos, hs, he, port, ip))
 }
 
-priv fn check_resolved_ip_str(ip_str: str, allow_loopback: bool) -> Result<Option<std.sys.Ipv4Addr>, str> {
-    if parse_ipv4_strict(ip_str) is .Some(v4) {
-        if is_ipv4_loopback(v4) {
-            if allow_loopback { return .Ok(.Some(v4)) }
-            return .Err("DNS resolved to loopback IPv4; blocked by SSRF policy")
-        }
-        if is_ipv4_private_or_reserved(v4) {
-            return .Err("DNS resolved to private, link-local, or reserved IPv4; blocked by SSRF policy")
-        }
-        return .Ok(.Some(v4))
-    }
-    let low = ascii_lower_str(ip_str.trim())
-    if low == "::1" || low == "0:0:0:0:0:0:0:1" {
-        if !allow_loopback {
-            return .Err("DNS resolved to loopback IPv6; blocked by SSRF policy")
-        }
-        return .Ok(.None)
-    }
-    if low == "::"
-        || low.starts_with("::ffff:")
-        || low.starts_with("fe8")
-        || low.starts_with("fe9")
-        || low.starts_with("fea")
-        || low.starts_with("feb")
-        || low.starts_with("fc")
-        || low.starts_with("fd")
-        || low.starts_with("ff")
-    {
-        return .Err("DNS resolved to private/link-local/reserved IPv6; blocked by SSRF policy")
-    }
-    .Ok(.None)
-}
-
 /// Resolves DNS hostnames and validates EVERY resolved IP against the SSRF guard BEFORE connecting.
 pub fn resolve_and_validate_client_url(
     url: str,
@@ -593,6 +563,9 @@ pub fn resolve_and_validate_client_url(
 ) -> Result<ParsedClientUrl, str> needs { std.sys.Dns } {
     let parsed = parse_client_url_parts(url, allow_loopback)?
     if parsed.ip_v4.addr != 0u32 {
+        if parsed.resolved_v4.is_empty() {
+            parsed.resolved_v4.push(parsed.ip_v4)
+        }
         return .Ok(parsed)
     }
     let resolved = match try std.sys.Dns.resolve(parsed.host) {
@@ -602,16 +575,17 @@ pub fn resolve_and_validate_client_url(
     if resolved.is_empty() {
         return .Err("DNS resolution returned no addresses")
     }
-    let chosen: Option<std.sys.Ipv4Addr> = .None
+    let v4_addrs: Vec<std.sys.Ipv4Addr> = []
     for ip_str in resolved {
-        if check_resolved_ip_str(ip_str, allow_loopback)? is .Some(v4) {
-            if chosen.is_none() { chosen = .Some(v4) }
+        if validate_resolved_ip_str(ip_str, allow_loopback)? is .Some(v4) {
+            v4_addrs.push(v4)
         }
     }
-    let .Some(safe_ip) = chosen else {
+    if v4_addrs.is_empty() {
         return .Err("DNS resolution returned no safe IPv4 address")
     }
-    parsed.ip_v4 = safe_ip
+    parsed.ip_v4 = v4_addrs[0u64]
+    parsed.resolved_v4 = v4_addrs
     .Ok(parsed)
 }
 

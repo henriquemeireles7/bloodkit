@@ -122,13 +122,170 @@ test "redirect resolver and live loopback HTTP redirect chain + SSRF redirect-ho
 
             // 2) Safe redirect hop followed to /target (consumes 2 server requests)
             let r_ok = http_get_safe("http://127.0.0.1:${port}/redir-ok", opts.clone())
-            assert r_ok is .Ok(ro) && ro.status == 200u16 && ro.body == "reached:/target"
+            assert r_ok is .Ok(ro)
+                && ro.status == 200u16
+                && ro.body == "reached:/target"
+                && ro.final_url == "http://127.0.0.1:${port}/target"
+                && ro.redirects_followed == 1u64
 
             // 3) Redirect hop to AWS metadata IP MUST fail closed before connecting! (consumes 1 server request)
             let r_ssrf = http_get_safe("http://127.0.0.1:${port}/redir-ssrf", opts)
             assert r_ssrf is .Err(_)
 
             let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "validate_resolved_ip_str: strict IPv4 and full 8-hextet IPv6 SSRF fence" {
+    // Valid public IPv4
+    let pub_v4 = validate_resolved_ip_str("93.184.216.34", false)
+    assert pub_v4 is .Ok(.Some(v4)) && v4.addr == 0x5db8_d822u32
+
+    // Valid public IPv6
+    assert validate_resolved_ip_str("2606:2800:220:1:248:1893:25c8:1946", false) is .Ok(.None)
+    assert validate_resolved_ip_str("2001:4860:4860::8888", false) is .Ok(.None)
+
+    // Loopback IPv4 gated by allow_loopback
+    assert validate_resolved_ip_str("127.0.0.1", false) is .Err(_)
+    assert validate_resolved_ip_str("127.0.0.1", true) is .Ok(.Some(lo4)) && lo4.addr == 0x7f00_0001u32
+
+    // Loopback IPv6 (compressed, expanded, leading-zero) gated by allow_loopback
+    let lo_v6s: Vec<str> = ["::1", "0:0:0:0:0:0:0:1", "0000::1", "0000:0000:0000:0000:0000:0000:0000:0001"]
+    for ip in lo_v6s {
+        assert validate_resolved_ip_str(ip, false) is .Err(_)
+        assert validate_resolved_ip_str(ip, true) is .Ok(.None)
+    }
+
+    // All private, link-local, CGNAT, doc, bench, multicast, reserved IPv4 blocked even when allow_loopback=true
+    let blocked_v4s: Vec<str> = [
+        "0.0.0.0",
+        "10.0.0.1",
+        "100.64.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.0.0.1",
+        "192.0.2.1",
+        "192.88.99.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "240.0.0.1",
+        "255.255.255.255",
+    ]
+    for ip in blocked_v4s {
+        assert validate_resolved_ip_str(ip, false) is .Err(_)
+        assert validate_resolved_ip_str(ip, true) is .Err(_)
+    }
+
+    // Expanded, obfuscated, embedded, NAT64, Teredo, 6to4, ULA, multicast, doc, zone-ID, and malformed IPv6
+    let blocked_v6_and_bad: Vec<str> = [
+        "::",
+        "0:0:0:0:0:0:0:0",
+        "0:0:0:0:0:ffff:127.0.0.1",
+        "0:0:0:0:0:FFFF:169.254.169.254",
+        "::ffff:169.254.169.254",
+        "::FFFF:127.0.0.1",
+        "::ffff:7f00:1",
+        "0:0:0:0:0:ffff:a9fe:a9fe",
+        "::127.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "64:ff9b::10.0.0.1",
+        "0064:ff9b:0:0:0:0:a9fe:a9fe",
+        "2002:7f00:0001::",
+        "2001:0000::1",
+        "2001:db8::1",
+        "2001:DB8::1",
+        "fe80::1",
+        "FE80::1",
+        "fe80::1%eth0",
+        "fec0::1",
+        "0100::1",
+        "fc00::1",
+        "fd12::1",
+        "ff02::1",
+        "not-an-ip",
+        "",
+        ":::",
+        "1::2::3",
+        "00001::1",
+        "[::1]",
+        "2606:2800:220:1:248:1893:25c8:1946%eth0",
+    ]
+    for ip in blocked_v6_and_bad {
+        assert validate_resolved_ip_str(ip, false) is .Err(_)
+        assert validate_resolved_ip_str(ip, true) is .Err(_)
+    }
+}
+
+test "follow_redirects false returns 302 with Location, final_url, and redirects_followed == 0, plus IPv4 failover" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port }
+
+        scope {
+            let srv = fork {
+                let _ = provide { std.sys.Poll.Live } { serve_loop(listener, cfg, 3u64, redirect_test_handler) }
+            }
+
+            // 1) follow_redirects: false returns 302 directly without following
+            let no_redir_opts = ClientOptions { allow_loopback: true, follow_redirects: false }
+            let url1 = "http://127.0.0.1:${port}/redir-ok"
+            let r_no = http_get_safe(url1, no_redir_opts)
+            assert r_no is .Ok(rn)
+                && rn.status == 302u16
+                && response_header(rn, "location") == "/target"
+                && rn.final_url == url1
+                && rn.redirects_followed == 0u64
+
+            // 2) follow_redirects: true follows 302 -> 200 and records final_url + redirects_followed == 1
+            let redir_opts = ClientOptions { allow_loopback: true, follow_redirects: true }
+            let r_yes = http_get_safe(url1, redir_opts)
+            assert r_yes is .Ok(ry)
+                && ry.status == 200u16
+                && ry.body == "reached:/target"
+                && ry.final_url == "http://127.0.0.1:${port}/target"
+                && ry.redirects_followed == 1u64
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+
+        // 3) connect_tcp_v4_any fails over from unreachable IPv4 (127.0.0.2) to live IPv4 (127.0.0.1)
+        let (listener2, port2) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener2)
+        let cfg2 = ServerConfig { bind_host: "127.0.0.1", port: port2 }
+        scope {
+            let srv2 = fork {
+                let _ = provide { std.sys.Poll.Live } { serve_loop(listener2, cfg2, 1u64, redirect_test_handler) }
+            }
+            let failover_parsed = ParsedClientUrl {
+                scheme: "http",
+                host: "127.0.0.1",
+                ip_v4: std.sys.Ipv4Addr { addr: 0x7f00_0002u32 },
+                resolved_v4: [
+                    std.sys.Ipv4Addr { addr: 0x7f00_0002u32 },
+                    std.sys.Ipv4Addr { addr: 0x7f00_0001u32 },
+                ],
+                port: port2,
+                path: "/failover-ok",
+                host_header: "127.0.0.1:${port2}",
+            }
+            let failover_ok = match build_client_get_wire(failover_parsed, ClientOptions { allow_loopback: true }) {
+                .Ok(wire) => match move exchange_http_once(failover_parsed, wire, 3_000i64, 4096u64) {
+                    .Ok(raw) => match parse_client_response_bytes(raw.view_of(), 4096u64) {
+                        .Ok(pr) => pr.status == 200u16 && pr.body == "reached:/failover-ok"
+                        .Err(_) => false
+                    }
+                    .Err(_) => false
+                }
+                .Err(_) => false
+            }
+            assert failover_ok
+
+            let _ = std.tasks.Task.join(move srv2)
         }
     }
 }

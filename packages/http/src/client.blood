@@ -449,6 +449,38 @@ priv fn connect_tcp_v4(
     }
 }
 
+priv fn connect_tcp_v4_any(
+    parsed: ParsedClientUrl,
+    timeout_ms: i64,
+) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Clock } {
+    if parsed.resolved_v4.is_empty() {
+        return connect_tcp_v4(parsed.ip_v4, parsed.port, timeout_ms)
+    }
+    let deadline_ms = now_ms() + timeout_ms
+    let count = parsed.resolved_v4.len()
+    let idx: u64 = 0u64
+    let last_err = "TCP connect failed"
+    while idx < count {
+        let rem_ms = deadline_ms - now_ms()
+        if rem_ms <= 0i64 {
+            return .Err("TCP connect timed out")
+        }
+        let left = (count - idx).to_i64()
+        let attempt_ms = if left > 1i64 {
+            let share = rem_ms / left
+            if share < 250i64 { rem_ms } else { share }
+        } else {
+            rem_ms
+        }
+        match move connect_tcp_v4(parsed.resolved_v4[idx], parsed.port, attempt_ms) {
+            .Ok(fd) => return .Ok(move fd)
+            .Err(e) => { last_err = e }
+        }
+        idx += 1u64
+    }
+    .Err(last_err)
+}
+
 priv fn exchange_https_once(
     parsed: ParsedClientUrl,
     wire: str,
@@ -460,7 +492,7 @@ priv fn exchange_https_once(
         .Err(_) => return .Err("failed loading system TLS root certificates")
     }
     let seed = random_seed_32()?
-    let fd = connect_tcp_v4(parsed.ip_v4, parsed.port, timeout_ms)?
+    let fd = connect_tcp_v4_any(parsed, timeout_ms)?
     let _nb = try std.sys.Net.set_nonblocking(fd, true)
     let cfg = tls.ClientConfig {
         server_name: make_tls_server_name(parsed.host),
@@ -483,7 +515,7 @@ priv fn exchange_http_once(
     timeout_ms: i64,
     cap: u64,
 ) -> Result<std.bytes.Bytes, str> needs { std.sys.Net, std.sys.Clock } {
-    let fd = connect_tcp_v4(parsed.ip_v4, parsed.port, timeout_ms)?
+    let fd = connect_tcp_v4_any(parsed, timeout_ms)?
     defer std.sys.Net.close_quiet(move fd)
     let wire_bs: [u8] = wire
     let send_ok = try {
@@ -529,8 +561,10 @@ pub fn http_request_safe(
             exchange_http_once(parsed, wire, timeout_ms, cap)?
         }
         let resp = parse_client_response_bytes(raw_buf.view_of(), cap)?
+        resp.final_url = cur_url.clone()
+        resp.redirects_followed = hops
         let loc = response_header(resp, "location")
-        if !is_redirect_status(resp.status) || loc.trim().is_empty() {
+        if !cur_opts.follow_redirects || !is_redirect_status(resp.status) || loc.trim().is_empty() {
             return .Ok(resp)
         }
         if hops >= cur_opts.max_redirects {
