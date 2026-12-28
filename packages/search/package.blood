@@ -6,6 +6,6 @@ Package {
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "bloodkit.sqlite", caps: [.Fs, .Clock, .Random, .Stdio] }
-        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", path: "lib", tag: "v0.11.0" }, caps: [] }
+        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", rev: "de86f58bc9ddb5c7aabb150ea0cfa61d598ea287", path: "lib" }, caps: [] }
     ]
 }

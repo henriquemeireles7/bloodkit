@@ -1,0 +1,61 @@
+namespace bloodkit.vault
+
+// Parity contract with the shared L0 clot.lib.redact (audit 2026-12-28, swap card cl-9a29,
+// upstream gap clot:cl-cfd1). Both must detect every shared secret kind; bloodkit.vault keeps
+// PII (email) and Luhn cards, which clot.lib.redact does not yet cover.
+
+priv fn shared_secret_corpus() -> Vec<str> {
+    let pk = "PRIVATE KEY"
+    let p_oa = "sk-proj-"
+    let p_gh = "ghp_"
+    let p_aws = "AKIA"
+    let p_slk = "xoxb-"
+    let p_str = "sk_live_"
+    let p_gg = "AIza"
+    [
+        "Authorization: Bearer abcDEF1234567890abcdef",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+        "x-api-key: abcd1234efgh5678ijkl",
+        "GET /v1?api_key=abcd1234efgh5678ijkl&x=1",
+        "key ${p_oa}abcdefghijklmnopqrstuvwxyz0123456789 end",
+        "${p_gh}abcdefghijklmnopqrstuvwxyz0123456789",
+        "${p_aws}IOSFODNN7EXAMPLE is an aws key id",
+        "${p_slk}1234567890-abcdefghij",
+        "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        "-----BEGIN ${pk}-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END ${pk}-----",
+        "postgres://user:hunter2@db.example.com/app",
+        "${p_str}abcdefghijklmnopqrstuvwx",
+        "${p_gg}SyA-abcdefghijklmnopqrstuvwxyz12345",
+    ]
+}
+
+priv fn clean_corpus() -> Vec<str> {
+    ["plain text with no secrets at all", "ts 1700000000000 is epoch ms"]
+}
+
+// Kinds only bloodkit.vault covers today (gap clot:cl-cfd1).
+priv fn vault_only_corpus() -> Vec<str> {
+    ["mail me at someone@example.com please", "card 4111 1111 1111 1111 exp"]
+}
+
+test "parity: vault and clot.lib.redact both detect and scrub every shared secret kind" {
+    for s in shared_secret_corpus() {
+        assert needs_redaction(s)
+        assert clot.lib.redact.has_secret(s)
+        assert redact_secrets(s) != s
+        assert clot.lib.redact.redact(s) != s
+    }
+    for s in clean_corpus() {
+        assert !needs_redaction(s)
+        assert !clot.lib.redact.has_secret(s)
+        assert redact_secrets(s) == s
+        assert clot.lib.redact.redact(s) == s
+    }
+}
+
+test "parity: vault keeps PII and card coverage the shared redactor lacks (clot:cl-cfd1)" {
+    for s in vault_only_corpus() {
+        assert needs_redaction(s)
+        assert redact_secrets(s) != s
+    }
+}

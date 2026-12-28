@@ -55,10 +55,18 @@ priv fn contains_ascii_ci(bytes: [u8], limit: u64, needle: [u8]) -> bool {
     let end = std.num.min(bytes.len(), limit)
     if needle.is_empty() || needle.len() > end { return false }
     let max_start = end - needle.len()
+    let n0_lo = std.text.ascii_lower(needle[0u64])
+    let n0_hi = if n0_lo >= 97u8 && n0_lo <= 122u8 { n0_lo - 32u8 } else { n0_lo }
     let i: u64 = 0u64
     while i <= max_start {
-        if starts_with_ascii_ci(bytes, i, needle) { return true }
-        i += 1u64
+        let hit = if n0_lo == n0_hi {
+            std.bytes.find_byte(bytes, i, max_start + 1u64, n0_lo)
+        } else {
+            std.bytes.find_byte2(bytes, i, max_start + 1u64, n0_lo, n0_hi)
+        }
+        if hit > max_start { return false }
+        if starts_with_ascii_ci(bytes, hit, needle) { return true }
+        i = hit + 1u64
     }
     false
 }
@@ -85,22 +93,6 @@ priv fn filename_basename(path: str) -> str {
         start -= 1u64
     }
     path[start..end].clone()
-}
-
-priv fn filename_ext_lower(filename: str) -> str {
-    let base = filename_basename(filename)
-    let b: [u8] = base
-    let n = b.len()
-    if n == 0u64 { return "" }
-    let i = n
-    while i > 0u64 {
-        i -= 1u64
-        if b[i] == 46u8 {
-            if i == 0u64 || i + 1u64 >= n { return "" }
-            return std.text.ascii_lower_str(base[(i + 1u64)..n].clone())
-        }
-    }
-    ""
 }
 
 priv fn filename_stem(filename: str) -> str {
@@ -152,6 +144,7 @@ priv fn normalize_markdown_whitespace(raw: str) -> str {
 // ---------- Kind Detection ----------
 
 priv fn kind_from_mime(mime_hint: str) -> str {
+    if mime_hint.is_empty() { return "" }
     let raw = std.text.ascii_lower_str(mime_hint.trim())
     if raw.is_empty() { return "" }
     let rb: [u8] = raw
@@ -170,16 +163,61 @@ priv fn kind_from_mime(mime_hint: str) -> str {
     }
 }
 
+priv fn eq_slice_ascii_lower(b: [u8], s: u64, e: u64, lit: [u8]) -> bool {
+    if e - s != lit.len() { return false }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if std.text.ascii_lower(b[s + i]) != lit[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn match_ext_len3(b: [u8], s: u64, end: u64) -> str {
+    if eq_slice_ascii_lower(b, s, end, b"htm") { return "html" }
+    if eq_slice_ascii_lower(b, s, end, b"pdf") { return "pdf" }
+    if eq_slice_ascii_lower(b, s, end, b"xml") || eq_slice_ascii_lower(b, s, end, b"rss") || eq_slice_ascii_lower(b, s, end, b"svg") { return "xml" }
+    if eq_slice_ascii_lower(b, s, end, b"csv") { return "csv" }
+    if eq_slice_ascii_lower(b, s, end, b"mdx") { return "markdown" }
+    if eq_slice_ascii_lower(b, s, end, b"txt") || eq_slice_ascii_lower(b, s, end, b"log") { return "text" }
+    ""
+}
+
+priv fn match_ext_len4(b: [u8], s: u64, end: u64) -> str {
+    if eq_slice_ascii_lower(b, s, end, b"html") { return "html" }
+    if eq_slice_ascii_lower(b, s, end, b"xlsx") { return "xlsx" }
+    if eq_slice_ascii_lower(b, s, end, b"toml") { return "toml" }
+    if eq_slice_ascii_lower(b, s, end, b"atom") { return "xml" }
+    if eq_slice_ascii_lower(b, s, end, b"text") { return "text" }
+    ""
+}
+
+priv fn find_ext_bounds(b: [u8]) -> (u64, u64) {
+    let end = b.len()
+    while end > 0u64 && (b[end - 1u64] == 47u8 || b[end - 1u64] == 92u8) { end -= 1u64 }
+    let i = end
+    while i > 0u64 {
+        i -= 1u64
+        let c = b[i]
+        if c == 47u8 || c == 92u8 { return (0u64, 0u64) }
+        if c == 46u8 {
+            if i == 0u64 || b[i - 1u64] == 47u8 || b[i - 1u64] == 92u8 || i + 1u64 >= end { return (0u64, 0u64) }
+            return (i + 1u64, end)
+        }
+    }
+    (0u64, 0u64)
+}
+
 priv fn kind_from_ext(filename: str) -> str {
-    match filename_ext_lower(filename) {
-        "html" | "htm" | "xhtml" => "html"
-        "pdf" => "pdf"
-        "xml" | "rss" | "atom" | "svg" => "xml"
-        "xlsx" => "xlsx"
-        "csv" => "csv"
-        "toml" => "toml"
-        "md" | "markdown" | "mdx" => "markdown"
-        "txt" | "text" | "log" => "text"
+    let b: [u8] = filename
+    let (s, end) = find_ext_bounds(b)
+    if s >= end { return "" }
+    match end - s {
+        2u64 => if eq_slice_ascii_lower(b, s, end, b"md") { "markdown" } else { "" }
+        3u64 => match_ext_len3(b, s, end)
+        4u64 => match_ext_len4(b, s, end)
+        5u64 => if eq_slice_ascii_lower(b, s, end, b"xhtml") { "html" } else { "" }
+        8u64 => if eq_slice_ascii_lower(b, s, end, b"markdown") { "markdown" } else { "" }
         _ => ""
     }
 }
@@ -196,14 +234,28 @@ priv fn sniff_text_markup(bytes: [u8]) -> str {
     ""
 }
 
+priv fn has_html_tag_in_head(bytes: [u8], limit: u64) -> bool {
+    let end = std.num.min(bytes.len(), limit)
+    let i: u64 = 0u64
+    while i < end {
+        let lt = std.bytes.find_byte(bytes, i, end, 60u8)
+        if lt >= end { return false }
+        if starts_with_ascii_ci(bytes, lt, b"<body")
+            || starts_with_ascii_ci(bytes, lt, b"<head")
+            || starts_with_ascii_ci(bytes, lt, b"<article")
+            || starts_with_ascii_ci(bytes, lt, b"<div")
+        {
+            return true
+        }
+        i = lt + 1u64
+    }
+    false
+}
+
 priv fn sniff_body_fallback(bytes: [u8]) -> str {
     let start = skip_bom_and_ws(bytes)
     if start >= bytes.len() { return "text" }
-    if contains_ascii_ci(bytes, 4096u64, b"<body")
-        || contains_ascii_ci(bytes, 4096u64, b"<head")
-        || contains_ascii_ci(bytes, 4096u64, b"<article")
-        || contains_ascii_ci(bytes, 4096u64, b"<div")
-    {
+    if has_html_tag_in_head(bytes, 4096u64) {
         return "html"
     }
     if bytes[start] == 60u8 {
@@ -235,12 +287,12 @@ pub fn detect_kind(bytes: [u8], filename: str, mime_hint: str) -> str {
     let markup = sniff_text_markup(bytes)
     if markup == "html" { return "html" }
     let from_mime = kind_from_mime(mime_hint)
-    let from_ext = kind_from_ext(filename)
     if markup == "xml" {
-        if from_mime == "html" || from_ext == "html" { return "html" }
+        if from_mime == "html" || kind_from_ext(filename) == "html" { return "html" }
         return "xml"
     }
     if !from_mime.is_empty() { return from_mime }
+    let from_ext = kind_from_ext(filename)
     if !from_ext.is_empty() { return from_ext }
     sniff_body_fallback(bytes)
 }

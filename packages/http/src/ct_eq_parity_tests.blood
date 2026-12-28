@@ -1,0 +1,45 @@
+namespace bloodkit.http
+
+// Parity contract (cl-e909): local constant_time_eq and shared clot.lib.authcrypto.ct_eq must agree,
+// so the swap is a one-line change once the shared one is zero-copy.
+
+priv fn shared_ct_eq(a: str, b: str) -> bool {
+    clot.lib.authcrypto.ct_eq(a, b)
+}
+
+priv fn ct_corpus() -> Vec<(str, str)> {
+    [
+        ("", ""), ("a", ""), ("", "a"), ("token", "token"), ("token", "tokeN"), ("token", "token "),
+        ("Bearer abc", "Bearer abc"), ("ñ", "ñ"), ("ñ", "n"), ("a\0b", "a\0b"), ("a\0b", "a\0c"),
+    ]
+}
+
+test "parity: constant_time_eq shared clot.lib.authcrypto matches the local zero-copy path" {
+    for (a, b) in ct_corpus() {
+        assert constant_time_eq(a, b) == shared_ct_eq(a, b)
+        assert constant_time_eq(a, b) == (a == b)
+    }
+}
+
+priv fn bench_ct_report() -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let a = "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let b = "Bearer 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeF"
+    let rounds: u64 = 200_000u64
+    let hits: u64 = 0u64
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < rounds { if shared_ct_eq(a, b) { hits += 1u64 }; i += 1u64 }
+    let shared_ns_tmp = std.sys.Clock.now() - t0
+    let t1 = std.sys.Clock.now()
+    i = 0u64
+    while i < rounds { if constant_time_eq(a, b) { hits += 1u64 }; i += 1u64 }
+    let local_ns = std.sys.Clock.now() - t1
+    std.sys.Stdio.eprintln("BENCH constant_time_eq calls=${rounds} local_ns=${local_ns} shared_ns=${shared_ns_tmp}")
+    hits == 0u64
+}
+
+test "bench: constant_time_eq local vs shared" {
+    provide { std.sys.Host } {
+        assert bench_ct_report()
+    }
+}

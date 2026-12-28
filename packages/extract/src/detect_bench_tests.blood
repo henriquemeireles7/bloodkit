@@ -1,0 +1,44 @@
+namespace bloodkit.extract
+
+// Speed lane for clot.lib pin bumps (cl-6a8f): detect_kind runs clot.lib.filetype.detect on every
+// upload before extraction, so a pin bump must not slow it down.
+
+priv fn detect_one_round() -> u64 {
+    let pdfs: u64 = 0u64
+    if detect_kind(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj << /Type /Catalog >> endobj", "upload.bin", "") == "pdf" { pdfs += 1u64 }
+    if detect_kind(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01", "upload.bin", "") == "pdf" { pdfs += 1u64 }
+    if detect_kind(b"PK\x03\x04\x14\x00\x06\x00\x08\x00\x00\x00!\x00xl/workbook.xml", "upload.bin", "") == "pdf" { pdfs += 1u64 }
+    if detect_kind(b"<!doctype html><html><head><title>t</title></head><body>hi</body></html>", "upload.bin", "") == "pdf" { pdfs += 1u64 }
+    if detect_kind(b"plain text notes about bloodkit extract speed lane, nothing binary here", "upload.bin", "") == "pdf" { pdfs += 1u64 }
+    if detect_kind(b"<?xml version=\"1.0\"?><root><a>1</a></root>", "upload.bin", "") == "pdf" { pdfs += 1u64 }
+    pdfs
+}
+
+test "detect_kind corpus answers stay stable" {
+    assert detect_kind(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj << /Type /Catalog >> endobj", "a.pdf", "") == "pdf"
+    assert detect_kind(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01", "a.png", "") == "unknown"
+    assert detect_kind(b"PK\x03\x04\x14\x00\x06\x00\x08\x00\x00\x00!\x00xl/workbook.xml", "a.xlsx", "") == "xlsx"
+    assert detect_kind(b"<!doctype html><html><head><title>t</title></head><body>hi</body></html>", "a.html", "") == "html"
+    assert detect_kind(b"plain text notes about bloodkit extract speed lane, nothing binary here", "a.txt", "") == "text"
+    assert detect_kind(b"<?xml version=\"1.0\"?><root><a>1</a></root>", "a.xml", "") == "xml"
+}
+
+priv fn bench_detect_report() -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let rounds: u64 = 20_000u64
+    let pdfs: u64 = 0u64
+    let t0 = std.sys.Clock.now()
+    let r: u64 = 0u64
+    while r < rounds {
+        pdfs += detect_one_round()
+        r += 1u64
+    }
+    let dt = std.sys.Clock.now() - t0
+    std.sys.Stdio.eprintln("BENCH detect_kind calls=${rounds * 6u64} total_ns=${dt}")
+    pdfs == rounds
+}
+
+test "bench: detect_kind over magic-byte corpus" {
+    provide { std.sys.Host } {
+        assert bench_detect_report()
+    }
+}
