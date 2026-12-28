@@ -1,0 +1,296 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Security Guards: DNS-Rebinding Host Guard, CSRF Origin/Referer, SSRF Client
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct ParsedClientUrl {
+    pub scheme: str = "http"
+    pub host: str = ""
+    pub ip_v4: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0u32 }
+    pub port: u16 = 80u16
+    pub path: str = "/"
+    pub host_header: str = ""
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+priv fn bearer_matches(auth_header: str, expected: str) -> bool {
+    if expected.is_empty() { return false }
+    let trimmed = auth_header.trim()
+    if trimmed.len() < 7u64 { return false }
+    if ascii_lower_str(trimmed[0u64..7u64].clone()) != "bearer " { return false }
+    constant_time_eq(trimmed[7u64..trimmed.len()].trim(), expected)
+}
+
+priv fn collect_allowed_hosts(bind_host: str, extra_csv: str) -> Vec<str> {
+    let names: Vec<str> = ["127.0.0.1", "localhost", "[::1]"]
+    let b = ascii_lower_str(bind_host.trim())
+    if !b.is_empty() && b != "0.0.0.0" { names.push(b) }
+    for item in extra_csv.split(",") {
+        let t = ascii_lower_str(item.trim())
+        if !t.is_empty() { names.push(t) }
+    }
+    names
+}
+
+/// DNS-rebinding guard: rejects any Host header not matching loopback / configured hosts.
+pub fn is_allowed_host(host_header: str, port: u16, bind_host: str, extra_hosts_csv: str) -> bool {
+    let h = ascii_lower_str(host_header.trim())
+    if h.is_empty() || has_crlf_or_nul(h) || h.contains("@") || h.contains("/") { return false }
+    for allowed in collect_allowed_hosts(bind_host, extra_hosts_csv) {
+        if h == allowed || h == "${allowed}:${port}" { return true }
+    }
+    false
+}
+
+priv fn origin_authority_matches(origin_or_ref: str, cfg: ServerConfig) -> bool {
+    let s = ascii_lower_str(origin_or_ref.trim())
+    if has_crlf_or_nul(s) { return false }
+    let rest = if s.starts_with("http://") {
+        s[7u64..s.len()].clone()
+    } else if s.starts_with("https://") {
+        s[8u64..s.len()].clone()
+    } else {
+        return false
+    }
+    if rest.is_empty() { return false }
+    let slash_pos = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let authority = rest[0u64..slash_pos].trim()
+    if authority.is_empty() || authority.contains("@") { return false }
+    for allowed in collect_allowed_hosts(cfg.bind_host, cfg.extra_hosts) {
+        if authority == "${allowed}:${cfg.port}" { return true }
+        if cfg.port == 80u16 && authority == allowed { return true }
+    }
+    false
+}
+
+pub fn is_mutating_method(method: str) -> bool {
+    method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+}
+
+/// CSRF guard for mutating HTTP verbs using Bearer token, Sec-Fetch-Site, Origin & Referer.
+pub fn is_trusted_origin_or_referer(req: HttpRequest, cfg: ServerConfig) -> bool {
+    if !cfg.api_token.is_empty() && bearer_matches(req.auth_header, cfg.api_token) {
+        return true
+    }
+    if !is_allowed_host(req.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
+        return false
+    }
+    let fs = ascii_lower_str(req.fetch_site.trim())
+    if fs == "cross-site" || fs == "same-site" {
+        return false
+    }
+    if !req.origin.is_empty() {
+        return origin_authority_matches(req.origin, cfg)
+    }
+    if !req.referer.is_empty() {
+        return origin_authority_matches(req.referer, cfg)
+    }
+    if is_mutating_method(req.method) && cfg.require_origin_for_mutations {
+        return false
+    }
+    true
+}
+
+pub fn is_safe_request_path(path: str) -> bool {
+    if path.is_empty() || !path.starts_with("/") || has_crlf_or_nul(path) { return false }
+    if path.contains("\\") { return false }
+    for seg in path.split("/") {
+        if seg == ".." { return false }
+    }
+    true
+}
+
+pub fn check_request_security(req: HttpRequest, cfg: ServerConfig) -> Option<HttpResponse> {
+    if !is_safe_request_path(req.path) {
+        return .Some(error_response(400u16, "Unsafe request path"))
+    }
+    if !is_allowed_host(req.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
+        return .Some(error_response(403u16, "Forbidden: untrusted Host header"))
+    }
+    if is_mutating_method(req.method) && !is_trusted_origin_or_referer(req, cfg) {
+        return .Some(error_response(403u16, "Forbidden: untrusted Origin or Referer"))
+    }
+    if !req.origin.is_empty() && !is_trusted_origin_or_referer(req, cfg) {
+        return .Some(error_response(403u16, "Forbidden: cross-site Origin"))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Strict IPv4 Parsing & SSRF-Safe Client URL Validator
+// ---------------------------------------------------------------------------
+
+priv fn is_strict_decimal_octet(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 3u64 { return .None }
+    if s.len() > 1u64 && s.byte(0u64) == '0' { return .None }
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        i += 1u64
+    }
+    let v: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    match v {
+        .Some(n) => if n <= 255u64 { .Some(n.to_u32()) } else { .None }
+        .None => .None
+    }
+}
+
+/// Strictly parses canonical dotted-quad decimal IPv4 (rejects octal/hex/shorthand/decimal ints).
+pub fn parse_ipv4_strict(host: str) -> Option<std.sys.Ipv4Addr> {
+    let parts = host.split(".")
+    if parts.len() != 4u64 { return .None }
+    let acc = 0u32
+    for p in parts {
+        let .Some(oct) = is_strict_decimal_octet(p) else { return .None }
+        acc = (acc << 8u32) | oct
+    }
+    .Some(std.sys.Ipv4Addr { addr: acc })
+}
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1u64
+    }
+    !s.is_empty()
+}
+
+priv fn is_hex_or_dec_part(p: str) -> bool {
+    let j = 0u64
+    while j < p.len() {
+        let c = p.byte(j)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == 'x'
+        if !ok { return false }
+        j += 1u64
+    }
+    !p.is_empty()
+}
+
+priv fn has_suspicious_ip_parts(parts: [str]) -> bool {
+    let suspicious = parts.len() != 4u64
+    for p in parts {
+        if p.is_empty() { return true }
+        if !is_hex_or_dec_part(p) { return false }
+        if p.starts_with("0x") || (p.len() > 1u64 && p.byte(0u64) == '0') {
+            suspicious = true
+        }
+    }
+    suspicious
+}
+
+priv fn is_obfuscated_ip_host(host: str) -> bool {
+    if host.is_empty() || host.starts_with("0x") || host.starts_with("0X") { return true }
+    if is_all_ascii_digits(host) { return true }
+    let parts = host.split(".")
+    if parts.len() < 2u64 || parts.len() > 4u64 { return false }
+    has_suspicious_ip_parts(parts.view_of())
+}
+
+pub fn is_ipv4_loopback(ip: std.sys.Ipv4Addr) -> bool {
+    ((ip.addr >> 24u32) & 0xffu32) == 127u32
+}
+
+pub fn is_ipv4_private_or_reserved(ip: std.sys.Ipv4Addr) -> bool {
+    let a = (ip.addr >> 24u32) & 0xffu32
+    let b = (ip.addr >> 16u32) & 0xffu32
+    if a == 0u32 || a == 10u32 || a == 127u32 { return true }
+    if a == 169u32 && b == 254u32 { return true }
+    if a == 172u32 && b >= 16u32 && b <= 31u32 { return true }
+    if a == 192u32 && b == 168u32 { return true }
+    if a == 100u32 && b >= 64u32 && b <= 127u32 { return true }
+    if a >= 224u32 { return true }
+    false
+}
+
+priv fn split_host_and_port(authority: str, default_port: u16) -> Result<(str, u16), str> {
+    if authority.is_empty() || authority.contains("@") {
+        return .Err("URL authority must not be empty or contain '@' userinfo")
+    }
+    if authority.starts_with("[") || authority.contains("]") {
+        return .Err("IPv6 literals (including IPv4-mapped IPv6) are blocked by SSRF policy")
+    }
+    let colon_opt: Option<u64> = try { .Some(authority.find(":")?) } catch { std.NotFound { .. } => .None }
+    match colon_opt {
+        .None => .Ok((authority.clone(), default_port))
+        .Some(ci) => {
+            let host = authority[0u64..ci].clone()
+            let port_str = authority[(ci + 1u64)..authority.len()].clone()
+            if host.is_empty() || port_str.is_empty() || port_str.contains(":") {
+                return .Err("invalid host:port in URL")
+            }
+            let p_opt: Option<u64> = try { .Some(std.num.parse_u64(port_str)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+            match p_opt {
+                .Some(p) => if p >= 1u64 && p <= 65535u64 { .Ok((host, p.to_u16())) } else { .Err("port out of range") }
+                .None => .Err("invalid port number")
+            }
+        }
+    }
+}
+
+priv fn validate_ssrf_host(host_lower: str, allow_loopback: bool) -> Result<std.sys.Ipv4Addr, str> {
+    if host_lower.is_empty() || host_lower.contains(" ") || host_lower.contains("\\") {
+        return .Err("invalid URL host")
+    }
+    if is_obfuscated_ip_host(host_lower) {
+        return .Err("obfuscated decimal/octal/hex/shorthand IP blocked by SSRF policy")
+    }
+    if host_lower == "localhost" {
+        if allow_loopback { return .Ok(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }) }
+        return .Err("loopback host 'localhost' blocked by SSRF policy")
+    }
+    if host_lower.ends_with(".localhost") || host_lower.ends_with(".local") || host_lower.ends_with(".internal") {
+        return .Err("internal/local hostname blocked by SSRF policy")
+    }
+    if parse_ipv4_strict(host_lower) is .Some(ip) {
+        if is_ipv4_loopback(ip) {
+            if allow_loopback { return .Ok(ip) }
+            return .Err("loopback IPv4 blocked by SSRF policy")
+        }
+        if is_ipv4_private_or_reserved(ip) {
+            return .Err("private, link-local, or reserved IPv4 blocked by SSRF policy")
+        }
+        return .Ok(ip)
+    }
+    .Err("non-IPv4 hostname requires explicit DNS resolver; blocked by fail-closed SSRF policy")
+}
+
+/// Validates an outbound HTTP URL against SSRF, CRLF injection, `@` userinfo,
+/// obfuscated decimal/octal/hex IPs, IPv4-mapped IPv6, link-local, and private ranges.
+pub fn validate_client_url(url: str, allow_loopback: bool) -> Result<ParsedClientUrl, str> {
+    if url.is_empty() || has_crlf_or_nul(url) || url.contains(" ") || url.contains("\t") {
+        return .Err("URL contains whitespace, NUL, or CRLF")
+    }
+    let (scheme, default_port, rest) = if url.starts_with("http://") {
+        ("http", 80u16, url[7u64..url.len()].clone())
+    } else if url.starts_with("https://") {
+        ("https", 443u16, url[8u64..url.len()].clone())
+    } else {
+        return .Err("only http:// or https:// URLs are allowed")
+    }
+    let slash_pos = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let raw_auth = rest[0u64..slash_pos].clone()
+    let path = if slash_pos < rest.len() { rest[slash_pos..rest.len()].clone() } else { "/" }
+    if path.contains("#") || has_crlf_or_nul(path) {
+        return .Err("invalid request path in URL")
+    }
+    let (host_raw, port) = split_host_and_port(raw_auth, default_port)?
+    let host_lower = ascii_lower_str(host_raw)
+    let ip = validate_ssrf_host(host_lower, allow_loopback)?
+    let host_header = if port == default_port { host_lower.clone() } else { "${host_lower}:${port}" }
+    .Ok(ParsedClientUrl {
+        scheme: scheme,
+        host: host_lower,
+        ip_v4: ip,
+        port: port,
+        path: path,
+        host_header: host_header,
+    })
+}

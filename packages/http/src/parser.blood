@@ -1,0 +1,258 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Hardened HTTP/1.1 Request Parser (Smuggling, CRLF & Size-Bound Guards)
+// ---------------------------------------------------------------------------
+
+priv struct ParsedHead {
+    method: str = ""
+    path: str = ""
+    query: str = ""
+    version: str = "HTTP/1.1"
+    host: str = ""
+    origin: str = ""
+    referer: str = ""
+    fetch_site: str = ""
+    auth: str = ""
+    cookie: str = ""
+    content_type: str = ""
+    connection: str = ""
+    content_length: u64 = 0u64
+    has_content_length: bool = false
+    headers: Vec<HttpHeader> = []
+    seen_host: bool = false
+    seen_auth: bool = false
+    seen_origin: bool = false
+    seen_referer: bool = false
+    seen_fetch_site: bool = false
+    err: Option<ParseError> = .None
+}
+
+priv fn find_byte_range(raw: str, start: u64, end: u64, needle: u8) -> u64 {
+    let i = start
+    while i < end {
+        if raw.byte(i) == needle { return i }
+        i += 1u64
+    }
+    end
+}
+
+priv fn trim_bounds(raw: str, start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (raw.byte(s) == ' ' || raw.byte(s) == '\t') { s += 1u64 }
+    while e > s && (raw.byte(e - 1u64) == ' ' || raw.byte(e - 1u64) == '\t') { e -= 1u64 }
+    (s, e)
+}
+
+priv fn range_has_ctl(raw: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn range_is_upper_alpha(raw: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if len == 0u64 || len > 16u64 { return false }
+    let i = start
+    while i < end {
+        let b = raw.byte(i)
+        if b < 'A' || b > 'Z' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_cl_digits(raw_val: str, max_body_bytes: u64) -> Result<u64, ParseError> {
+    if raw_val.is_empty() { return .Err(.Smuggling) }
+    let i = 0u64
+    while i < raw_val.len() {
+        let b = raw_val.byte(i)
+        if b < '0' || b > '9' { return .Err(.Smuggling) }
+        i += 1u64
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(raw_val)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+    match parsed {
+        .Some(n) => if n > max_body_bytes { .Err(.PayloadTooLarge) } else { .Ok(n) }
+        .None => .Err(.Smuggling)
+    }
+}
+
+priv fn apply_single_header(mut h: ParsedHead, name: str, val: str, max_body_bytes: u64) {
+    if name == "transfer-encoding" { h.err = .Some(.Smuggling); return }
+    if name == "content-length" {
+        if h.has_content_length { h.err = .Some(.Smuggling); return }
+        h.has_content_length = true
+        match parse_cl_digits(val, max_body_bytes) {
+            .Ok(n) => { h.content_length = n }
+            .Err(e) => { h.err = .Some(e) }
+        }
+        return
+    }
+    if name == "host" {
+        if h.seen_host { h.err = .Some(.Smuggling); return }
+        h.seen_host = true
+        h.host = ascii_lower_str(val)
+        return
+    }
+    if name == "authorization" {
+        if h.seen_auth { h.err = .Some(.BadRequest); return }
+        h.seen_auth = true
+        h.auth = val.clone()
+        return
+    }
+    if name == "origin" {
+        if h.seen_origin { h.err = .Some(.BadRequest); return }
+        h.seen_origin = true
+        h.origin = ascii_lower_str(val)
+        return
+    }
+    if name == "referer" {
+        if h.seen_referer { h.err = .Some(.BadRequest); return }
+        h.seen_referer = true
+        h.referer = val.clone()
+        return
+    }
+    if name == "sec-fetch-site" {
+        if h.seen_fetch_site { h.err = .Some(.BadRequest); return }
+        h.seen_fetch_site = true
+        h.fetch_site = ascii_lower_str(val)
+        return
+    }
+    if name == "content-type" { h.content_type = val.clone(); return }
+    if name == "cookie" { h.cookie = val.clone(); return }
+    if name == "connection" { h.connection = ascii_lower_str(val) }
+}
+
+priv fn parse_header_line(mut h: ParsedHead, raw: str, start: u64, end: u64, max_body_bytes: u64) {
+    let colon = find_byte_range(raw, start, end, ':')
+    if colon <= start || colon >= end { h.err = .Some(.BadRequest); return }
+    let raw_name = raw[start..colon].clone()
+    if !is_valid_header_name(raw_name) { h.err = .Some(.HeaderInjection); return }
+    let vb = trim_bounds(raw, colon + 1u64, end)
+    let val = raw[vb.0..vb.1].clone()
+    if !is_valid_header_value(val) { h.err = .Some(.HeaderInjection); return }
+    let name = ascii_lower_str(raw_name)
+    apply_single_header(mut h, name.clone(), val.clone(), max_body_bytes)
+    h.headers.push(HttpHeader { name: name, value: val })
+}
+
+priv fn parse_request_line(mut h: ParsedHead, raw: str, start: u64, end: u64) {
+    let b = trim_bounds(raw, start, end)
+    if b.0 >= b.1 || range_has_ctl(raw, b.0, b.1) { h.err = .Some(.HeaderInjection); return }
+    let sp1 = find_byte_range(raw, b.0, b.1, ' ')
+    if sp1 >= b.1 || !range_is_upper_alpha(raw, b.0, sp1) { h.err = .Some(.BadRequest); return }
+    let sp2 = find_byte_range(raw, sp1 + 1u64, b.1, ' ')
+    if sp2 <= sp1 + 1u64 || sp2 >= b.1 || find_byte_range(raw, sp2 + 1u64, b.1, ' ') < b.1 {
+        h.err = .Some(.BadRequest)
+        return
+    }
+    if raw.byte(sp1 + 1u64) != '/' { h.err = .Some(.BadRequest); return }
+    let ver = raw[(sp2 + 1u64)..b.1].clone()
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" { h.err = .Some(.BadRequest); return }
+    let q_pos = find_byte_range(raw, sp1 + 1u64, sp2, '?')
+    let dec_path = url_decode(raw[(sp1 + 1u64)..q_pos].clone())
+    if range_has_ctl(dec_path, 0u64, dec_path.len()) { h.err = .Some(.HeaderInjection); return }
+    h.method = raw[b.0..sp1].clone()
+    h.path = dec_path
+    h.query = if q_pos < sp2 { raw[(q_pos + 1u64)..sp2].clone() } else { "" }
+    h.version = ver
+}
+
+priv fn parse_head_block(raw: str, head_end: u64, max_body_bytes: u64) -> ParsedHead {
+    let h = ParsedHead { headers: Vec.with_capacity<HttpHeader>(8u64) }
+    let pos = 0u64
+    let is_first = true
+    while pos < head_end {
+        let lf = find_byte_range(raw, pos, head_end, '\n')
+        if lf == pos || raw.byte(lf - 1u64) != '\r' {
+            if lf < head_end { h.err = .Some(.HeaderInjection); return h }
+        }
+        let clean_end = if lf > pos && raw.byte(lf - 1u64) == '\r' { lf - 1u64 } else { lf }
+        let next_pos = if lf < head_end { lf + 1u64 } else { head_end }
+        if is_first {
+            is_first = false
+            parse_request_line(mut h, raw, pos, clean_end)
+        } else if clean_end > pos {
+            parse_header_line(mut h, raw, pos, clean_end, max_body_bytes)
+        }
+        if h.err.is_some() { return h }
+        pos = next_pos
+    }
+    if is_first { h.err = .Some(.BadRequest) }
+    h
+}
+
+priv fn connection_wants_keep_alive(version: str, conn_hdr: str) -> bool {
+    if conn_hdr.contains("close") { return false }
+    if version == "HTTP/1.1" { return true }
+    conn_hdr.contains("keep-alive")
+}
+
+priv fn head_to_http_request(move h: ParsedHead, move body: str) -> HttpRequest {
+    let ka = connection_wants_keep_alive(h.version, h.connection)
+    HttpRequest {
+        method: h.method,
+        path: h.path,
+        query: h.query,
+        version: h.version,
+        host: h.host,
+        origin: h.origin,
+        referer: h.referer,
+        fetch_site: h.fetch_site,
+        auth_header: h.auth,
+        cookie_header: h.cookie,
+        content_type: h.content_type,
+        content_length: h.content_length,
+        keep_alive: ka,
+        headers: h.headers,
+        body: body,
+    }
+}
+
+priv fn check_cl0_smuggling(h: ParsedHead, rem: u64) -> Option<ParseError> {
+    // CL:0 smuggling guard: if Content-Length is explicitly 0 (or omitted on
+    // bodyless methods) and unexpected body bytes are smuggled in a single
+    // standalone parse, reject as request smuggling.
+    if h.has_content_length && h.content_length == 0u64 && rem > 0u64 {
+        return .Some(.Smuggling)
+    }
+    if !h.has_content_length && rem > 0u64 {
+        return .Some(.Smuggling)
+    }
+    if (h.method == "GET" || h.method == "HEAD") && h.content_length > 0u64 {
+        return .Some(.Smuggling)
+    }
+    .None
+}
+
+pub fn parse_request_with_limits(
+    raw: str,
+    max_header_bytes: u64,
+    max_body_bytes: u64,
+) -> Result<HttpRequest, ParseError> {
+    if raw.is_empty() { return .Err(.BadRequest) }
+    let sep_pos: u64 = try { raw.find("\r\n\r\n")? } catch { std.NotFound { .. } => return .Err(.BadRequest) }
+    if sep_pos > max_header_bytes { return .Err(.HeadersTooLarge) }
+    let head = parse_head_block(raw, sep_pos, max_body_bytes)
+    if head.err is .Some(e) { return .Err(e) }
+    let body_start = sep_pos + 4u64
+    let rem = if body_start < raw.len() { raw.len() - body_start } else { 0u64 }
+    if check_cl0_smuggling(head, rem) is .Some(smug) { return .Err(smug) }
+    if head.content_length > 0u64 && rem < head.content_length { return .Err(.BadRequest) }
+    if rem > head.content_length { return .Err(.Smuggling) }
+    let body = if head.content_length > 0u64 {
+        raw[body_start..raw.floor_char_boundary(body_start + head.content_length)].clone()
+    } else {
+        ""
+    }
+    .Ok(head_to_http_request(move head, move body))
+}
+
+pub fn parse_request(raw: str) -> Result<HttpRequest, ParseError> {
+    parse_request_with_limits(raw, DEFAULT_MAX_HEADER_BYTES, DEFAULT_MAX_BODY_BYTES)
+}

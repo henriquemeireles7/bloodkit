@@ -1,9 +1,324 @@
 namespace bloodkit.proc
 
+// ---------------------------------------------------------------------------
+// Sandboxed Subprocess Runner, Env Scrubber & Linux /proc RSS Reader
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 262_144u64
+pub const DEFAULT_PROC_TIMEOUT_MS: u64 = 10_000u64
+
+@derive(Eq, Show)
+pub struct ProcPolicy {
+    pub allowed_bins: Vec<str> = []
+    pub allowed_subcommands: Vec<str> = []
+    pub allow_leading_dash_args: bool = false
+    pub allow_path_traversal: bool = false
+    pub max_output_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
+    pub timeout_ms: u64 = DEFAULT_PROC_TIMEOUT_MS
+    pub cwd: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ProcResult {
+    pub ok: bool = false
+    pub exit_code: i32 = -1i32
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub stdout_truncated: bool = false
+    pub stderr_truncated: bool = false
+    pub timed_out: bool = false
+    pub elapsed_ms: u64 = 0u64
+    pub blocked_reason: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ProcMemInfo {
+    pub vm_rss_kb: u64 = 0u64
+    pub vm_hwm_kb: u64 = 0u64
+}
+
 pub fn package_name() -> str {
     "bloodkit.proc"
 }
 
-test "bootstrap bloodkit.proc package_name" {
-    assert package_name() == "bloodkit.proc"
+// ---------------------------------------------------------------------------
+// Mandatory Child Environment Scrubber
+// ---------------------------------------------------------------------------
+
+priv fn matches_sensitive_prefix(k: str) -> bool {
+    let prefixes: [str; 14] = [
+        "BLOODBOT_", "FREEWILL_", "OPENBOT_", "AWS_", "STRIPE_",
+        "GITHUB_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_API_",
+        "DYLD_", "LD_", "BASH_FUNC_", "CLOT_SECRET",
+    ]
+    for p in prefixes {
+        if k.starts_with(p) { return true }
+    }
+    false
+}
+
+priv fn matches_sensitive_suffix(k: str) -> bool {
+    let suffixes: [str; 9] = [
+        "_TOKEN", "_SECRET", "_KEY", "_PASSWORD", "_PASSWD",
+        "_CREDENTIAL", "_CREDENTIALS", "_AUTH", "_COOKIE",
+    ]
+    for s in suffixes {
+        if k.ends_with(s) { return true }
+    }
+    false
+}
+
+priv fn matches_sensitive_exact(k: str) -> bool {
+    let exacts: [str; 12] = [
+        "GITHUB_TOKEN", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
+        "IFS", "ENV", "BASH_ENV", "CDPATH",
+        "NODE_OPTIONS", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
+    ]
+    for e in exacts {
+        if k == e { return true }
+    }
+    false
+}
+
+/// Returns true if an environment variable key holds secrets, provider credentials,
+/// or dynamic-linker / shell-injection hooks that MUST be stripped from child processes.
+pub fn is_sensitive_env_key(key: str) -> bool {
+    let k = std.text.ascii_upper_str(key.trim())
+    if k.is_empty() { return true }
+    matches_sensitive_exact(k) || matches_sensitive_prefix(k) || matches_sensitive_suffix(k)
+}
+
+/// Pure helper filtering `(key, value)` env pairs into `"KEY=VALUE"` entries with
+/// all sensitive variables stripped.
+pub fn filter_env_pairs(pairs: [(str, str)]) -> Vec<str> {
+    let kept: Vec<str> = []
+    for pair in pairs {
+        if !is_sensitive_env_key(pair.0) {
+            kept.push("${pair.0}=${pair.1}")
+        }
+    }
+    kept
+}
+
+/// Strips sensitive tokens, keys, passwords, and loader hooks from a `std.sys.Command`.
+pub fn scrub_child_env(mut cmd: std.sys.Command) needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    cmd.env = .Some(filter_env_pairs(vars.view_of()))
+}
+
+// ---------------------------------------------------------------------------
+// Strict Executable & Argument Allowlist Validation
+// ---------------------------------------------------------------------------
+
+priv fn path_basename(p: str) -> str {
+    let i = p.len()
+    while i > 0u64 {
+        i -= 1u64
+        if p.byte(i) == '/' {
+            return p[(i + 1u64)..p.len()].clone()
+        }
+    }
+    p.clone()
+}
+
+pub fn is_blocked_shell_bin(bin: str) -> bool {
+    let base = std.text.ascii_lower_str(path_basename(bin.trim()))
+    let shells: [str; 21] = [
+        "sh", "bash", "zsh", "dash", "ash", "csh", "tcsh", "ksh", "fish",
+        "cmd", "cmd.exe", "powershell", "pwsh", "env", "eval", "exec",
+        "sudo", "su", "doas", "xargs", "nohup",
+    ]
+    for s in shells {
+        if base == s { return true }
+    }
+    false
+}
+
+pub fn has_shell_metachars(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 0u8 || b == '\r' || b == '\n' { return true }
+        if b == ';' || b == '|' || b == '&' || b == '`' || b == '$' { return true }
+        if b == '(' || b == ')' || b == '<' || b == '>' || b == '{' || b == '}' { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn has_path_traversal(s: str) -> bool {
+    if s == ".." || s.starts_with("../") || s.ends_with("/..") || s.contains("/../") { return true }
+    if s.contains("..\\") || s.contains("\\..") { return true }
+    false
+}
+
+priv fn list_contains_exact(items: [str], needle: str) -> bool {
+    for it in items {
+        if it == needle { return true }
+    }
+    false
+}
+
+priv fn validate_one_arg(policy: ProcPolicy, arg: str) -> Result<bool, str> {
+    if has_shell_metachars(arg) {
+        return .Err("blocked shell metacharacter or control byte in argument")
+    }
+    if !policy.allow_path_traversal && has_path_traversal(arg) {
+        return .Err("blocked '..' path traversal in argument")
+    }
+    if !policy.allow_leading_dash_args && arg.starts_with("-") {
+        return .Err("blocked leading-dash argument injection: ${arg}")
+    }
+    .Ok(true)
+}
+
+/// Validates a subprocess invocation against `ProcPolicy` before spawning.
+pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result<bool, str> {
+    let bin = program.trim()
+    if bin.is_empty() { return .Err("empty executable") }
+    if has_shell_metachars(bin) || has_path_traversal(bin) {
+        return .Err("blocked shell metacharacter or traversal in executable")
+    }
+    if is_blocked_shell_bin(bin) {
+        return .Err("shell/privilege wrapper executable is unconditionally blocked: ${bin}")
+    }
+    if policy.allowed_bins.is_empty() {
+        return .Err("executable allowlist is empty (fail-closed)")
+    }
+    let base = path_basename(bin)
+    if !list_contains_exact(policy.allowed_bins.view_of(), bin) && !list_contains_exact(policy.allowed_bins.view_of(), base) {
+        return .Err("executable not in allowlist: ${bin}")
+    }
+    if !policy.cwd.is_empty() {
+        if has_shell_metachars(policy.cwd) || has_path_traversal(policy.cwd) {
+            return .Err("unsafe cwd in ProcPolicy")
+        }
+    }
+    if !policy.allowed_subcommands.is_empty() {
+        if args.is_empty() || !list_contains_exact(policy.allowed_subcommands.view_of(), args[0u64]) {
+            return .Err("subcommand not in allowlist")
+        }
+    }
+    for a in args {
+        let _ = validate_one_arg(policy, a)?
+    }
+    .Ok(true)
+}
+
+pub fn truncate_output_utf8(s: str, max_bytes: u64) -> (str, bool) {
+    if max_bytes == 0u64 || s.len() <= max_bytes { return (s.clone(), false) }
+    let cut = s.floor_char_boundary(max_bytes)
+    (s[0u64..cut].clone(), true)
+}
+
+/// Runs an allowlisted subprocess with scrubbed environment, timeout, and bounded
+/// stdout/stderr capture to prevent child OOM DoS.
+pub fn run_sandboxed(
+    policy: ProcPolicy,
+    program: str,
+    args: [str],
+) -> ProcResult needs { std.sys.Env, std.sys.Process } {
+    if validate_command(policy, program, args) is .Err(reason) {
+        return ProcResult { ok: false, exit_code: -1i32, blocked_reason: reason }
+    }
+    let cmd = std.sys.command(program.trim())
+    for a in args { cmd.args.push(a.clone()) }
+    if !policy.cwd.is_empty() { cmd.cwd = policy.cwd.clone() }
+    let t_ms = if policy.timeout_ms == 0u64 { DEFAULT_PROC_TIMEOUT_MS } else { policy.timeout_ms }
+    std.sys.timeout(mut cmd, t_ms * 1_000_000u64)
+    scrub_child_env(mut cmd)
+
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(std.sys.IoError { path, .. }) => {
+            return ProcResult { ok: false, exit_code: -1i32, blocked_reason: "spawn failed: ${path}" }
+        }
+    }
+    let cap = if policy.max_output_bytes == 0u64 { DEFAULT_MAX_OUTPUT_BYTES } else { policy.max_output_bytes }
+    let (stdout_cap, out_trunc) = truncate_output_utf8(out.stdout, cap)
+    let (stderr_cap, err_trunc) = truncate_output_utf8(out.stderr, cap)
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    ProcResult {
+        ok: code == 0i32 && !out.timed_out,
+        exit_code: code,
+        stdout: stdout_cap,
+        stderr: stderr_cap,
+        stdout_truncated: out_trunc,
+        stderr_truncated: err_trunc,
+        timed_out: out.timed_out,
+        elapsed_ms: out.elapsed_ms,
+        blocked_reason: "",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux /proc/<pid>/status Memory RSS / HWM Reader
+// ---------------------------------------------------------------------------
+
+priv fn parse_leading_u64(s: str) -> u64 {
+    let t = s.trim()
+    let end = 0u64
+    while end < t.len() {
+        let b = t.byte(end)
+        if b < '0' || b > '9' { break }
+        end += 1u64
+    }
+    if end == 0u64 { return 0u64 }
+    try { std.num.parse_u64(t[0u64..end].clone())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+}
+
+/// Parses a kilobyte memory metric (e.g., `"VmRSS:"`, `"VmHWM:"`) from `/proc/<pid>/status` text.
+pub fn parse_proc_status_kb(status_text: str, field_prefix: str) -> u64 {
+    for line in status_text.lines() {
+        let t = line.trim()
+        if t.starts_with(field_prefix) {
+            return parse_leading_u64(t[field_prefix.len()..t.len()].clone())
+        }
+    }
+    0u64
+}
+
+priv fn read_status_file(path: str) -> Result<ProcMemInfo, str> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else {
+        return .Err("unable to read ${path}")
+    }
+    .Ok(ProcMemInfo {
+        vm_rss_kb: parse_proc_status_kb(text, "VmRSS:"),
+        vm_hwm_kb: parse_proc_status_kb(text, "VmHWM:"),
+    })
+}
+
+/// Reads `VmRSS` and `VmHWM` (in kB) from `/proc/<pid>/status` on Linux.
+pub fn read_pid_mem_info(pid: u32) -> Result<ProcMemInfo, str> needs { std.sys.Fs } {
+    if pid == 0u32 { return .Err("invalid pid 0") }
+    read_status_file("/proc/${pid}/status")
+}
+
+/// Reads resident memory (`VmRSS` in kB) for a given PID, or `0` if unavailable.
+pub fn read_pid_rss_kb(pid: u32) -> u64 needs { std.sys.Fs } {
+    match read_pid_mem_info(pid) {
+        .Ok(info) => info.vm_rss_kb
+        .Err(_) => 0u64
+    }
+}
+
+/// Reads resident memory (`VmRSS` in kB) for the current process via `/proc/self/status`.
+pub fn self_rss_kb() -> u64 needs { std.sys.Fs } {
+    match read_status_file("/proc/self/status") {
+        .Ok(info) => info.vm_rss_kb
+        .Err(_) => 0u64
+    }
+}
+
+/// Reads peak resident memory (`VmHWM` in kB) for the current process via `/proc/self/status`.
+pub fn self_hwm_kb() -> u64 needs { std.sys.Fs } {
+    match read_status_file("/proc/self/status") {
+        .Ok(info) => info.vm_hwm_kb
+        .Err(_) => 0u64
+    }
 }

@@ -1,0 +1,203 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit, Loopback TCP, Keep-Alive, SSE & Security PoC Tests
+// ---------------------------------------------------------------------------
+
+test "bootstrap bloodkit.http package_name and default security headers" {
+    assert package_name() == "bloodkit.http"
+    assert DEFAULT_SEC_HEADERS.contains("X-Content-Type-Options: nosniff")
+    assert DEFAULT_SEC_HEADERS.contains("X-Frame-Options: DENY")
+    assert DEFAULT_SEC_HEADERS.contains("Referrer-Policy: no-referrer")
+    assert DEFAULT_SEC_HEADERS.contains("script-src 'self'")
+    assert !DEFAULT_SEC_HEADERS.contains("script-src 'self' 'unsafe-inline'")
+    assert DEFAULT_SEC_HEADERS.contains("frame-ancestors 'none'")
+    assert SANDBOX_SITE_CSP.contains("sandbox allow-scripts allow-forms")
+    assert SANDBOX_SITE_CSP.contains("connect-src 'none'")
+    assert SANDBOX_SITE_CSP.contains("form-action 'none'")
+}
+
+test "query, form-urlencoded, cookies, SSE encoding and CRLF header rejection" {
+    let q = "a=hello+world&b=foo%2Fbar&empty"
+    assert query_param(q, "a") == "hello world"
+    assert query_param(q, "b") == "foo/bar"
+    assert parse_form_urlencoded("user=alice%40example&role=admin").len() == 2u64
+
+    let req = HttpRequest { cookie_header: "sid=abc123; theme=dark; flag=1" }
+    assert get_cookie(req, "sid") == "abc123"
+    assert get_cookie(req, "theme") == "dark"
+    assert get_cookie(req, "missing") == ""
+
+    let sse = encode_sse_event("tick\r\nInject: 1", "{\"n\":1}\n{\"n\":2}", "ev-7\nbad")
+    assert sse.contains("id: ev-7bad\n")
+    assert sse.contains("event: tickInject: 1\n")
+    assert sse.contains("data: {\"n\":1}\ndata: {\"n\":2}\n\n")
+
+    let r0 = json_response(200u16, "{\"ok\":true}")
+    assert with_header(r0, "X-Good", "ok-value") is .Ok(_)
+    assert with_header(r0, "X-Evil", "val\r\nSet-Cookie: pwn=1") is .Err(_)
+    assert with_header(r0, "Bad Name", "1") is .Err(_)
+
+    let sb = encode_response(sandbox_html_response(200u16, "<h1>Hi</h1>"))
+    assert sb.contains("Content-Security-Policy: ${SANDBOX_SITE_CSP}\r\n")
+}
+
+test "security: parser rejects CL:0 smuggling, TE smuggling, duplicate Host/CL, CRLF and oversized body" {
+    // Valid POST
+    let valid = parse_request("POST /api/items HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 9\r\n\r\n{\"a\":123}")
+    assert valid is .Ok(req) && req.body == "{\"a\":123}" && req.keep_alive
+
+    // CL:0 smuggling (extra bytes after CL:0)
+    assert parse_request("POST /api HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 0\r\n\r\nGET /admin HTTP/1.1\r\n\r\n") is .Err(.Smuggling)
+
+    // Transfer-Encoding smuggling
+    assert parse_request("POST /api HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n") is .Err(.Smuggling)
+
+    // Duplicate Content-Length / duplicate Host
+    assert parse_request("POST /api HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nhi") is .Err(.Smuggling)
+    assert parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nHost: evil.com\r\n\r\n") is .Err(.Smuggling)
+
+    // GET with body smuggling
+    assert parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 4\r\n\r\nevil") is .Err(.Smuggling)
+
+    // Oversized body
+    assert parse_request_with_limits("POST /up HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 100\r\n\r\n", 1024u64, 64u64) is .Err(.PayloadTooLarge)
+
+    // Header control byte injection
+    assert parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Bad: a\0b\r\n\r\n") is .Err(.HeaderInjection)
+}
+
+test "security: DNS rebinding Host guard, CSRF Origin/Referer guard and SSRF URL validator" {
+    let cfg = ServerConfig { bind_host: "127.0.0.1", port: 8080u16 }
+    assert is_allowed_host("127.0.0.1:8080", 8080u16, "127.0.0.1", "")
+    assert is_allowed_host("localhost:8080", 8080u16, "127.0.0.1", "")
+    assert !is_allowed_host("evil.com", 8080u16, "127.0.0.1", "")
+    assert !is_allowed_host("evil.com:8080", 8080u16, "127.0.0.1", "")
+    assert !is_allowed_host("127.0.0.1.evil.com:8080", 8080u16, "127.0.0.1", "")
+
+    let csrf_req = HttpRequest { method: "POST", path: "/api/mutate", host: "127.0.0.1:8080", origin: "http://evil.com" }
+    assert !is_trusted_origin_or_referer(csrf_req, cfg)
+    let ref_bad = HttpRequest { method: "POST", path: "/api/mutate", host: "127.0.0.1:8080", referer: "https://evil.com/page" }
+    assert !is_trusted_origin_or_referer(ref_bad, cfg)
+    let ok_post = HttpRequest { method: "POST", path: "/api/mutate", host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080" }
+    assert is_trusted_origin_or_referer(ok_post, cfg)
+
+    // SSRF blocked by default
+    assert validate_client_url("http://127.0.0.1:8080/health", false) is .Err(_)
+    assert validate_client_url("http://localhost:8080/health", false) is .Err(_)
+    assert validate_client_url("http://169.254.169.254/latest/meta-data/", false) is .Err(_)
+    assert validate_client_url("http://169.254.169.254/latest/meta-data/", true) is .Err(_)
+    assert validate_client_url("http://10.0.0.1/secret", true) is .Err(_)
+    assert validate_client_url("http://192.168.1.1/admin", true) is .Err(_)
+    assert validate_client_url("http://172.16.0.5/internal", true) is .Err(_)
+    assert validate_client_url("http://[::1]:8080/", true) is .Err(_)
+    assert validate_client_url("http://[::ffff:127.0.0.1]/", true) is .Err(_)
+    assert validate_client_url("http://2130706433/", true) is .Err(_)
+    assert validate_client_url("http://0x7f000001/", true) is .Err(_)
+    assert validate_client_url("http://0177.0.0.1/", true) is .Err(_)
+    assert validate_client_url("http://127.1/", true) is .Err(_)
+    assert validate_client_url("http://user@127.0.0.1:8080/", true) is .Err(_)
+    assert validate_client_url("http://127.0.0.1:8080/\r\nX-Inject: 1", true) is .Err(_)
+
+    // Explicitly opting into allow_loopback allows canonical 127.0.0.1 and localhost
+    assert validate_client_url("http://127.0.0.1:8080/health", true) is .Ok(_)
+    assert validate_client_url("http://localhost:8080/health", true) is .Ok(_)
+    // Public canonical IPv4 allowed even without allow_loopback
+    assert validate_client_url("http://93.184.216.34/index.html", false) is .Ok(_)
+
+    // http_get_safe blocks SSRF before touching network
+    provide { std.sys.Host } {
+        assert http_get_safe("http://169.254.169.254/latest/meta-data/", ClientOptions { allow_loopback: true }) is .Err(_)
+        assert http_get_safe("http://127.0.0.1:1/", ClientOptions { allow_loopback: false }) is .Err(_)
+    }
+}
+
+priv fn test_demo_handler(req: HttpRequest) -> HttpResponse {
+    if req.path == "/sse" {
+        return sse_response("ping", "{\"ok\":true}", "1")
+    }
+    json_response(200u16, "{\"ok\":true,\"path\":\"${req.path}\",\"q\":\"${query_param(req.query, "v")}\"}")
+}
+
+priv fn send_and_serve_once(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    raw_req: str,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: parse_bind_ipv4("127.0.0.1"), port: cfg.port }
+    let client = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, std.bytes.of_str(raw_req).view_of())?
+    std.sys.Net.shutdown_write(client)?
+    assert serve_once(listener, cfg, test_demo_handler)
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    loop {
+        let n = std.sys.Net.recv_upto(client, mut buf, 4096u64)?
+        if n == 0u64 { break }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+test "live loopback TCP: HTTP/1.1, SSE, DNS rebinding 403, CSRF 403, oversized body 413 and smuggling 400" {
+    provide { std.sys.Host } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port, max_body_bytes: 32u64 }
+
+        // 1. Valid GET + strict security headers
+        let r_ok = send_and_serve_once(listener, cfg, "GET /ping?v=ok HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")?
+        assert r_ok.starts_with("HTTP/1.1 200 OK\r\n")
+        assert r_ok.contains("script-src 'self'")
+        assert r_ok.contains("\"q\":\"ok\"")
+
+        // 2. Live SSE response
+        let r_sse = send_and_serve_once(listener, cfg, "GET /sse HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")?
+        assert r_sse.contains("text/event-stream")
+        assert r_sse.contains("event: ping\ndata: {\"ok\":true}\n\n")
+
+        // 3. DNS rebinding -> 403
+        let r_reb = send_and_serve_once(listener, cfg, "GET /ping HTTP/1.1\r\nHost: evil.com:${port}\r\n\r\n")?
+        assert r_reb.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        // 4. CSRF POST -> 403
+        let r_csrf = send_and_serve_once(listener, cfg, "POST /api/x HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nOrigin: http://evil.com\r\nContent-Length: 2\r\n\r\n{}")?
+        assert r_csrf.starts_with("HTTP/1.1 403 Forbidden\r\n")
+
+        // 5. Oversized body -> 413
+        let r_big = send_and_serve_once(listener, cfg, "POST /api/x HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 9999\r\n\r\n")?
+        assert r_big.starts_with("HTTP/1.1 413 Payload Too Large\r\n")
+
+        // 6. Transfer-Encoding smuggling -> 400
+        let r_smug = send_and_serve_once(listener, cfg, "POST /api/x HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")?
+        assert r_smug.starts_with("HTTP/1.1 400 Bad Request\r\n")
+    }
+}
+
+test "live loopback Poll server: HTTP/1.1 Keep-Alive reuses one TCP socket across two requests" {
+    provide { std.sys.Host } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port, max_keepalive_requests: 5u64 }
+        let addr = std.sys.SocketAddr.V4 { ip: parse_bind_ipv4("127.0.0.1"), port: port }
+
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        let two_reqs = "GET /first?v=1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\nGET /second?v=2 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+        std.sys.Net.send(client, std.bytes.of_str(two_reqs).view_of())?
+        std.sys.Net.shutdown_write(client)?
+
+        let served = serve_loop(listener, cfg, 2u64, test_demo_handler)
+        assert served == 2u64
+
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        loop {
+            let n = std.sys.Net.recv_upto(client, mut buf, 4096u64)?
+            if n == 0u64 { break }
+        }
+        let wire = std.text.from_utf8_lossy(buf.view_of())
+        assert wire.contains("Connection: keep-alive\r\n")
+        assert wire.contains("\"path\":\"/first\"")
+        assert wire.contains("Connection: close\r\n")
+        assert wire.contains("\"path\":\"/second\"")
+    }
+}

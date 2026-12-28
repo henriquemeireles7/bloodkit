@@ -1,5 +1,7 @@
 Package {
     name: "bloodkit.http"
     version: "0.1.0"
+    caps: [.Net, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
     deps: []
 }

@@ -1,0 +1,100 @@
+namespace bloodkit.proc
+
+// ---------------------------------------------------------------------------
+// Sandboxed Subprocess, Env Scrubbing, Injection Blocking & /proc RSS Tests
+// ---------------------------------------------------------------------------
+
+test "bootstrap bloodkit.proc package_name and env scrubber strips sensitive variables" {
+    assert package_name() == "bloodkit.proc"
+    let sample: Vec<(str, str)> = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/tester"),
+        ("GITHUB_TOKEN", "placeholder-val"),
+        ("MY_API_KEY", "placeholder-val"),
+        ("DB_PASSWORD", "placeholder-val"),
+        ("APP_SECRET", "placeholder-val"),
+        ("BLOODBOT_API_TOKEN", "placeholder-val"),
+        ("FREEWILL_ADMIN", "placeholder-val"),
+        ("OPENBOT_SESSION", "placeholder-val"),
+        ("AWS_ACCESS_KEY_ID", "placeholder-val"),
+        ("STRIPE_WEBHOOK", "placeholder-val"),
+        ("LD_PRELOAD", "/tmp/hook.so"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/hook.dylib"),
+    ]
+    let kept = filter_env_pairs(sample.view_of())
+    assert kept.len() == 2u64
+    assert kept[0u64] == "PATH=/usr/bin:/bin"
+    assert kept[1u64] == "HOME=/home/tester"
+}
+
+test "security: command validator blocks shells, metacharacters, traversal, dash injection and unlisted bins" {
+    let pol = ProcPolicy {
+        allowed_bins: ["echo", "true", "sh", "/bin/sh", "bash"],
+        allowed_subcommands: [],
+        allow_leading_dash_args: false,
+    }
+    // Shells are unconditionally blocked even if accidentally added to allowed_bins
+    assert validate_command(pol, "sh", ["hello"]) is .Err(_)
+    assert validate_command(pol, "/bin/sh", ["hello"]) is .Err(_)
+    assert validate_command(pol, "bash", ["hello"]) is .Err(_)
+    assert validate_command(pol, "/usr/bin/env", ["echo"]) is .Err(_)
+
+    // Shell metacharacters, path traversal & leading-dash injection blocked
+    assert validate_command(pol, "echo", ["hi; id"]) is .Err(_)
+    assert validate_command(pol, "echo", ["$(whoami)"]) is .Err(_)
+    assert validate_command(pol, "echo", ["`id`"]) is .Err(_)
+    assert validate_command(pol, "echo", ["a | cat"]) is .Err(_)
+    assert validate_command(pol, "echo", ["../etc/passwd"]) is .Err(_)
+    assert validate_command(pol, "echo", ["-e"]) is .Err(_)
+
+    // Non-allowlisted binary blocked; empty allowlist fails closed
+    assert validate_command(pol, "cat", ["README.md"]) is .Err(_)
+    assert validate_command(ProcPolicy {}, "echo", ["hello"]) is .Err(_)
+
+    // Subcommand allowlist enforcement
+    let sub_pol = ProcPolicy { allowed_bins: ["git"], allowed_subcommands: ["status", "rev-parse"] }
+    assert validate_command(sub_pol, "git", ["status"]) is .Ok(_)
+    assert validate_command(sub_pol, "git", ["push"]) is .Err(_)
+}
+
+test "live subprocess: allowlisted echo/true, bounded output cap, blocked shell, env scrub and /proc RSS" {
+    provide { std.sys.Host } {
+        let pol = ProcPolicy { allowed_bins: ["echo", "true", "printenv"], max_output_bytes: 16u64 }
+
+        // Allowlisted `true` exits 0
+        let r_true = run_sandboxed(pol, "true", [])
+        assert r_true.ok && r_true.exit_code == 0i32 && r_true.blocked_reason.is_empty()
+
+        // Allowlisted `echo` returns output and truncates cleanly at max_output_bytes
+        let r_echo = run_sandboxed(pol, "echo", ["hello bloodkit"])
+        assert r_echo.ok && r_echo.stdout.trim() == "hello bloodkit" && !r_echo.stdout_truncated
+
+        let r_trunc = run_sandboxed(pol, "echo", ["abcdefghijklmnopqrstuvwxyz0123456789"])
+        assert r_trunc.ok && r_trunc.stdout_truncated && r_trunc.stdout.len() == 16u64
+
+        // Blocked shell injection never spawns
+        let r_block = run_sandboxed(pol, "/bin/sh", ["-c", "echo pwn"])
+        assert !r_block.ok && !r_block.blocked_reason.is_empty()
+
+        // Real child env scrubbing proof via `printenv`
+        let env_pol = ProcPolicy { allowed_bins: ["printenv"], max_output_bytes: 65_536u64 }
+        let r_env = run_sandboxed(env_pol, "printenv", [])
+        assert r_env.ok
+        for line in r_env.stdout.lines() {
+            let eq_opt: Option<u64> = try { .Some(line.find("=")?) } catch { std.NotFound { .. } => .None }
+            if eq_opt is .Some(eq) {
+                let k = line[0u64..eq].clone()
+                assert !is_sensitive_env_key(k)
+            }
+        }
+
+        // Pure /proc status parser + live Linux /proc/self/status RSS check
+        assert parse_proc_status_kb("Name:\ttest\nVmHWM:\t   12345 kB\nVmRSS:\t    6789 kB\n", "VmRSS:") == 6789u64
+        assert parse_proc_status_kb("Name:\ttest\nVmHWM:\t   12345 kB\nVmRSS:\t    6789 kB\n", "VmHWM:") == 12345u64
+        let rss = self_rss_kb()
+        let hwm = self_hwm_kb()
+        assert rss > 0u64
+        assert hwm >= rss
+        assert read_pid_rss_kb(std.sys.Process.pid()) > 0u64
+    }
+}

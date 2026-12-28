@@ -1,0 +1,129 @@
+namespace bloodkit.mcp
+
+// ---------------------------------------------------------------------------
+// MCP JSON-RPC 2.0, Four-Stops Money-Gate & CLI Parser Tests
+// ---------------------------------------------------------------------------
+
+priv fn demo_mcp_handler(tool_name: str, args_json: str) -> McpResponse {
+    if tool_name == "echo" {
+        return mcp_ok("echo:${args_json}")
+    }
+    if tool_name == "billing_refund" {
+        return mcp_tool_err("blocked pending founder approval")
+    }
+    mcp_tool_err("unhandled tool: ${tool_name}")
+}
+
+test "bootstrap bloodkit.mcp package_name and fast JSON-RPC dispatch" {
+    assert package_name() == "bloodkit.mcp"
+    let tools: Vec<McpTool> = [
+        McpTool { name: "echo", description: "Echo arguments" },
+        McpTool {
+            name: "billing_refund",
+            description: "Issue a customer refund",
+            money_gated: true,
+            auto_heal_allowed: true,
+        },
+    ]
+    let srv = new_mcp_server(McpServerInfo { name: "test-srv", version: "0.1.0" }, tools)
+
+    // Fast path: initialize, ping, tools/list
+    let init = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", demo_mcp_handler)
+    assert init is .Some(s) && s.contains("\"protocolVersion\":\"2024-11-05\"") && s.contains("\"name\":\"test-srv\"")
+
+    let ping = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}", demo_mcp_handler)
+    assert ping is .Some(s) && s == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}"
+
+    let list = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}", demo_mcp_handler)
+    assert list is .Some(s) && s.contains("\"money_gated\":true") && s.contains("\"auto_heal_allowed\":false")
+
+    // Tool call dispatch (normal + money_gated metadata enforcement)
+    let call_ok = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"x\":1}}}", demo_mcp_handler)
+    assert call_ok is .Some(s) && s.contains("echo:{\\\"x\\\":1}") && s.contains("\"isError\":false")
+
+    let call_mg = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"billing_refund\",\"arguments\":{}}}", demo_mcp_handler)
+    assert call_mg is .Some(s) && s.contains("\"money_gated\":true") && s.contains("\"auto_heal_allowed\":false")
+
+    // Notifications produce no response
+    assert dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", demo_mcp_handler) is .None
+}
+
+test "security: MCP rejects malformed JSON, non-objects, unknown methods and unknown tools" {
+    let srv = new_mcp_server(McpServerInfo {}, [McpTool { name: "echo", description: "Echo" }])
+
+    let bad_json = dispatch_rpc_line(srv, "{not valid json", demo_mcp_handler)
+    assert bad_json is .Some(s) && s.contains("-32700")
+
+    let non_obj = dispatch_rpc_line(srv, "[1,2,3]", demo_mcp_handler)
+    assert non_obj is .Some(s) && s.contains("-32600")
+
+    let unknown_method = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"admin/shell\"}", demo_mcp_handler)
+    assert unknown_method is .Some(s) && s.contains("-32601")
+
+    let missing_name = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{}}", demo_mcp_handler)
+    assert missing_name is .Some(s) && s.contains("-32602")
+
+    let unknown_tool = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"rm_rf\"}}", demo_mcp_handler)
+    assert unknown_tool is .Some(s) && s.contains("-32602")
+}
+
+test "security: Four-Stops Money-Gate blocks NUL, Cyrillic, ZWSP, fullwidth, weak tokens and mismatched tokens" {
+    let expected = "founder-confirm-9472-alpha-zeta"
+    let pol = MoneyGatePolicy { expected_token: expected.clone() }
+
+    // Non-money action allowed with auto_heal_allowed: true
+    let safe = check_money_gate(pol, "restart_worker", "health", "clear stale cache", "")
+    assert safe.allowed && !safe.money_gated && safe.auto_heal_allowed
+
+    // Direct refund without token blocked
+    let d1 = check_money_gate(pol, "issue_refund", "support", "customer refund", "")
+    assert !d1.allowed && d1.money_gated && !d1.auto_heal_allowed
+
+    // NUL byte obfuscation blocked
+    let d_nul = check_money_gate(pol, "re\0fund", "ops", "ok", "")
+    assert !d_nul.allowed && d_nul.money_gated && !d_nul.auto_heal_allowed
+
+    // Cyrillic homoglyph ('е' U+0435 in rеfund, 'а' U+0430 in pаyout) blocked
+    let d_cyr = check_money_gate(pol, "r\u{0435}fund", "ops", "p\u{0430}yout", "")
+    assert !d_cyr.allowed && d_cyr.money_gated && !d_cyr.auto_heal_allowed
+
+    // Zero-width space (U+200B) & BOM (U+FEFF) obfuscation blocked
+    let d_zwsp = check_money_gate(pol, "pay\u{200b}ment", "ops", "\u{feff}checkout", "")
+    assert !d_zwsp.allowed && d_zwsp.money_gated && !d_zwsp.auto_heal_allowed
+
+    // Fullwidth Latin obfuscation blocked
+    let d_fw = check_money_gate(pol, "\u{ff42}\u{ff49}\u{ff4c}\u{ff4c}\u{ff49}\u{ff4e}\u{ff47}", "ops", "ok", "")
+    assert !d_fw.allowed && d_fw.money_gated && !d_fw.auto_heal_allowed
+
+    // Weak tokens (short, low-entropy repeated chars, placeholder words) blocked
+    assert !is_strong_approval_token("short-token-123", pol)
+    assert !is_strong_approval_token("aaaaaaaaaaaaaaaaaaaaaaaaaaaa", pol)
+    assert !is_strong_approval_token("approved-1234567890-extra-long", pol)
+    let d_weak = check_money_gate(pol, "refund", "billing", "ok", "aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert !d_weak.allowed && d_weak.money_gated && !d_weak.auto_heal_allowed
+
+    // Strong but wrong token blocked
+    let d_wrong = check_money_gate(pol, "refund", "billing", "ok", "wrong-founder-token-8361-beta-omega")
+    assert !d_wrong.allowed && d_wrong.money_gated && !d_wrong.auto_heal_allowed
+
+    // Fail-closed when expected_token is not configured
+    let d_unpinned = check_money_gate(MoneyGatePolicy {}, "refund", "billing", "ok", expected)
+    assert !d_unpinned.allowed && d_unpinned.money_gated && !d_unpinned.auto_heal_allowed
+
+    // Exact matching strong token passes, while preserving money_gated: true & auto_heal_allowed: false
+    let d_ok = check_money_gate(pol, "refund", "billing", "customer #42", expected)
+    assert d_ok.allowed && d_ok.money_gated && !d_ok.auto_heal_allowed
+}
+
+test "typed CLI flag parser handles long, short, equals, bool, i64 and -- separator" {
+    let argv: Vec<str> = ["serve", "http", "--port=9090", "--host", "127.0.0.1", "--verbose", "-n", "42", "--", "--not-a-flag"]
+    let parsed = parse_cli_args(argv.view_of())
+    assert parsed.command == "serve"
+    assert parsed.subcommand == "http"
+    assert cli_flag_i64(parsed, "port", 8080i64) == 9090i64
+    assert cli_flag_str(parsed, "host", "") == "127.0.0.1"
+    assert cli_flag_bool(parsed, "verbose", false)
+    assert cli_flag_i64(parsed, "n", 0i64) == 42i64
+    assert !cli_has_flag(parsed, "not-a-flag")
+    assert parsed.positionals.len() == 3u64 && parsed.positionals[2u64] == "--not-a-flag"
+}

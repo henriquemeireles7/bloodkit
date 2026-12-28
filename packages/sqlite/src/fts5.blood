@@ -1,0 +1,104 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// FTS5 Safe Query Escaping & Virtual Table Helpers
+// ---------------------------------------------------------------------------
+
+priv fn is_fts5_term_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b >= 128u8
+}
+
+/// Escapes arbitrary user input into safe double-quoted FTS5 tokens so operators
+/// (`NEAR`, `AND`, `OR`, `NOT`, `*`, `^`, `:`, quotes, parens) can never break
+/// FTS5 parsing or inject unintended boolean expressions.
+pub fn fts5_escape_query(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
+    let i = 0u64
+    let n = raw.len()
+    let token_count = 0u64
+    while i < n {
+        while i < n && !is_fts5_term_char(raw.byte(i)) { i += 1u64 }
+        if i >= n { break }
+        let start = i
+        while i < n && is_fts5_term_char(raw.byte(i)) { i += 1u64 }
+        if i > start {
+            if token_count > 0u64 { out.push_byte(' ') }
+            out.push_byte('"')
+            let j = start
+            while j < i {
+                out.push_byte(raw.byte(j))
+                j += 1u64
+            }
+            out.push_byte('"')
+            token_count += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Creates an FTS5 virtual table after strictly validating all SQL identifiers.
+/// Pass empty `content_table` / `content_rowid` for a standalone FTS5 table, or
+/// supply both for an external-content FTS5 table.
+pub fn fts5_create_table(
+    mut db: bsqlite.Database,
+    table_name: str,
+    columns: [str],
+    content_table: str,
+    content_rowid: str,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if !is_safe_ident(table_name) { return .Err("unsafe FTS5 table identifier") }
+    if columns.is_empty() { return .Err("FTS5 table requires at least one column") }
+    let cols_buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < columns.len() {
+        let col = columns[i]
+        if !is_safe_ident(col) { return .Err("unsafe FTS5 column identifier") }
+        if i > 0u64 { cols_buf.push_bytes(", ") }
+        cols_buf.push_bytes(col)
+        i += 1u64
+    }
+    let cols_sql = std.text.from_utf8_lossy(cols_buf.view_of())
+    let ddl = if !content_table.is_empty() {
+        if !is_safe_ident(content_table) { return .Err("unsafe FTS5 content table identifier") }
+        if !content_rowid.is_empty() {
+            if !is_safe_ident(content_rowid) { return .Err("unsafe FTS5 content_rowid identifier") }
+            "CREATE VIRTUAL TABLE IF NOT EXISTS ${table_name} USING fts5(${cols_sql}, content='${content_table}', content_rowid='${content_rowid}')"
+        } else {
+            "CREATE VIRTUAL TABLE IF NOT EXISTS ${table_name} USING fts5(${cols_sql}, content='${content_table}')"
+        }
+    } else {
+        "CREATE VIRTUAL TABLE IF NOT EXISTS ${table_name} USING fts5(${cols_sql})"
+    }
+    match try db.exec(ddl) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Runs a parameterized FTS5 MATCH search using `fts5_escape_query`, returning rowids.
+pub fn fts5_search_rowids(
+    mut db: bsqlite.Database,
+    table_name: str,
+    user_query: str,
+    limit: i64,
+) -> Result<Vec<i64>, str> needs { std.sys.Fs } {
+    if !is_safe_ident(table_name) { return .Err("unsafe FTS5 table identifier") }
+    let escaped = fts5_escape_query(user_query)
+    if escaped.is_empty() { return .Ok([]) }
+    let cap = if limit <= 0i64 { 20i64 } else if limit > 1000i64 { 1000i64 } else { limit }
+    let sql = "SELECT rowid FROM ${table_name} WHERE ${table_name} MATCH ?1 LIMIT ?2"
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(escaped), sql_int(cap)]
+    let rs = match try db.query_params(sql, params.view_of()) {
+        .Ok(r) => r
+        .Err(e) => return .Err(bsqlite.error_text(e))
+    }
+    let out = Vec.with_capacity<i64>(rs.rows.len())
+    for row in rs.rows {
+        out.push(row_i64(row, 0u64))
+    }
+    .Ok(out)
+}

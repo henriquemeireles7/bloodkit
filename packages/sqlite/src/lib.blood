@@ -1,9 +1,334 @@
 namespace bloodkit.sqlite
 
+// ---------------------------------------------------------------------------
+// Hardened WAL SQLite Opener (random SipKey), Migrations & Transaction Runner
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5_000i64
+pub const DEFAULT_BUSY_MAX_TRIES: i64 = 40i64
+
+@derive(Eq, Show)
+pub struct Migration {
+    pub version: i64
+    pub sql: str
+}
+
+@derive(Eq, Show)
+pub struct BusyStats {
+    pub retries: u64 = 0u64
+    pub total_backoff_ms: u64 = 0u64
+    pub transactions: u64 = 0u64
+    pub rollbacks: u64 = 0u64
+    pub rows_affected: u64 = 0u64
+}
+
+pub struct SqlStmt {
+    pub sql: str
+    pub params: Vec<bsqlite.OwnedVal> = []
+}
+
 pub fn package_name() -> str {
     "bloodkit.sqlite"
 }
 
-test "bootstrap bloodkit.sqlite package_name" {
-    assert package_name() == "bloodkit.sqlite"
+pub fn sql_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Text(std.bytes.of_str(s))
+}
+
+pub fn sql_int(v: i64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(v)
+}
+
+pub fn sql_real(v: f64) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Real(v)
+}
+
+pub fn sql_bool(v: bool) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Int(if v { 1i64 } else { 0i64 })
+}
+
+pub fn sql_null() -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.Null
+}
+
+pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
+    if idx >= row.vals.len() { return "" }
+    match row.vals[idx] {
+        .Null => ""
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        .Text(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Blob(bs) => std.text.from_utf8_lossy(bs.view_of())
+    }
+}
+
+pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
+    if idx >= row.vals.len() { return 0i64 }
+    match row.vals[idx] {
+        .Int(n) => n
+        .Real(f) => f.to_i64()
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
+        }
+        .Null | .Blob(_) => 0i64
+    }
+}
+
+pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
+    if idx >= row.vals.len() { return 0.0 }
+    match row.vals[idx] {
+        .Real(f) => f
+        .Int(n) => n.to_f64()
+        .Text(bs) => {
+            let s = std.text.from_utf8_lossy(bs.view_of())
+            try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => 0.0 }
+        }
+        .Null | .Blob(_) => 0.0
+    }
+}
+
+pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
+    row_i64(row, idx) != 0i64
+}
+
+priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { bsqlite.Error } {
+    try {
+        std.crypto.SipKey.random()?
+    } catch {
+        std.os.Errno { .. } => fail bsqlite.Error.Io
+    }
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        let dir = std.path.parent(path)?
+        if !dir.is_empty() && dir != "." {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        true
+    } catch {
+        std.NotFound { .. } | std.sys.IoError { .. } => false
+    }
+}
+
+priv fn apply_connection_pragmas(mut db: bsqlite.Database, enable_wal: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+    let _ = db.exec("PRAGMA busy_timeout=5000")?
+    let _ = db.exec("PRAGMA foreign_keys=ON")?
+    // bsqlite intentionally rejects temp_store=MEMORY (returns Error.Unsupported
+    // because large sorts spill to an unlinked file); apply MEMORY when supported
+    // and fall back cleanly to DEFAULT otherwise.
+    match try db.exec("PRAGMA temp_store=MEMORY") {
+        .Ok(_) => ()
+        .Err(.Unsupported) => { let _ = db.exec("PRAGMA temp_store=DEFAULT")? }
+        .Err(e) => fail e
+    }
+    let _ = db.exec("PRAGMA synchronous=NORMAL")?
+    if enable_wal {
+        let cur = db.query("PRAGMA journal_mode")?
+        let is_wal = if !cur.rows.is_empty() {
+            let mode = row_str(cur.rows[0u64], 0u64)
+            mode == "wal" || mode == "WAL"
+        } else {
+            false
+        }
+        if !is_wal {
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+        }
+    }
+}
+
+/// Opens an in-memory SQLite database with a random SipKey and hardened PRAGMAs.
+pub fn open_memory_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    let key = random_sip_key()?
+    let db = bsqlite.Database.open_memory_rw_with_key(key)?
+    let res = try apply_connection_pragmas(mut db, false)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+/// Opens a file-backed (or `:memory:`) SQLite DB with random SipKey, WAL mode,
+/// synchronous=NORMAL, temp_store=MEMORY, foreign_keys=ON, busy_timeout=5000.
+pub fn open_wal_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    if path == ":memory:" {
+        return open_memory_db()?
+    }
+    let key = random_sip_key()?
+    let db = match move try bsqlite.Database.open_rw_with_key(path, key) {
+        .Ok(opened) => move opened
+        .Err(_) => {
+            ensure_parent_dir(path)
+            bsqlite.Database.open_rw_with_key(path, key)?
+        }
+    }
+    let res = try apply_connection_pragmas(mut db, true)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+pub fn busy_backoff_ms(attempt: i64) -> i64 {
+    if attempt < 6i64 { 1i64 << attempt } else { 50i64 }
+}
+
+priv fn sleep_busy_backoff(mut stats: BusyStats, attempt: i64) needs { std.sys.Clock } {
+    let ms = busy_backoff_ms(attempt)
+    stats.retries += 1u64
+    stats.total_backoff_ms += ms.to_u64()
+    std.time.sleep(std.time.millis(ms))
+}
+
+/// Opens a WAL DB with exponential backoff on `bsqlite.Error.Busy`, recording telemetry.
+pub fn open_wal_db_retry(
+    path: str,
+    max_tries: i64,
+    mut stats: BusyStats,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let limit = if max_tries <= 0i64 { DEFAULT_BUSY_MAX_TRIES } else { max_tries }
+    let attempt = 0i64
+    while attempt < limit {
+        match move try open_wal_db(path) {
+            .Ok(db) => return move db
+            .Err(.Busy) => sleep_busy_backoff(mut stats, attempt)
+            .Err(e) => fail e
+        }
+        attempt += 1i64
+    }
+    open_wal_db(path)?
+}
+
+// ---------------------------------------------------------------------------
+// Fast user_version Migration Runner
+// ---------------------------------------------------------------------------
+
+pub fn current_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query("PRAGMA user_version")?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+priv fn latest_migration_version(migrations: [Migration]) -> i64 {
+    let max_v = 0i64
+    for m in migrations {
+        if m.version > max_v { max_v = m.version }
+    }
+    max_v
+}
+
+/// Applies pending monotonically-versioned migrations in a single transaction.
+/// Fast-paths in 1 read (`PRAGMA user_version`) with zero write locks when up to date.
+pub fn apply_migrations(
+    mut db: bsqlite.Database,
+    migrations: [Migration],
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if migrations.is_empty() { return 0u64 }
+    let latest = latest_migration_version(migrations)
+    let cur = current_user_version(mut db)?
+    if cur >= latest { return 0u64 }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let applied = 0u64
+    let run_res = try {
+        let highest = cur
+        for m in migrations {
+            if m.version <= cur { continue }
+            if !m.sql.trim().is_empty() {
+                let _ = db.exec(m.sql)?
+            }
+            if m.version > highest { highest = m.version }
+            applied += 1u64
+        }
+        let _ = db.exec("PRAGMA user_version = ${highest}")?
+        let _ = db.exec("COMMIT")?
+    }
+    if run_res is .Err(e) {
+        let _rb = try db.exec("ROLLBACK")
+        fail e
+    }
+    applied
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Row Batch Transaction Helper + Busy-Retry Telemetry
+// ---------------------------------------------------------------------------
+
+priv fn begin_immediate_retry(
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    max_tries: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let limit = if max_tries <= 0i64 { DEFAULT_BUSY_MAX_TRIES } else { max_tries }
+    let attempt = 0i64
+    while attempt < limit {
+        match try db.exec("BEGIN IMMEDIATE") {
+            .Ok(_) => return
+            .Err(.Busy) => sleep_busy_backoff(mut stats, attempt)
+            .Err(e) => fail e
+        }
+        attempt += 1i64
+    }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+}
+
+/// Executes a batch of parameterized statements atomically inside `BEGIN IMMEDIATE ... COMMIT`,
+/// retrying `Busy` locks with exponential backoff and updating `BusyStats` telemetry.
+pub fn run_in_tx(
+    mut db: bsqlite.Database,
+    stmts: [SqlStmt],
+    mut stats: BusyStats,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if stmts.is_empty() { return 0u64 }
+    begin_immediate_retry(mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
+    let executed = 0u64
+    let batch_res = try {
+        for s in stmts {
+            if s.params.is_empty() {
+                let _ = db.exec(s.sql)?
+            } else {
+                let _ = db.exec_params(s.sql, s.params.view_of())?
+            }
+            executed += 1u64
+        }
+        let _ = db.exec("COMMIT")?
+    }
+    if batch_res is .Err(e) {
+        let _rb = try db.exec("ROLLBACK")
+        stats.rollbacks += 1u64
+        fail e
+    }
+    stats.transactions += 1u64
+    stats.rows_affected += executed
+    executed
+}
+
+/// Multi-row batch insert helper: executes one parameterized SQL statement for each row
+/// inside a single atomic transaction with busy-retry telemetry.
+pub fn batch_insert_in_tx(
+    mut db: bsqlite.Database,
+    insert_sql: str,
+    rows: [Vec<bsqlite.OwnedVal>],
+    mut stats: BusyStats,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if rows.is_empty() { return 0u64 }
+    begin_immediate_retry(mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
+    let inserted = 0u64
+    let batch_res = try {
+        for r in rows {
+            let _ = db.exec_params(insert_sql, r.view_of())?
+            inserted += 1u64
+        }
+        let _ = db.exec("COMMIT")?
+    }
+    if batch_res is .Err(e) {
+        let _rb = try db.exec("ROLLBACK")
+        stats.rollbacks += 1u64
+        fail e
+    }
+    stats.transactions += 1u64
+    stats.rows_affected += inserted
+    inserted
 }

@@ -1,9 +1,313 @@
 namespace bloodkit.mcp
 
+// ---------------------------------------------------------------------------
+// High-Speed Stdio JSON-RPC 2.0 MCP Server & Zero-Arg Schema Fast-Path
+// ---------------------------------------------------------------------------
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+
+@derive(Eq, Show)
+pub struct McpTool {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str = "{\"type\":\"object\",\"properties\":{}}"
+    pub money_gated: bool = false
+    pub auto_heal_allowed: bool = true
+}
+
+@derive(Eq, Show)
+pub struct McpServerInfo {
+    pub name: str = "bloodkit-mcp"
+    pub version: str = "0.1.0"
+    pub protocol_version: str = MCP_PROTOCOL_VERSION
+}
+
+@derive(Eq, Show)
+pub struct McpRequest {
+    pub id_raw: str = "null"
+    pub has_id: bool = false
+    pub method: str = ""
+    pub tool_name: str = ""
+    pub args_json: str = "{}"
+}
+
+@derive(Eq, Show)
+pub struct McpResponse {
+    pub ok: bool = true
+    pub is_error: bool = false
+    pub text: str = ""
+    pub error_code: i64 = 0i64
+    pub error_message: str = ""
+    pub money_gated: bool = false
+    pub auto_heal_allowed: bool = true
+}
+
+@derive(Eq, Show)
+pub struct McpServer {
+    pub info: McpServerInfo
+    pub tools: Vec<McpTool>
+    priv cached_init_result: str
+    priv cached_tools_list_result: str
+}
+
 pub fn package_name() -> str {
     "bloodkit.mcp"
 }
 
-test "bootstrap bloodkit.mcp package_name" {
-    assert package_name() == "bloodkit.mcp"
+pub fn mcp_ok(text: str) -> McpResponse {
+    McpResponse { ok: true, is_error: false, text: text.clone() }
+}
+
+pub fn mcp_tool_err(text: str) -> McpResponse {
+    McpResponse { ok: false, is_error: true, text: text.clone() }
+}
+
+pub fn mcp_rpc_err(code: i64, message: str) -> McpResponse {
+    McpResponse { ok: false, is_error: true, error_code: code, error_message: message.clone() }
+}
+
+priv fn build_init_result(info: McpServerInfo) -> str {
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("protocolVersion", if info.protocol_version.is_empty() { MCP_PROTOCOL_VERSION } else { info.protocol_version })
+    w.key("capabilities")
+    w.begin_object()
+    w.key("tools")
+    w.begin_object()
+    w.end_object()
+    w.end_object()
+    w.key("serverInfo")
+    w.begin_object()
+    w.field_str("name", info.name)
+    w.field_str("version", info.version)
+    w.end_object()
+    w.end_object()
+    w.finish()
+}
+
+priv fn push_tool_json(mut w: std.json.Writer, tool: McpTool) {
+    w.begin_object()
+    w.field_str("name", tool.name)
+    w.field_str("description", tool.description)
+    let schema = if tool.input_schema_json.trim().is_empty() { "{\"type\":\"object\",\"properties\":{}}" } else { tool.input_schema_json }
+    try {
+        w.field_raw("inputSchema", schema)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("inputSchema")
+            w.begin_object()
+            w.field_str("type", "object")
+            w.end_object()
+        }
+    }
+    w.key("annotations")
+    w.begin_object()
+    w.field_bool("money_gated", tool.money_gated)
+    w.field_bool("auto_heal_allowed", if tool.money_gated { false } else { tool.auto_heal_allowed })
+    w.end_object()
+    w.end_object()
+}
+
+priv fn build_tools_list_result(tools: [McpTool]) -> str {
+    let w = std.json.Writer.with_capacity(tools.len() * 192u64 + 64u64)
+    w.begin_object()
+    w.key("tools")
+    w.begin_array()
+    for t in tools {
+        push_tool_json(mut w, t)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+/// Builds an `McpServer` with pre-serialized `initialize` and `tools/list` payloads
+/// for zero-allocation fast-path JSON-RPC dispatch.
+pub fn new_mcp_server(info: McpServerInfo, tools: Vec<McpTool>) -> McpServer {
+    let init_json = build_init_result(info.clone())
+    let list_json = build_tools_list_result(tools.view_of())
+    McpServer {
+        info: info.clone(),
+        tools: tools.clone(),
+        cached_init_result: init_json,
+        cached_tools_list_result: list_json,
+    }
+}
+
+pub fn encode_jsonrpc_result(id_raw: str, result_raw: str) -> str {
+    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"result\":${result_raw}}"
+}
+
+pub fn encode_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
+    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    let w = std.json.Writer.with_capacity(message.len() + 64u64)
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"error\":${w.finish()}}"
+}
+
+priv fn encode_tool_call_result(res: McpResponse) -> str {
+    let w = std.json.Writer.with_capacity(res.text.len() + 128u64)
+    w.begin_object()
+    w.key("content")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "text")
+    w.field_str("text", res.text)
+    w.end_object()
+    w.end_array()
+    w.field_bool("isError", res.is_error || !res.ok)
+    if res.money_gated {
+        w.key("_meta")
+        w.begin_object()
+        w.field_bool("money_gated", true)
+        w.field_bool("auto_heal_allowed", false)
+        w.end_object()
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn extract_tools_call_params(root: std.json.Cursor) -> (str, str) {
+    let params_opt = try { root.get_field("params")? } catch { std.json.Bad { .. } => .None }
+    match params_opt {
+        .None => ("", "{}")
+        .Some(pc) => {
+            let name = try { pc.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+            let args_raw = match (try { pc.get_field("arguments")? } catch { std.json.Bad { .. } => .None }) {
+                .Some(ac) => try { std.text.from_utf8_lossy(ac.raw()?) } catch { std.json.Bad { .. } => "{}" }
+                .None => "{}"
+            }
+            (name, args_raw)
+        }
+    }
+}
+
+/// Parses a single JSON-RPC 2.0 MCP line into `McpRequest`, returning a JSON-RPC
+/// error `McpResponse` (`-32700` parse error or `-32600` invalid request) on failure.
+pub fn parse_rpc_line(line: str) -> Result<McpRequest, McpResponse> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .Err(mcp_rpc_err(-32600i64, "Invalid Request: empty line")) }
+    let bs = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bs.view_of())
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid JSON")) }
+    if !(kind is .Object) {
+        return .Err(mcp_rpc_err(-32600i64, "Invalid Request: expected JSON object"))
+    }
+    let has_id = false
+    let id_raw = "null"
+    let method = ""
+    let rpc_ver = ""
+    let ok = try {
+        if root.get_field("id")? is .Some(id_c) {
+            has_id = true
+            id_raw = std.text.from_utf8_lossy(id_c.raw()?)
+        }
+        method = root.str_or("method", "")?
+        rpc_ver = root.str_or("jsonrpc", "2.0")?
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !ok { return .Err(mcp_rpc_err(-32700i64, "Parse error: malformed JSON-RPC fields")) }
+    if rpc_ver != "2.0" { return .Err(mcp_rpc_err(-32600i64, "Invalid Request: jsonrpc must be 2.0")) }
+    if method.is_empty() { return .Err(mcp_rpc_err(-32600i64, "Invalid Request: missing method")) }
+    let (tool_name, args_json) = if method == "tools/call" {
+        extract_tools_call_params(root)
+    } else {
+        ("", "{}")
+    }
+    .Ok(McpRequest {
+        id_raw: id_raw,
+        has_id: has_id,
+        method: method,
+        tool_name: tool_name,
+        args_json: args_json,
+    })
+}
+
+priv fn find_registered_tool(tools: [McpTool], name: str) -> Option<McpTool> {
+    for t in tools {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+/// Dispatches one JSON-RPC 2.0 MCP line. Uses zero-arg cached fast paths for
+/// `initialize`, `ping`, and `tools/list`; returns `.None` for notifications.
+pub fn dispatch_rpc_line(
+    server: McpServer,
+    line: str,
+    handler: (str, str) -> McpResponse,
+) -> Option<str> {
+    if line.trim().is_empty() { return .None }
+    let req = match parse_rpc_line(line) {
+        .Ok(r) => r
+        .Err(err) => return .Some(encode_jsonrpc_error("null", err.error_code, err.error_message))
+    }
+    if req.method.starts_with("notifications/") || !req.has_id { return .None }
+    if req.method == "initialize" {
+        return .Some(encode_jsonrpc_result(req.id_raw, server.cached_init_result))
+    }
+    if req.method == "ping" {
+        return .Some(encode_jsonrpc_result(req.id_raw, "{}"))
+    }
+    if req.method == "tools/list" {
+        return .Some(encode_jsonrpc_result(req.id_raw, server.cached_tools_list_result))
+    }
+    if req.method == "tools/call" {
+        if req.tool_name.trim().is_empty() {
+            return .Some(encode_jsonrpc_error(req.id_raw, -32602i64, "tools/call requires params.name"))
+        }
+        let tool_opt = find_registered_tool(server.tools.view_of(), req.tool_name)
+        let .Some(tool) = tool_opt else {
+            return .Some(encode_jsonrpc_error(req.id_raw, -32602i64, "Unknown tool: ${req.tool_name}"))
+        }
+        let res = handler(req.tool_name, req.args_json)
+        if tool.money_gated {
+            res.money_gated = true
+            res.auto_heal_allowed = false
+        }
+        if res.error_code != 0i64 {
+            return .Some(encode_jsonrpc_error(req.id_raw, res.error_code, res.error_message))
+        }
+        return .Some(encode_jsonrpc_result(req.id_raw, encode_tool_call_result(res)))
+    }
+    .Some(encode_jsonrpc_error(req.id_raw, -32601i64, "Method not found: ${req.method}"))
+}
+
+priv fn write_stdout_line(resp: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${resp}\n"))
+}
+
+/// Runs the blocking stdio JSON-RPC 2.0 MCP server loop until EOF.
+pub fn run_stdio_loop(
+    server: McpServer,
+    handler: (str, str) -> McpResponse,
+) needs { std.sys.Stdio } {
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => break
+            std.Malformed { .. } => {
+                write_stdout_line(encode_jsonrpc_error("null", -32700i64, "Invalid UTF-8 in JSON-RPC frame"))
+                continue
+            }
+            std.io.TooLong { .. } => {
+                write_stdout_line(encode_jsonrpc_error("null", -32700i64, "JSON-RPC frame exceeds max_line_bytes"))
+                break
+            }
+        }
+        match next {
+            .None => break
+            .Some(line) => {
+                if dispatch_rpc_line(server, line, handler) is .Some(resp) {
+                    write_stdout_line(resp)
+                }
+            }
+        }
+    }
 }

@@ -1,0 +1,276 @@
+namespace bloodkit.mcp
+
+// ---------------------------------------------------------------------------
+// Four-Stops Money-Gate Middleware (Homoglyph/NUL/ZWSP Normalization + Token)
+// ---------------------------------------------------------------------------
+
+pub const MIN_MONEY_APPROVAL_TOKEN_LEN: u64 = 24u64
+pub const MIN_MONEY_APPROVAL_DISTINCT: u64 = 8u64
+
+@derive(Eq, Show)
+pub struct MoneyGatePolicy {
+    pub min_token_len: u64 = MIN_MONEY_APPROVAL_TOKEN_LEN
+    pub min_distinct_chars: u64 = MIN_MONEY_APPROVAL_DISTINCT
+    pub require_mixed_classes: bool = true
+    pub expected_token: str = ""
+    pub extra_blocked_terms: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct MoneyGateDecision {
+    pub allowed: bool = false
+    pub money_gated: bool = false
+    pub auto_heal_allowed: bool = true
+    pub matched_stop: str = ""
+    pub normalized_action: str = ""
+    pub reason: str = ""
+}
+
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+}
+
+priv fn decode_utf8_cp(s: str, i: u64) -> (u32, u64) {
+    let n = s.len()
+    let b0 = s.byte(i)
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    if (b0 & 0xE0u8) == 0xC0u8 && i + 1u64 < n {
+        let cp = ((b0 & 0x1Fu8).to_u32() << 6u32) | (s.byte(i + 1u64) & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if (b0 & 0xF0u8) == 0xE0u8 && i + 2u64 < n {
+        let cp = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((s.byte(i + 1u64) & 0x3Fu8).to_u32() << 6u32)
+            | (s.byte(i + 2u64) & 0x3Fu8).to_u32()
+        return (cp, 3u64)
+    }
+    if (b0 & 0xF8u8) == 0xF0u8 && i + 3u64 < n {
+        let cp = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((s.byte(i + 1u64) & 0x3Fu8).to_u32() << 12u32)
+            | ((s.byte(i + 2u64) & 0x3Fu8).to_u32() << 6u32)
+            | (s.byte(i + 3u64) & 0x3Fu8).to_u32()
+        return (cp, 4u64)
+    }
+    (0u32, 1u64)
+}
+
+priv fn is_invisible_format_cp(cp: u32) -> bool {
+    if cp == 0u32 || cp == 0x00ADu32 || cp == 0x034Fu32 || cp == 0xFEFFu32 { return true }
+    if cp >= 0x200Bu32 && cp <= 0x200Fu32 { return true }
+    if cp >= 0x202Au32 && cp <= 0x202Eu32 { return true }
+    if cp >= 0x2060u32 && cp <= 0x2069u32 { return true }
+    false
+}
+
+priv fn map_cyrillic_greek_homoglyph(cp: u32) -> u8 {
+    // Fullwidth ASCII U+FF01..U+FF5E -> ASCII 0x21..0x7E
+    if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
+        return std.text.ascii_lower((cp - 0xFEE0u32).to_u8())
+    }
+    match cp {
+        // Cyrillic confusables
+        0x0410u32 | 0x0430u32 => 'a'
+        0x0412u32 | 0x0432u32 => 'b'
+        0x0421u32 | 0x0441u32 => 'c'
+        0x0415u32 | 0x0435u32 => 'e'
+        0x041Du32 | 0x043Du32 => 'h'
+        0x0406u32 | 0x0456u32 => 'i'
+        0x0408u32 | 0x0458u32 => 'j'
+        0x041Au32 | 0x043Au32 => 'k'
+        0x041Cu32 | 0x043Cu32 => 'm'
+        0x041Eu32 | 0x043Eu32 => 'o'
+        0x0420u32 | 0x0440u32 => 'p'
+        0x0405u32 | 0x0455u32 => 's'
+        0x0422u32 | 0x0442u32 => 't'
+        0x0423u32 | 0x0443u32 => 'y'
+        0x0425u32 | 0x0445u32 => 'x'
+        // Greek confusables
+        0x0391u32 | 0x03B1u32 => 'a'
+        0x0395u32 | 0x03B5u32 => 'e'
+        0x0399u32 | 0x03B9u32 => 'i'
+        0x039Au32 | 0x03BAu32 => 'k'
+        0x039Du32 | 0x03BDu32 => 'v'
+        0x039Fu32 | 0x03BFu32 => 'o'
+        0x03A1u32 | 0x03C1u32 => 'p'
+        0x03A4u32 | 0x03C4u32 => 't'
+        0x03A7u32 | 0x03C7u32 => 'x'
+        _ => 0u8
+    }
+}
+
+/// Strips NUL, control bytes, zero-width/bidi format characters, folds Cyrillic/Greek
+/// and fullwidth homoglyphs to lowercase ASCII so bypass tricks cannot evade gates.
+pub fn normalize_security_text(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i = 0u64
+    let n = input.len()
+    while i < n {
+        let (cp, step) = decode_utf8_cp(input, i)
+        i += step
+        if is_invisible_format_cp(cp) { continue }
+        if cp < 128u32 {
+            let b = cp.to_u8()
+            if b < 32u8 || b == 127u8 { continue }
+            out.push_byte(std.text.ascii_lower(b))
+        } else {
+            let mapped = map_cyrillic_greek_homoglyph(cp)
+            if mapped != 0u8 { out.push_byte(mapped) }
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn strip_separators(norm: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(norm.len())
+    let i = 0u64
+    while i < norm.len() {
+        let b = norm.byte(i)
+        let keep = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if keep { out.push_byte(b) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn match_four_stops_trigger(compact: str, extra: [str]) -> str {
+    let stop1: [str; 9] = ["payment", "billing", "checkout", "stripe", "charge", "invoice", "purchase", "paidplan", "subscribe"]
+    for kw in stop1 { if compact.contains(kw) { return "spend_or_billing:${kw}" } }
+
+    let stop2: [str; 6] = ["refund", "payout", "withdraw", "wiretransfer", "creditmemo", "paymentaccount"]
+    for kw in stop2 { if compact.contains(kw) { return "refund_or_payout:${kw}" } }
+
+    let stop3: [str; 7] = ["adbudget", "budgetincrease", "spendlimit", "liveprice", "pricechange", "pricing", "bidcap"]
+    for kw in stop3 { if compact.contains(kw) { return "budget_or_price:${kw}" } }
+
+    let stop4: [str; 5] = ["lockedgate", "sendexternal", "emailcustomer", "dmhuman", "outreachsend"]
+    for kw in stop4 { if compact.contains(kw) { return "external_or_gate:${kw}" } }
+
+    for custom in extra {
+        let c = strip_separators(normalize_security_text(custom))
+        if !c.is_empty() && compact.contains(c) { return "custom_stop:${c}" }
+    }
+    ""
+}
+
+priv fn count_distinct_bytes(s: str) -> u64 {
+    let seen = Vec.new<u8>()
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let found = false
+        for prev in seen {
+            if prev == b { found = true; break }
+        }
+        if !found { seen.push(b) }
+        i += 1u64
+    }
+    seen.len()
+}
+
+priv fn char_class_count(s: str) -> u64 {
+    let has_lo = false
+    let has_hi = false
+    let has_dig = false
+    let has_sym = false
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' { has_lo = true }
+        else if b >= 'A' && b <= 'Z' { has_hi = true }
+        else if b >= '0' && b <= '9' { has_dig = true }
+        else { has_sym = true }
+        i += 1u64
+    }
+    (if has_lo { 1u64 } else { 0u64 })
+        + (if has_hi { 1u64 } else { 0u64 })
+        + (if has_dig { 1u64 } else { 0u64 })
+        + (if has_sym { 1u64 } else { 0u64 })
+}
+
+priv fn is_weak_placeholder_token(token: str) -> bool {
+    let lo = normalize_security_text(token)
+    lo.contains("approved") || lo.contains("override") || lo.contains("bypass") || lo.contains("password") || lo.contains("12345678")
+}
+
+/// Validates approval token length (`>= 24` by default), character diversity,
+/// absence of whitespace/control chars, and mixed character classes.
+pub fn is_strong_approval_token(token: str, policy: MoneyGatePolicy) -> bool {
+    let min_len = if policy.min_token_len < MIN_MONEY_APPROVAL_TOKEN_LEN { MIN_MONEY_APPROVAL_TOKEN_LEN } else { policy.min_token_len }
+    if token.len() < min_len { return false }
+    let i = 0u64
+    while i < token.len() {
+        let b = token.byte(i)
+        if b <= 32u8 || b >= 127u8 { return false }
+        i += 1u64
+    }
+    if is_weak_placeholder_token(token) { return false }
+    let min_dist = if policy.min_distinct_chars == 0u64 { MIN_MONEY_APPROVAL_DISTINCT } else { policy.min_distinct_chars }
+    if count_distinct_bytes(token) < min_dist { return false }
+    if policy.require_mixed_classes && char_class_count(token) < 2u64 { return false }
+    true
+}
+
+/// Evaluates the Four-Stops Money-Gate on `(action, category, text)` with Unicode
+/// homoglyph/NUL/ZWSP normalization, failing closed unless a strong approval token
+/// matches `policy.expected_token` in constant time. Always sets `money_gated: true`
+/// and `auto_heal_allowed: false` whenever a money stop is matched.
+pub fn check_money_gate(
+    policy: MoneyGatePolicy,
+    action: str,
+    category: str,
+    text: str,
+    approval_token: str,
+) -> MoneyGateDecision {
+    let norm_act = normalize_security_text(action)
+    let norm_cat = normalize_security_text(category)
+    let norm_txt = normalize_security_text(text)
+    let compact = "${strip_separators(norm_act)} ${strip_separators(norm_cat)} ${strip_separators(norm_txt)}"
+    let hit = match_four_stops_trigger(compact, policy.extra_blocked_terms.view_of())
+    if hit.is_empty() {
+        return MoneyGateDecision {
+            allowed: true,
+            money_gated: false,
+            auto_heal_allowed: true,
+            normalized_action: norm_act,
+            reason: "non-money action permitted",
+        }
+    }
+    if !is_strong_approval_token(approval_token, policy) {
+        return MoneyGateDecision {
+            allowed: false,
+            money_gated: true,
+            auto_heal_allowed: false,
+            matched_stop: hit,
+            normalized_action: norm_act,
+            reason: "Four-Stops money gate: requires strong >=24-char high-entropy founder approval token",
+        }
+    }
+    if policy.expected_token.is_empty() || !is_strong_approval_token(policy.expected_token, policy) {
+        return MoneyGateDecision {
+            allowed: false,
+            money_gated: true,
+            auto_heal_allowed: false,
+            matched_stop: hit,
+            normalized_action: norm_act,
+            reason: "Four-Stops money gate: no valid expected approval token configured (fail-closed)",
+        }
+    }
+    if !constant_time_eq(approval_token, policy.expected_token) {
+        return MoneyGateDecision {
+            allowed: false,
+            money_gated: true,
+            auto_heal_allowed: false,
+            matched_stop: hit,
+            normalized_action: norm_act,
+            reason: "Four-Stops money gate: approval token mismatch",
+        }
+    }
+    MoneyGateDecision {
+        allowed: true,
+        money_gated: true,
+        auto_heal_allowed: false,
+        matched_stop: hit,
+        normalized_action: norm_act,
+        reason: "Four-Stops money gate: explicitly approved via verified founder token",
+    }
+}

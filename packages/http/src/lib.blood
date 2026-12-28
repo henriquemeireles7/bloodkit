@@ -1,9 +1,434 @@
 namespace bloodkit.http
 
+// ---------------------------------------------------------------------------
+// Core Constants, Types, Response Builders, Encoding, Query/Form/Cookie APIs
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MAX_HEADER_BYTES: u64 = 65_536u64
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 8_388_608u64
+pub const DEFAULT_READ_TIMEOUT_MS: i64 = 5_000i64
+pub const DEFAULT_IDLE_TIMEOUT_MS: i64 = 15_000i64
+pub const DEFAULT_IDLE_CONN_CAP: u64 = 64u64
+pub const DEFAULT_MAX_KEEPALIVE_REQS: u64 = 100u64
+
+/// Hardened default security headers (strict CSP with NO 'unsafe-inline' in script-src).
+pub const DEFAULT_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\n"
+
+/// Strict sandbox CSP for untrusted user-hosted static HTML sites.
+pub const SANDBOX_SITE_CSP: str = "sandbox allow-scripts allow-forms; connect-src 'none'; form-action 'none'"
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str = "GET"
+    pub path: str = "/"
+    pub query: str = ""
+    pub version: str = "HTTP/1.1"
+    pub host: str = ""
+    pub origin: str = ""
+    pub referer: str = ""
+    pub fetch_site: str = ""
+    pub auth_header: str = ""
+    pub cookie_header: str = ""
+    pub content_type: str = ""
+    pub content_length: u64 = 0u64
+    pub keep_alive: bool = true
+    pub headers: Vec<HttpHeader> = []
+    pub body: str = ""
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16 = 200u16
+    pub status_text: str = "OK"
+    pub content_type: str = "application/json; charset=utf-8"
+    pub body: str = ""
+    pub cache_control: str = "no-cache"
+    pub extra_headers: Vec<HttpHeader> = []
+    pub keep_alive: bool = false
+    pub is_sse: bool = false
+    pub use_sandbox_csp: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ServerConfig {
+    pub bind_host: str = "127.0.0.1"
+    pub port: u16 = 8080u16
+    pub api_token: str = ""
+    pub extra_hosts: str = ""
+    pub max_header_bytes: u64 = DEFAULT_MAX_HEADER_BYTES
+    pub max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES
+    pub read_timeout_ms: i64 = DEFAULT_READ_TIMEOUT_MS
+    pub idle_timeout_ms: i64 = DEFAULT_IDLE_TIMEOUT_MS
+    pub idle_conn_cap: u64 = DEFAULT_IDLE_CONN_CAP
+    pub max_keepalive_requests: u64 = DEFAULT_MAX_KEEPALIVE_REQS
+    pub require_origin_for_mutations: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ClientOptions {
+    pub allow_loopback: bool = false
+    pub timeout_ms: i64 = 5_000i64
+    pub max_response_bytes: u64 = 4_194_304u64
+    pub headers: Vec<HttpHeader> = []
+}
+
+@derive(Eq, Show)
+pub struct ClientResponse {
+    pub status: u16 = 0u16
+    pub status_text: str = ""
+    pub headers: Vec<HttpHeader> = []
+    pub body: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum ParseError {
+    BadRequest,
+    PayloadTooLarge,
+    HeadersTooLarge,
+    Smuggling,
+    HeaderInjection,
+    Timeout,
+}
+
 pub fn package_name() -> str {
     "bloodkit.http"
 }
 
-test "bootstrap bloodkit.http package_name" {
-    assert package_name() == "bloodkit.http"
+pub fn status_reason(status: u16) -> str {
+    match status {
+        200u16 => "OK"
+        201u16 => "Created"
+        204u16 => "No Content"
+        302u16 => "Found"
+        304u16 => "Not Modified"
+        400u16 => "Bad Request"
+        401u16 => "Unauthorized"
+        403u16 => "Forbidden"
+        404u16 => "Not Found"
+        405u16 => "Method Not Allowed"
+        408u16 => "Request Timeout"
+        409u16 => "Conflict"
+        413u16 => "Payload Too Large"
+        422u16 => "Unprocessable Entity"
+        429u16 => "Too Many Requests"
+        431u16 => "Request Header Fields Too Large"
+        503u16 => "Service Unavailable"
+        _ => "Internal Server Error"
+    }
+}
+
+pub fn ascii_lower_str(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+pub fn has_crlf_or_nul(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn is_valid_header_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 { return false }
+    let i = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == ':' { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn is_valid_header_value(value: str) -> bool {
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if (b < 32u8 && b != '\t') || b == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+pub fn with_header(res: HttpResponse, name: str, value: str) -> Result<HttpResponse, str> {
+    if !is_valid_header_name(name) { return .Err("invalid header name") }
+    if !is_valid_header_value(value) { return .Err("CRLF or control byte in header value") }
+    let out = res.clone()
+    out.extra_headers.push(HttpHeader { name: name.clone(), value: value.clone() })
+    .Ok(out)
+}
+
+pub fn json_response(status: u16, body_json: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: "application/json; charset=utf-8",
+        body: body_json.clone(),
+    }
+}
+
+pub fn text_response(status: u16, body_text: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: "text/plain; charset=utf-8",
+        body: body_text.clone(),
+    }
+}
+
+pub fn html_response(status: u16, body_html: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: "text/html; charset=utf-8",
+        body: body_html.clone(),
+    }
+}
+
+pub fn sandbox_html_response(status: u16, body_html: str) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: "text/html; charset=utf-8",
+        body: body_html.clone(),
+        use_sandbox_csp: true,
+    }
+}
+
+pub fn error_response(status: u16, message: str) -> HttpResponse {
+    let w = std.json.Writer.with_capacity(message.len() + 64u64)
+    w.begin_object()
+    w.field_bool("ok", false)
+    w.field_i64("status", status.to_i64())
+    w.field_str("error", message)
+    w.end_object()
+    json_response(status, w.finish())
+}
+
+priv fn sanitize_sse_field(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != '\r' && b != '\n' && b != 0u8 { out.push_byte(b) }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn encode_sse_event(event_name: str, data: str, event_id: str) -> str {
+    let clean_ev = sanitize_sse_field(event_name.trim())
+    let clean_id = sanitize_sse_field(event_id.trim())
+    let out = std.bytes.Bytes.with_capacity(data.len() + clean_ev.len() + clean_id.len() + 32u64)
+    if !clean_id.is_empty() {
+        out.push_bytes("id: ")
+        out.push_bytes(clean_id)
+        out.push_byte('\n')
+    }
+    if !clean_ev.is_empty() {
+        out.push_bytes("event: ")
+        out.push_bytes(clean_ev)
+        out.push_byte('\n')
+    }
+    for line in data.split("\n") {
+        let clean = if line.ends_with("\r") { line[0u64..(line.len() - 1u64)].clone() } else { line.clone() }
+        out.push_bytes("data: ")
+        out.push_bytes(clean)
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn sse_response(event_name: str, data: str, event_id: str) -> HttpResponse {
+    HttpResponse {
+        status: 200u16,
+        status_text: "OK",
+        content_type: "text/event-stream; charset=utf-8",
+        body: "retry: 3000\n${encode_sse_event(event_name, data, event_id)}",
+        cache_control: "no-cache",
+        keep_alive: false,
+        is_sse: true,
+    }
+}
+
+priv fn push_safe_sec_headers(mut out: std.bytes.Bytes, use_sandbox_csp: bool) {
+    if !use_sandbox_csp {
+        out.push_bytes(DEFAULT_SEC_HEADERS)
+        return
+    }
+    out.push_bytes("X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: ")
+    out.push_bytes(SANDBOX_SITE_CSP)
+    out.push_bytes("\r\n")
+}
+
+priv fn push_extra_headers(mut out: std.bytes.Bytes, headers: [HttpHeader]) {
+    for h in headers {
+        if is_valid_header_name(h.name) && is_valid_header_value(h.value) {
+            out.push_bytes(h.name)
+            out.push_bytes(": ")
+            out.push_bytes(h.value)
+            out.push_bytes("\r\n")
+        }
+    }
+}
+
+priv fn push_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) {
+    let status_txt = if is_valid_header_value(res.status_text) && !res.status_text.is_empty() {
+        res.status_text.clone()
+    } else {
+        status_reason(res.status)
+    }
+    let ctype = if is_valid_header_value(res.content_type) && !res.content_type.is_empty() {
+        res.content_type.clone()
+    } else {
+        "application/octet-stream"
+    }
+    let cache = if is_valid_header_value(res.cache_control) && !res.cache_control.is_empty() {
+        res.cache_control.clone()
+    } else {
+        "no-cache"
+    }
+    out.push_bytes("HTTP/1.1 ")
+    out.push_bytes(std.text.show(res.status))
+    out.push_byte(' ')
+    out.push_bytes(status_txt)
+    out.push_bytes("\r\nContent-Type: ")
+    out.push_bytes(ctype)
+    if !res.is_sse {
+        out.push_bytes("\r\nContent-Length: ")
+        out.push_bytes(std.text.show(res.body.len()))
+    }
+    out.push_bytes("\r\nCache-Control: ")
+    out.push_bytes(cache)
+    out.push_bytes("\r\n")
+    push_safe_sec_headers(mut out, res.use_sandbox_csp)
+    push_extra_headers(mut out, res.extra_headers.view_of())
+    if res.keep_alive && !res.is_sse {
+        out.push_bytes("Connection: keep-alive\r\n\r\n")
+    } else {
+        out.push_bytes("Connection: close\r\n\r\n")
+    }
+}
+
+pub fn encode_headers(res: HttpResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    push_wire_headers(mut out, res)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn encode_response(res: HttpResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(res.body.len() + 384u64)
+    push_wire_headers(mut out, res)
+    out.push_bytes(res.body)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn get_header(req: HttpRequest, name: str) -> str {
+    let target = ascii_lower_str(name.trim())
+    for h in req.headers {
+        if h.name == target { return h.value.clone() }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------
+// URL Decoding, Query, Form-Urlencoded & Cookie Parsing
+// ---------------------------------------------------------------------------
+
+priv fn range_has_pct_or_plus(s: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = s.byte(i)
+        if b == '%' || b == '+' { return true }
+        i += 1u64
+    }
+    false
+}
+
+pub fn url_decode(s: str) -> str {
+    if !range_has_pct_or_plus(s, 0u64, s.len()) { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            let decoded = false
+            if std.enc.hex_nibble(s.byte(i + 1u64)) is .Some(hi) {
+                if std.enc.hex_nibble(s.byte(i + 2u64)) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    decoded = true
+                }
+            }
+            if !decoded { out.push_byte('%'); i += 1u64 }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_query(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if query.is_empty() { return out }
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { std.NotFound { .. } => .None }
+        if eq_opt is .Some(eq) {
+            out.push((url_decode(pair[0u64..eq].clone()), url_decode(pair[(eq + 1u64)..pair.len()].clone())))
+        } else {
+            out.push((url_decode(pair), ""))
+        }
+    }
+    out
+}
+
+pub fn query_param(query: str, key: str) -> str {
+    if query.is_empty() || key.is_empty() { return "" }
+    for pair in parse_query(query) {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+pub fn parse_form_urlencoded(body: str) -> Vec<(str, str)> {
+    parse_query(body)
+}
+
+pub fn parse_cookies(cookie_header: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if cookie_header.is_empty() { return out }
+    for part in cookie_header.split(";") {
+        let t = part.trim()
+        if t.is_empty() { continue }
+        let eq_opt: Option<u64> = try { .Some(t.find("=")?) } catch { std.NotFound { .. } => .None }
+        if eq_opt is .Some(eq) {
+            let k = t[0u64..eq].trim()
+            let v = t[(eq + 1u64)..t.len()].trim()
+            if !k.is_empty() { out.push((k, v)) }
+        }
+    }
+    out
+}
+
+pub fn get_cookie(req: HttpRequest, name: str) -> str {
+    if name.is_empty() { return "" }
+    for pair in parse_cookies(req.cookie_header) {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
 }

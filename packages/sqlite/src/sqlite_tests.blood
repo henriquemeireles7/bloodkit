@@ -1,0 +1,145 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// Temp-DB WAL, Migration, FTS5, Batch TX & SQLi Security Tests
+// ---------------------------------------------------------------------------
+
+test "bootstrap bloodkit.sqlite package_name and ident validator" {
+    assert package_name() == "bloodkit.sqlite"
+    assert is_safe_ident("users")
+    assert is_safe_ident("_items_v2")
+    assert !is_safe_ident("")
+    assert !is_safe_ident("1bad")
+    assert !is_safe_ident("users; DROP TABLE x")
+    assert !is_safe_ident("users.secret")
+    assert !is_safe_ident("users\"quote")
+}
+
+test "security: readonly SQL guard blocks pragma_* TVFs, load_extension, attach, multi-stmt and DML/DDL" {
+    assert is_safe_readonly_sql("SELECT id, name FROM notes WHERE id = ?1")
+    assert is_safe_readonly_sql("WITH cte AS (SELECT 1 AS x) SELECT x FROM cte;")
+    assert is_safe_readonly_sql("SELECT 'DELETE FROM users; PRAGMA_table_info' AS literal_ok")
+
+    // Blocked PRAGMA & pragma_* table-valued functions
+    assert !is_safe_readonly_sql("SELECT * FROM pragma_table_info('users')")
+    assert !is_safe_readonly_sql("SELECT * FROM PRAGMA_DATABASE_LIST")
+    assert !is_safe_readonly_sql("SELECT * FROM \"pragma_compile_options\"")
+    assert !is_safe_readonly_sql("PRAGMA journal_mode=DELETE")
+
+    // Blocked load_extension, attach, multi-statement, write DML/DDL, comment desync
+    assert !is_safe_readonly_sql("SELECT load_extension('/tmp/evil.so')")
+    assert !is_safe_readonly_sql("ATTACH DATABASE '/tmp/pwn.db' AS pwn")
+    assert !is_safe_readonly_sql("SELECT 1; DELETE FROM notes")
+    assert !is_safe_readonly_sql("DELETE FROM notes")
+    assert !is_safe_readonly_sql("UPDATE notes SET body = 'x'")
+    assert !is_safe_readonly_sql("INSERT INTO notes VALUES (1, 'x')")
+    assert !is_safe_readonly_sql("DROP TABLE notes")
+    assert !is_safe_readonly_sql("/* select -- */ DELETE FROM notes")
+    assert !is_safe_readonly_sql("/* unterminated comment SELECT 1")
+    assert !is_safe_readonly_sql("SELECT 'unterminated string")
+}
+
+test "live temp-DB: WAL pragmas and idempotent user_version migrations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-sqlite-wal")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(root, "wal.db")
+
+        let db = open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+
+        let jm = db.query("PRAGMA journal_mode")?
+        assert row_str(jm.rows[0u64], 0u64) == "wal" || row_str(jm.rows[0u64], 0u64) == "WAL"
+        let fk = db.query("PRAGMA foreign_keys")?
+        assert row_i64(fk.rows[0u64], 0u64) == 1i64
+        let bt = db.query("PRAGMA busy_timeout")?
+        assert row_i64(bt.rows[0u64], 0u64) == 5000i64
+
+        let migs: Vec<Migration> = [
+            Migration {
+                version: 1i64,
+                sql: "CREATE TABLE docs (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL)",
+            },
+            Migration {
+                version: 2i64,
+                sql: "CREATE INDEX idx_docs_title ON docs(title)",
+            },
+        ]
+        assert apply_migrations(mut db, migs.view_of())? == 2u64
+        assert current_user_version(mut db)? == 2i64
+        assert apply_migrations(mut db, migs.view_of())? == 0u64
+    }
+}
+
+test "live temp-DB: batch_insert_in_tx speed, run_in_tx rollback and readonly guard" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-sqlite-tx")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "tx.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let migs: Vec<Migration> = [
+            Migration { version: 1i64, sql: "CREATE TABLE docs (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL)" },
+        ]
+        assert apply_migrations(mut db, migs.view_of())? == 1u64
+
+        let stats = BusyStats {}
+        let rows: Vec<Vec<bsqlite.OwnedVal>> = []
+        let i = 0i64
+        while i < 200i64 {
+            rows.push([sql_text("Doc ${i}"), sql_text("Native Blood runtime sqlite benchmark item ${i}")])
+            i += 1i64
+        }
+        let t0 = std.sys.Clock.now()
+        let n_ins = batch_insert_in_tx(mut db, "INSERT INTO docs (title, body) VALUES (?1, ?2)", rows.view_of(), mut stats)?
+        let elapsed_ns = std.sys.Clock.now() - t0
+        assert n_ins == 200u64
+        assert stats.transactions == 1u64
+        assert stats.rows_affected == 200u64
+        assert stats.rollbacks == 0u64
+        assert elapsed_ns < 5_000_000_000u64
+
+        let ro_ok = query_readonly_safe(mut db, "SELECT COUNT(*) FROM docs", [])
+        assert ro_ok is .Ok(rs) && row_i64(rs.rows[0u64], 0u64) == 200i64
+        assert query_readonly_safe(mut db, "SELECT * FROM pragma_table_info('docs')", []) is .Err(_)
+        assert query_readonly_safe(mut db, "DELETE FROM docs", []) is .Err(_)
+
+        let bad_stmts: Vec<SqlStmt> = [
+            SqlStmt { sql: "INSERT INTO docs (id, title, body) VALUES (?1, ?2, ?3)", params: [sql_int(9999i64), sql_text("temp"), sql_text("ok")] },
+            SqlStmt { sql: "INSERT INTO docs (id, title, body) VALUES (?1, ?2, ?3)", params: [sql_int(9999i64), sql_text("dup"), sql_text("fail")] },
+        ]
+        assert (try run_in_tx(mut db, bad_stmts.view_of(), mut stats)) is .Err(_)
+        assert stats.rollbacks == 1u64
+        let check_rb = db.query("SELECT COUNT(*) FROM docs WHERE id = 9999")?
+        assert row_i64(check_rb.rows[0u64], 0u64) == 0i64
+    }
+}
+
+test "live temp-DB: FTS5 table creation, escaping and full-text search" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-sqlite-fts")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(root, "fts.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let fts_cols: Vec<str> = ["title", "body"]
+        assert fts5_create_table(mut db, "docs_fts", fts_cols.view_of(), "", "") is .Ok(_)
+        assert fts5_create_table(mut db, "bad;name", fts_cols.view_of(), "", "") is .Err(_)
+
+        let stats = BusyStats {}
+        let rows: Vec<Vec<bsqlite.OwnedVal>> = [
+            [sql_int(1i64), sql_text("Alpha"), sql_text("Native Blood runtime sqlite benchmark item 1")],
+            [sql_int(2i64), sql_text("Beta"), sql_text("Native Blood runtime sqlite benchmark item 42")],
+            [sql_int(3i64), sql_text("Gamma"), sql_text("Completely unrelated document")],
+        ]
+        let _ = batch_insert_in_tx(mut db, "INSERT INTO docs_fts (rowid, title, body) VALUES (?1, ?2, ?3)", rows.view_of(), mut stats)?
+
+        assert fts5_escape_query("runtime NEAR/2 \"benchmark\" OR NOT *") == "\"runtime\" \"NEAR\" \"2\" \"benchmark\" \"OR\" \"NOT\""
+        let hits = fts5_search_rowids(mut db, "docs_fts", "runtime benchmark item 42", 10i64)
+        assert hits is .Ok(ids) && ids.len() == 1u64 && ids[0u64] == 2i64
+        assert fts5_search_rowids(mut db, "docs_fts", "\"unclosed (NEAR: *^", 10i64) is .Ok(_)
+    }
+}
