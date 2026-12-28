@@ -1,0 +1,77 @@
+namespace bloodkit.crawl
+
+// cl-e653: the crawl JS fallback must re-check every resolved address and redirect hop.
+
+priv fn fallback_redirect(loc: str) -> bloodkit.http.HttpResponse {
+    let r = bloodkit.http.HttpResponse { status: 302u16, status_text: "Found", content_type: "text/plain", body: "" }
+    match bloodkit.http.with_header(r, "Location", loc) {
+        .Ok(r2) => r2
+        .Err(_) => r
+    }
+}
+
+priv fn fenced_fallback_handler(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    if req.path == "/redir-meta" { return fallback_redirect("http://169.254.169.254/latest/meta-data/") }
+    if req.path == "/redir-mapped" { return fallback_redirect("http://[::ffff:127.0.0.1]/admin") }
+    if req.path == "/page" {
+        return bloodkit.http.html_response(200u16, "<html><body><h1>Fenced fallback page</h1></body></html>")
+    }
+    bloodkit.http.error_response(404u16, "not found")
+}
+
+priv fn write_fallback_stub(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x1c0u32)?
+    let bs = std.bytes.of_str(script)
+    let wr = try std.sys.Fs.write_all(fd, bs.view_of())
+    std.sys.Fs.close(move fd)?
+    wr?
+}
+
+test "cl-e653: crawl JS fallback refuses DNS rebinding and private redirect hops before bareweb runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bk-crawl-e653-")?
+        defer { let _ = try td.close() }
+        let marker = std.path.join(td.path(), "bareweb-invoked")
+        let stub = std.path.join(td.path(), "bareweb-stub")
+        write_fallback_stub(stub, "#!/bin/sh\ntouch '${marker}'\necho '# Rendered by fenced stub'\necho ''\necho 'Static body text from the offline snapshot.'\n")?
+        let empty_hdrs: Vec<bloodkit.http.HttpHeader> = []
+        let fb = JsFallbackConfig { enabled: true, profile_dir: td.path(), timeout_secs: 5u32, bareweb_bin_override: stub }
+
+        // 1. A public hostname that resolves to 127.0.0.1 is refused with loopback disallowed.
+        provide { std.sys.Dns.Memory } {
+            std.sys.DnsTable.set("rebind.example.org", ["127.0.0.1"])
+            let r_dns = run_two_tier_js_fallback("https://rebind.example.org/docs", false, empty_hdrs.view_of(), false, fb.clone())
+            assert r_dns.attempted && !r_dns.succeeded && r_dns.tier_used.is_empty()
+            assert r_dns.error.contains("(unsafe_url)")
+        }
+
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let srv_cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port, max_keepalive_requests: 1u64 }
+        let base = "http://127.0.0.1:${port}"
+
+        scope {
+            let srv = fork {
+                let _ = provide { std.sys.Poll.Live } {
+                    bloodkit.http.serve_loop(listener, srv_cfg, 3u64, fenced_fallback_handler)
+                }
+            }
+            // 2. Redirect hops to metadata and IPv4-mapped loopback fail closed, with no Tier-2 escalation.
+            let r_meta = run_two_tier_js_fallback("${base}/redir-meta", true, empty_hdrs.view_of(), false, fb.clone())
+            assert r_meta.attempted && !r_meta.succeeded && r_meta.tier_used.is_empty()
+            assert r_meta.escalation is .None && r_meta.error.contains("(unsafe_url)")
+
+            let r_mapped = run_two_tier_js_fallback("${base}/redir-mapped", true, empty_hdrs.view_of(), false, fb.clone())
+            assert r_mapped.attempted && !r_mapped.succeeded && r_mapped.error.contains("(unsafe_url)")
+            assert (try std.sys.Fs.stat(marker)).is_err()
+
+            // 3. A clean page still renders through the fenced Tier-1 pipeline.
+            let r_ok = run_two_tier_js_fallback("${base}/page", true, empty_hdrs.view_of(), false, fb.clone())
+            assert r_ok.succeeded && r_ok.tier_used == "tier1_bareweb"
+            assert r_ok.rendered_markdown.contains("# Rendered by fenced stub")
+            assert (try std.sys.Fs.stat(marker)).is_ok()
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}

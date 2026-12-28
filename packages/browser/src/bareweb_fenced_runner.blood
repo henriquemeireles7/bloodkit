@@ -31,6 +31,12 @@ priv fn fence_error_code(decision: Tier1FenceDecision) -> str {
     }
 }
 
+/// `bloodkit.http` reports every SSRF refusal (resolved private/loopback address, IPv6 literal,
+/// internal hostname) with "SSRF policy"; those are hard blocks, not retryable fetch failures.
+priv fn fetch_error_code(msg: str) -> str {
+    if msg.contains("SSRF policy") { "unsafe_url" } else { "fenced_fetch_failed" }
+}
+
 priv fn is_t1_redirect_status(status: u16) -> bool {
     status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
 }
@@ -111,7 +117,7 @@ pub fn fetch_fenced_for_bareweb(
         }
         let resp = match bloodkit.http.http_request_safe("GET", cur_url, "", hop_opts) {
             .Ok(r) => r
-            .Err(msg) => fail browser_err("fenced_fetch_failed", msg)
+            .Err(msg) => fail browser_err(fetch_error_code(msg), msg)
         }
         let loc = bloodkit.http.response_header(resp, "location").trim()
         if is_t1_redirect_status(resp.status) && !loc.is_empty() {

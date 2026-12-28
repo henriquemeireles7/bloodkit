@@ -169,7 +169,7 @@ test "wave2: two-tier bloodkit.browser JS fallback, loopback HTTP API & crawl.tl
         scope {
             let srv = fork {
                 let _ = provide { std.sys.Poll.Live } {
-                    bloodkit.http.serve_loop(listener, srv_cfg, 2u64, wave2_loopback_handler)
+                    bloodkit.http.serve_loop(listener, srv_cfg, 3u64, wave2_loopback_handler)
                 }
             }
 

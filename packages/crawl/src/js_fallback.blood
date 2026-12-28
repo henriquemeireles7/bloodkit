@@ -88,78 +88,70 @@ pub fn classify_js_escalation(
     )
 }
 
+priv fn is_fence_refusal(code: str) -> bool {
+    code == "unsafe_url" || code == "invalid_redirect" || code.starts_with("tls_fence")
+}
+
+/// A fenced Tier-1 refusal (private/metadata hop, auth/payment hop, non-HTTP redirect) is a block,
+/// never a reason to escalate the same URL to Tier-2 Chromium.
+priv fn browser_error_outcome(be: bloodkit.browser.BrowserError) -> JsFallbackOutcome {
+    if is_fence_refusal(be.code) {
+        return JsFallbackOutcome {
+            attempted: true,
+            error: "blocked by fenced Tier-1 guard (${be.code}): ${be.message}",
+        }
+    }
+    JsFallbackOutcome {
+        attempted: true,
+        tier_used: "tier2_chromium",
+        escalation: .Tier1Failed,
+        error: be.message.clone(),
+    }
+}
+
 priv fn run_override_bareweb(
     bin_path: str,
     url: str,
     allow_loopback_http: bool,
     fb_cfg: JsFallbackConfig,
-) -> JsFallbackOutcome needs { std.sys.Env, std.sys.Process } {
+) -> JsFallbackOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let bw_cfg = bloodkit.browser.BarewebConfig {
         profile: fb_cfg.profile.clone(),
         timeout_secs: fb_cfg.timeout_secs,
         allow_loopback: allow_loopback_http,
     }
-    match try bloodkit.browser.run_bareweb_dump(bin_path, url, fb_cfg.format, bw_cfg) {
+    match try bloodkit.browser.run_bareweb_dump_fenced(bin_path, url, fb_cfg.format, bw_cfg) {
         .Ok(run) => {
-            if run.ok && run.escalation is .None {
-                return JsFallbackOutcome {
-                    attempted: true,
-                    succeeded: true,
-                    tier_used: "tier1_bareweb",
-                    escalation: .None,
-                    rendered_markdown: run.stdout,
-                    error: "",
-                }
-            }
+            let rendered = run.ok && run.escalation is .None
             JsFallbackOutcome {
                 attempted: true,
-                succeeded: false,
-                tier_used: "tier2_chromium",
+                succeeded: rendered,
+                tier_used: if rendered { "tier1_bareweb" } else { "tier2_chromium" },
                 escalation: run.escalation,
                 rendered_markdown: run.stdout,
-                error: run.stderr,
+                error: if rendered { "" } else { run.stderr },
             }
         }
-        .Err(be) => JsFallbackOutcome {
-            attempted: true,
-            succeeded: false,
-            tier_used: "tier2_chromium",
-            escalation: .Tier1Failed,
-            rendered_markdown: "",
-            error: be.message,
-        }
+        .Err(be) => browser_error_outcome(be)
     }
 }
 
-/// Runs `bloodkit.browser`'s two-tier engine (`bareweb` -> Chromium escalation) for a URL
-/// ONLY AFTER passing both `check_public_only_tls_fence` and `bloodkit.browser.is_safe_navigation_url`.
+/// Runs `bloodkit.browser`'s fenced two-tier engine (`bareweb` -> Chromium escalation) for a URL
+/// ONLY AFTER passing `check_public_only_tls_fence` and `bloodkit.browser.is_safe_navigation_url`;
+/// Tier-1 then re-checks every resolved address and redirect hop (`browse_two_tier_fenced`).
 pub fn run_two_tier_js_fallback(
     url: str,
     allow_loopback_http: bool,
     headers: [bloodkit.http.HttpHeader],
     has_cookies: bool,
     fb_cfg: JsFallbackConfig,
-) -> JsFallbackOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+) -> JsFallbackOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let fence = check_public_only_tls_fence(url, headers, has_cookies, allow_loopback_http)
     if !fence.allowed {
-        return JsFallbackOutcome {
-            attempted: false,
-            succeeded: false,
-            tier_used: "",
-            escalation: .None,
-            rendered_markdown: "",
-            error: "blocked by public-only TLS safety fence: ${fence.reason}",
-        }
+        return JsFallbackOutcome { error: "blocked by public-only TLS safety fence: ${fence.reason}" }
     }
     if !bloodkit.browser.is_safe_navigation_url(url, allow_loopback_http) {
-        return JsFallbackOutcome {
-            attempted: false,
-            succeeded: false,
-            tier_used: "",
-            escalation: .None,
-            rendered_markdown: "",
-            error: "blocked by bloodkit.browser SSRF guard",
-        }
+        return JsFallbackOutcome { error: "blocked by bloodkit.browser SSRF guard" }
     }
     let override_bin = std.text.trim(fb_cfg.bareweb_bin_override)
     if !override_bin.is_empty() {
@@ -172,7 +164,7 @@ pub fn run_two_tier_js_fallback(
         allow_loopback: allow_loopback_http,
         timeout_secs: fb_cfg.timeout_secs,
     }
-    match try bloodkit.browser.browse_two_tier(req, fb_cfg.profile_dir) {
+    match try bloodkit.browser.browse_two_tier_fenced(req, fb_cfg.profile_dir) {
         .Ok(two) => JsFallbackOutcome {
             attempted: true,
             succeeded: two.ok,
@@ -181,14 +173,7 @@ pub fn run_two_tier_js_fallback(
             rendered_markdown: two.content,
             error: two.stderr,
         }
-        .Err(be) => JsFallbackOutcome {
-            attempted: true,
-            succeeded: false,
-            tier_used: "tier2_chromium",
-            escalation: .Tier1Failed,
-            rendered_markdown: "",
-            error: be.message,
-        }
+        .Err(be) => browser_error_outcome(be)
     }
 }
 
