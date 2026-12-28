@@ -8,7 +8,7 @@ Package {
         Dep { name: "bloodkit.sqlite", caps: [.Fs, .Clock, .Random, .Stdio] }
         Dep { name: "bloodkit.http", caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
         Dep { name: "bloodkit.browser", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
-        Dep { name: "bloodkit.visual" }
+        Dep { name: "bloodkit.visual", caps: [.Fs] }
         Dep { name: "bloodkit.mcp", caps: [.Stdio] }
         Dep { name: "bloodkit.extract", caps: [.Fs] }
         Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", path: "lib", tag: "v0.11.0" }, caps: [] }
