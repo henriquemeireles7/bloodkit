@@ -4,6 +4,7 @@ namespace bloodkit.sqlite
 // FTS5 Safe Query Escaping & Virtual Table Helpers
 // ---------------------------------------------------------------------------
 
+@inline
 priv fn is_fts5_term_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')
@@ -16,28 +17,25 @@ priv fn is_fts5_term_char(b: u8) -> bool {
 /// (`NEAR`, `AND`, `OR`, `NOT`, `*`, `^`, `:`, quotes, parens) can never break
 /// FTS5 parsing or inject unintended boolean expressions.
 pub fn fts5_escape_query(raw: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(raw.len() + 16u64)
-    let i = 0u64
-    let n = raw.len()
-    let token_count = 0u64
+    let bs: [u8] = raw
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let i: u64 = 0u64
+    let token_count: u64 = 0u64
     while i < n {
-        while i < n && !is_fts5_term_char(raw.byte(i)) { i += 1u64 }
+        while i < n && !is_fts5_term_char(bs[i]) { i += 1u64 }
         if i >= n { break }
         let start = i
-        while i < n && is_fts5_term_char(raw.byte(i)) { i += 1u64 }
+        while i < n && is_fts5_term_char(bs[i]) { i += 1u64 }
         if i > start {
             if token_count > 0u64 { out.push_byte(' ') }
             out.push_byte('"')
-            let j = start
-            while j < i {
-                out.push_byte(raw.byte(j))
-                j += 1u64
-            }
+            out.push_bytes(bs[start..i])
             out.push_byte('"')
             token_count += 1u64
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Creates an FTS5 virtual table after strictly validating all SQL identifiers.
@@ -53,15 +51,15 @@ pub fn fts5_create_table(
     if !is_safe_ident(table_name) { return .Err("unsafe FTS5 table identifier") }
     if columns.is_empty() { return .Err("FTS5 table requires at least one column") }
     let cols_buf = std.bytes.Bytes.new()
-    let i = 0u64
-    while i < columns.len() {
+    let i: u64 = 0u64
+    while i < columns.len {
         let col = columns[i]
         if !is_safe_ident(col) { return .Err("unsafe FTS5 column identifier") }
-        if i > 0u64 { cols_buf.push_bytes(", ") }
-        cols_buf.push_bytes(col)
+        if i > 0u64 { cols_buf.push_str(", ") }
+        cols_buf.push_str(col)
         i += 1u64
     }
-    let cols_sql = std.text.from_utf8_lossy(cols_buf.view_of())
+    let cols_sql = std.bytes.Bytes.into_str_lossy(move cols_buf)
     let ddl = if !content_table.is_empty() {
         if !is_safe_ident(content_table) { return .Err("unsafe FTS5 content table identifier") }
         if !content_rowid.is_empty() {
@@ -79,6 +77,27 @@ pub fn fts5_create_table(
     }
 }
 
+priv fn step_rowids(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    escaped: str,
+    cap: i64,
+) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.bind(1u32, sql_text(escaped))?
+    st.bind(2u32, sql_int(cap))?
+    let out = Vec.with_capacity<i64>(if cap <= 64i64 { cap.to_u64() } else { 64u64 })
+    while st.step(mut db)? is .Row {
+        let v = st.column(0u32)?
+        let id = match v {
+            .Int(n) => n
+            .Real(f) => f.to_i64()
+            .Null | .Text(_) | .Blob(_) => 0i64
+        }
+        out.push(id)
+    }
+    out
+}
+
 /// Runs a parameterized FTS5 MATCH search using `fts5_escape_query`, returning rowids.
 pub fn fts5_search_rowids(
     mut db: bsqlite.Database,
@@ -90,15 +109,21 @@ pub fn fts5_search_rowids(
     let escaped = fts5_escape_query(user_query)
     if escaped.is_empty() { return .Ok([]) }
     let cap = if limit <= 0i64 { 20i64 } else if limit > 1000i64 { 1000i64 } else { limit }
-    let sql = "SELECT rowid FROM ${table_name} WHERE ${table_name} MATCH ?1 LIMIT ?2"
-    let params: Vec<bsqlite.OwnedVal> = [sql_text(escaped), sql_int(cap)]
-    let rs = match try db.query_params(sql, params.view_of()) {
-        .Ok(r) => r
-        .Err(e) => return .Err(bsqlite.error_text(e))
+    let sql_buf = std.bytes.Bytes.with_capacity(table_name.len() * 2u64 + 48u64)
+    sql_buf.push_str("SELECT rowid FROM ")
+    sql_buf.push_str(table_name)
+    sql_buf.push_str(" WHERE ")
+    sql_buf.push_str(table_name)
+    sql_buf.push_str(" MATCH ?1 LIMIT ?2")
+    let sql = std.bytes.Bytes.into_str_lossy(move sql_buf)
+    let st_res = try db.prepare(sql)
+    let .Ok(st) = move st_res else {
+        return .Err("failed preparing FTS5 query")
     }
-    let out = Vec.with_capacity<i64>(rs.rows.len())
-    for row in rs.rows {
-        out.push(row_i64(row, 0u64))
+    let res = try step_rowids(mut db, mut st, escaped, cap)
+    finish_statement_quiet(move st, mut db)
+    match res {
+        .Ok(out) => .Ok(out)
+        .Err(e) => .Err(bsqlite.error_text(e))
     }
-    .Ok(out)
 }

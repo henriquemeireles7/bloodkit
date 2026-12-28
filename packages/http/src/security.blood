@@ -1,7 +1,7 @@
 namespace bloodkit.http
 
 // ---------------------------------------------------------------------------
-// Security Guards: DNS-Rebinding Host Guard, CSRF Origin/Referer, SSRF Client
+// Security Guards: Zero-Alloc DNS-Rebinding Host Guard, CSRF & SSRF Client
 // ---------------------------------------------------------------------------
 
 @derive(Eq, Show)
@@ -15,59 +15,190 @@ pub struct ParsedClientUrl {
 }
 
 pub fn constant_time_eq(a: str, b: str) -> bool {
-    std.crypto.ct_eq(std.bytes.of_str(a).view_of(), std.bytes.of_str(b).view_of())
+    let ab: [u8] = a
+    let bb: [u8] = b
+    std.crypto.ct_eq(ab, bb)
+}
+
+@inline
+priv fn trim_ws_range(bs: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && bs[s] <= 32u8 { s += 1u64 }
+    while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+    (s, e)
+}
+
+@inline
+priv fn eq_ci_range(bs: [u8], s: u64, e: u64, lit_lower: str) -> bool {
+    let lb: [u8] = lit_lower
+    if e - s != lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if lower_byte(bs[s + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn eq_ci_slices(a: [u8], as_: u64, ae: u64, b: [u8], bs_: u64, be: u64) -> bool {
+    let len = ae - as_
+    if len != be - bs_ { return false }
+    let i: u64 = 0u64
+    while i < len {
+        if lower_byte(a[as_ + i]) != lower_byte(b[bs_ + i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_u16_range(bs: [u8], s: u64, e: u64) -> Option<u16> {
+    if s >= e || e - s > 5u64 { return .None }
+    let acc: u64 = 0u64
+    let i = s
+    while i < e {
+        let c = bs[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        i += 1u64
+    }
+    if acc <= 65535u64 { .Some(acc.to_u16()) } else { .None }
 }
 
 priv fn bearer_matches(auth_header: str, expected: str) -> bool {
     if expected.is_empty() { return false }
-    let trimmed = auth_header.trim()
-    if trimmed.len() < 7u64 { return false }
-    if ascii_lower_str(trimmed[0u64..7u64].clone()) != "bearer " { return false }
-    constant_time_eq(trimmed[7u64..trimmed.len()].trim(), expected)
+    let ab: [u8] = auth_header
+    let (s, e) = trim_ws_range(ab, 0u64, ab.len)
+    if e - s < 7u64 { return false }
+    if !eq_ci_range(ab, s, s + 7u64, "bearer ") { return false }
+    let (ts, te) = trim_ws_range(ab, s + 7u64, e)
+    let eb: [u8] = expected
+    std.crypto.ct_eq(ab[ts..te], eb)
 }
 
-priv fn collect_allowed_hosts(bind_host: str, extra_csv: str) -> Vec<str> {
-    let names: Vec<str> = ["127.0.0.1", "localhost", "[::1]"]
-    let b = ascii_lower_str(bind_host.trim())
-    if !b.is_empty() && b != "0.0.0.0" { names.push(b) }
-    for item in extra_csv.split(",") {
-        let t = ascii_lower_str(item.trim())
-        if !t.is_empty() { names.push(t) }
+priv fn host_matches_name_or_port(
+    bs: [u8],
+    s: u64,
+    e: u64,
+    host_end: u64,
+    has_port: bool,
+    parsed_port: u16,
+    port: u16,
+    require_port_unless_80: bool,
+    allowed_bs: [u8],
+    as_: u64,
+    ae: u64,
+) -> bool {
+    if !has_port {
+        if require_port_unless_80 && port != 80u16 { return false }
+        return eq_ci_slices(bs, s, e, allowed_bs, as_, ae)
     }
-    names
+    if parsed_port != port { return false }
+    eq_ci_slices(bs, s, host_end, allowed_bs, as_, ae)
+}
+
+priv fn split_authority_host_port(bs: [u8], s: u64, e: u64) -> Option<(u64, bool, u16)> {
+    if s >= e { return .None }
+    if bs[s] == '[' {
+        let close = find_byte_range(bs, s + 1u64, e, ']')
+        if close >= e { return .None }
+        let after = close + 1u64
+        if after == e { return .Some((e, false, 0u16)) }
+        if bs[after] != ':' { return .None }
+        let .Some(p) = parse_u16_range(bs, after + 1u64, e) else { return .None }
+        return .Some((after, true, p))
+    }
+    let colon = find_byte_range(bs, s, e, ':')
+    if colon >= e { return .Some((e, false, 0u16)) }
+    let .Some(p) = parse_u16_range(bs, colon + 1u64, e) else { return .None }
+    .Some((colon, true, p))
+}
+
+priv fn authority_matches_allowed_bytes(
+    bs: [u8],
+    s: u64,
+    e: u64,
+    port: u16,
+    bind_host: str,
+    extra_hosts_csv: str,
+    require_port_unless_80: bool,
+) -> bool {
+    let .Some((host_end, has_port, parsed_port)) = split_authority_host_port(bs, s, e) else { return false }
+    let h1: [u8] = "127.0.0.1"
+    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, h1, 0u64, h1.len) {
+        return true
+    }
+    let h2: [u8] = "localhost"
+    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, h2, 0u64, h2.len) {
+        return true
+    }
+    let h3: [u8] = "[::1]"
+    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, h3, 0u64, h3.len) {
+        return true
+    }
+    let bh: [u8] = bind_host
+    let (bs_, be) = trim_ws_range(bh, 0u64, bh.len)
+    if bs_ < be && !eq_ci_range(bh, bs_, be, "0.0.0.0") {
+        if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, bh, bs_, be) {
+            return true
+        }
+    }
+    let ex: [u8] = extra_hosts_csv
+    if ex.len == 0u64 { return false }
+    let pos: u64 = 0u64
+    while pos < ex.len {
+        let comma = find_byte_range(ex, pos, ex.len, ',')
+        let (is_, ie) = trim_ws_range(ex, pos, comma)
+        if is_ < ie {
+            if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, ex, is_, ie) {
+                return true
+            }
+        }
+        pos = if comma < ex.len { comma + 1u64 } else { ex.len }
+    }
+    false
 }
 
 /// DNS-rebinding guard: rejects any Host header not matching loopback / configured hosts.
 pub fn is_allowed_host(host_header: str, port: u16, bind_host: str, extra_hosts_csv: str) -> bool {
-    let h = ascii_lower_str(host_header.trim())
-    if h.is_empty() || has_crlf_or_nul(h) || h.contains("@") || h.contains("/") { return false }
-    for allowed in collect_allowed_hosts(bind_host, extra_hosts_csv) {
-        if h == allowed || h == "${allowed}:${port}" { return true }
+    let bs: [u8] = host_header
+    let (s, e) = trim_ws_range(bs, 0u64, bs.len)
+    if s >= e { return false }
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b == '\r' || b == '\n' || b == 0u8 || b == '@' || b == '/' { return false }
+        i += 1u64
     }
-    false
+    authority_matches_allowed_bytes(bs, s, e, port, bind_host, extra_hosts_csv, false)
 }
 
 priv fn origin_authority_matches(origin_or_ref: str, cfg: ServerConfig) -> bool {
-    let s = ascii_lower_str(origin_or_ref.trim())
-    if has_crlf_or_nul(s) { return false }
-    let rest = if s.starts_with("http://") {
-        s[7u64..s.len()].clone()
-    } else if s.starts_with("https://") {
-        s[8u64..s.len()].clone()
+    let bs: [u8] = origin_or_ref
+    let (s, e) = trim_ws_range(bs, 0u64, bs.len)
+    if s >= e { return false }
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b == '\r' || b == '\n' || b == 0u8 { return false }
+        i += 1u64
+    }
+    let rest_s = if e - s >= 7u64 && eq_ci_range(bs, s, s + 7u64, "http://") {
+        s + 7u64
+    } else if e - s >= 8u64 && eq_ci_range(bs, s, s + 8u64, "https://") {
+        s + 8u64
     } else {
         return false
     }
-    if rest.is_empty() { return false }
-    let slash_pos = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
-    let authority = rest[0u64..slash_pos].trim()
-    if authority.is_empty() || authority.contains("@") { return false }
-    for allowed in collect_allowed_hosts(cfg.bind_host, cfg.extra_hosts) {
-        if authority == "${allowed}:${cfg.port}" { return true }
-        if cfg.port == 80u16 && authority == allowed { return true }
-    }
-    false
+    if rest_s >= e { return false }
+    let slash = find_byte_range(bs, rest_s, e, '/')
+    let (as_, ae) = trim_ws_range(bs, rest_s, slash)
+    if as_ >= ae || find_byte_range(bs, as_, ae, '@') < ae { return false }
+    authority_matches_allowed_bytes(bs, as_, ae, cfg.port, cfg.bind_host, cfg.extra_hosts, true)
 }
 
+@inline
 pub fn is_mutating_method(method: str) -> bool {
     method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
 }
@@ -80,9 +211,12 @@ pub fn is_trusted_origin_or_referer(req: HttpRequest, cfg: ServerConfig) -> bool
     if !is_allowed_host(req.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
         return false
     }
-    let fs = ascii_lower_str(req.fetch_site.trim())
-    if fs == "cross-site" || fs == "same-site" {
-        return false
+    if !req.fetch_site.is_empty() {
+        let fb: [u8] = req.fetch_site
+        let (fs, fe) = trim_ws_range(fb, 0u64, fb.len)
+        if eq_ci_range(fb, fs, fe, "cross-site") || eq_ci_range(fb, fs, fe, "same-site") {
+            return false
+        }
     }
     if !req.origin.is_empty() {
         return origin_authority_matches(req.origin, cfg)
@@ -97,10 +231,19 @@ pub fn is_trusted_origin_or_referer(req: HttpRequest, cfg: ServerConfig) -> bool
 }
 
 pub fn is_safe_request_path(path: str) -> bool {
-    if path.is_empty() || !path.starts_with("/") || has_crlf_or_nul(path) { return false }
-    if path.contains("\\") { return false }
-    for seg in path.split("/") {
-        if seg == ".." { return false }
+    let bs: [u8] = path
+    let n = bs.len
+    if n == 0u64 || bs[0u64] != '/' { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == '\r' || b == '\n' || b == 0u8 || b == '\\' { return false }
+        if b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+            let before_slash = i == 0u64 || bs[i - 1u64] == '/'
+            let after_slash = i + 2u64 == n || bs[i + 2u64] == '/'
+            if before_slash && after_slash { return false }
+        }
+        i += 1u64
     }
     true
 }
@@ -122,82 +265,92 @@ pub fn check_request_security(req: HttpRequest, cfg: ServerConfig) -> Option<Htt
 }
 
 // ---------------------------------------------------------------------------
-// Strict IPv4 Parsing & SSRF-Safe Client URL Validator
+// Strict Zero-Alloc Byte-Level IPv4 Parsing & SSRF-Safe Client URL Validator
 // ---------------------------------------------------------------------------
 
-priv fn is_strict_decimal_octet(s: str) -> Option<u32> {
-    if s.is_empty() || s.len() > 3u64 { return .None }
-    if s.len() > 1u64 && s.byte(0u64) == '0' { return .None }
-    let i = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return .None }
-        i += 1u64
+priv fn parse_strict_ipv4_bytes(bs: [u8], s: u64, e: u64) -> Option<std.sys.Ipv4Addr> {
+    let len = e - s
+    if len < 7u64 || len > 15u64 { return .None }
+    let acc: u32 = 0u32
+    let parts: u32 = 0u32
+    let pos = s
+    while pos < e {
+        if parts >= 4u32 { return .None }
+        let start = pos
+        let oct: u32 = 0u32
+        while pos < e && bs[pos] != '.' {
+            let c = bs[pos]
+            if c < '0' || c > '9' { return .None }
+            oct = oct * 10u32 + (c - '0').to_u32()
+            pos += 1u64
+        }
+        let dlen = pos - start
+        if dlen == 0u64 || dlen > 3u64 || oct > 255u32 { return .None }
+        if dlen > 1u64 && bs[start] == '0' { return .None }
+        acc = (acc << 8u32) | oct
+        parts += 1u32
+        if pos < e {
+            pos += 1u64
+            if pos == e { return .None }
+        }
     }
-    let v: Option<u64> = try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-    match v {
-        .Some(n) => if n <= 255u64 { .Some(n.to_u32()) } else { .None }
-        .None => .None
-    }
+    if parts == 4u32 { .Some(std.sys.Ipv4Addr { addr: acc }) } else { .None }
 }
 
 /// Strictly parses canonical dotted-quad decimal IPv4 (rejects octal/hex/shorthand/decimal ints).
 pub fn parse_ipv4_strict(host: str) -> Option<std.sys.Ipv4Addr> {
-    let parts = host.split(".")
-    if parts.len() != 4u64 { return .None }
-    let acc = 0u32
-    for p in parts {
-        let .Some(oct) = is_strict_decimal_octet(p) else { return .None }
-        acc = (acc << 8u32) | oct
-    }
-    .Some(std.sys.Ipv4Addr { addr: acc })
+    let bs: [u8] = host
+    parse_strict_ipv4_bytes(bs, 0u64, bs.len)
 }
 
-priv fn is_all_ascii_digits(s: str) -> bool {
-    let i = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return false }
+priv fn classify_ip_part(bs: [u8], start: u64, end: u64) -> (bool, bool, bool) {
+    let all_digits = true
+    let all_hex = true
+    let i = start
+    while i < end {
+        let c = lower_byte(bs[i])
+        if c < '0' || c > '9' { all_digits = false }
+        let hx = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == 'x'
+        if !hx { all_hex = false }
         i += 1u64
     }
-    !s.is_empty()
+    let suspicious = end - start > 1u64 && bs[start] == '0'
+    (all_digits, all_hex, suspicious)
 }
 
-priv fn is_hex_or_dec_part(p: str) -> bool {
-    let j = 0u64
-    while j < p.len() {
-        let c = p.byte(j)
-        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == 'x'
-        if !ok { return false }
-        j += 1u64
-    }
-    !p.is_empty()
-}
-
-priv fn has_suspicious_ip_parts(parts: [str]) -> bool {
-    let suspicious = parts.len() != 4u64
-    for p in parts {
-        if p.is_empty() { return true }
-        if !is_hex_or_dec_part(p) { return false }
-        if p.starts_with("0x") || (p.len() > 1u64 && p.byte(0u64) == '0') {
-            suspicious = true
+priv fn is_obfuscated_ip_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return true }
+    if e - s >= 2u64 && bs[s] == '0' && (bs[s + 1u64] == 'x' || bs[s + 1u64] == 'X') { return true }
+    let all_digits = true
+    let all_hex_parts = true
+    let any_suspicious = false
+    let parts: u64 = 0u64
+    let pos = s
+    while pos < e {
+        let dot = find_byte_range(bs, pos, e, '.')
+        if dot == pos { return true }
+        let (d, hx, susp) = classify_ip_part(bs, pos, dot)
+        if !d { all_digits = false }
+        if !hx { all_hex_parts = false }
+        if susp { any_suspicious = true }
+        parts += 1u64
+        if dot < e {
+            pos = dot + 1u64
+            if pos == e { return true }
+        } else {
+            pos = e
         }
     }
-    suspicious
+    if all_digits { return true }
+    parts >= 2u64 && parts <= 4u64 && all_hex_parts && (parts != 4u64 || any_suspicious)
 }
 
-priv fn is_obfuscated_ip_host(host: str) -> bool {
-    if host.is_empty() || host.starts_with("0x") || host.starts_with("0X") { return true }
-    if is_all_ascii_digits(host) { return true }
-    let parts = host.split(".")
-    if parts.len() < 2u64 || parts.len() > 4u64 { return false }
-    has_suspicious_ip_parts(parts.view_of())
-}
-
+@inline
 pub fn is_ipv4_loopback(ip: std.sys.Ipv4Addr) -> bool {
     ((ip.addr >> 24u32) & 0xffu32) == 127u32
 }
 
+@inline
 pub fn is_ipv4_private_or_reserved(ip: std.sys.Ipv4Addr) -> bool {
     let a = (ip.addr >> 24u32) & 0xffu32
     let b = (ip.addr >> 16u32) & 0xffu32
@@ -210,46 +363,23 @@ pub fn is_ipv4_private_or_reserved(ip: std.sys.Ipv4Addr) -> bool {
     false
 }
 
-priv fn split_host_and_port(authority: str, default_port: u16) -> Result<(str, u16), str> {
-    if authority.is_empty() || authority.contains("@") {
-        return .Err("URL authority must not be empty or contain '@' userinfo")
+priv fn ends_ci_range(bs: [u8], s: u64, e: u64, suffix_lower: str) -> bool {
+    let sb: [u8] = suffix_lower
+    if e - s < sb.len { return false }
+    let off = e - sb.len
+    let i: u64 = 0u64
+    while i < sb.len {
+        if lower_byte(bs[off + i]) != sb[i] { return false }
+        i += 1u64
     }
-    if authority.starts_with("[") || authority.contains("]") {
-        return .Err("IPv6 literals (including IPv4-mapped IPv6) are blocked by SSRF policy")
-    }
-    let colon_opt: Option<u64> = try { .Some(authority.find(":")?) } catch { std.NotFound { .. } => .None }
-    match colon_opt {
-        .None => .Ok((authority.clone(), default_port))
-        .Some(ci) => {
-            let host = authority[0u64..ci].clone()
-            let port_str = authority[(ci + 1u64)..authority.len()].clone()
-            if host.is_empty() || port_str.is_empty() || port_str.contains(":") {
-                return .Err("invalid host:port in URL")
-            }
-            let p_opt: Option<u64> = try { .Some(std.num.parse_u64(port_str)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
-            match p_opt {
-                .Some(p) => if p >= 1u64 && p <= 65535u64 { .Ok((host, p.to_u16())) } else { .Err("port out of range") }
-                .None => .Err("invalid port number")
-            }
-        }
-    }
+    true
 }
 
-priv fn validate_ssrf_host(host_lower: str, allow_loopback: bool) -> Result<std.sys.Ipv4Addr, str> {
-    if host_lower.is_empty() || host_lower.contains(" ") || host_lower.contains("\\") {
+priv fn validate_ssrf_host_bytes(bs: [u8], s: u64, e: u64, allow_loopback: bool) -> Result<std.sys.Ipv4Addr, str> {
+    if s >= e || find_byte_range(bs, s, e, '\\') < e {
         return .Err("invalid URL host")
     }
-    if is_obfuscated_ip_host(host_lower) {
-        return .Err("obfuscated decimal/octal/hex/shorthand IP blocked by SSRF policy")
-    }
-    if host_lower == "localhost" {
-        if allow_loopback { return .Ok(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }) }
-        return .Err("loopback host 'localhost' blocked by SSRF policy")
-    }
-    if host_lower.ends_with(".localhost") || host_lower.ends_with(".local") || host_lower.ends_with(".internal") {
-        return .Err("internal/local hostname blocked by SSRF policy")
-    }
-    if parse_ipv4_strict(host_lower) is .Some(ip) {
+    if parse_strict_ipv4_bytes(bs, s, e) is .Some(ip) {
         if is_ipv4_loopback(ip) {
             if allow_loopback { return .Ok(ip) }
             return .Err("loopback IPv4 blocked by SSRF policy")
@@ -259,32 +389,83 @@ priv fn validate_ssrf_host(host_lower: str, allow_loopback: bool) -> Result<std.
         }
         return .Ok(ip)
     }
+    if is_obfuscated_ip_bytes(bs, s, e) {
+        return .Err("obfuscated decimal/octal/hex/shorthand IP blocked by SSRF policy")
+    }
+    if eq_ci_range(bs, s, e, "localhost") {
+        if allow_loopback { return .Ok(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }) }
+        return .Err("loopback host 'localhost' blocked by SSRF policy")
+    }
+    if ends_ci_range(bs, s, e, ".localhost") || ends_ci_range(bs, s, e, ".local") || ends_ci_range(bs, s, e, ".internal") {
+        return .Err("internal/local hostname blocked by SSRF policy")
+    }
     .Err("non-IPv4 hostname requires explicit DNS resolver; blocked by fail-closed SSRF policy")
+}
+
+priv fn parse_url_authority_bytes(bs: [u8], s: u64, e: u64, default_port: u16) -> Result<(u64, u64, u16), str> {
+    if s >= e { return .Err("URL authority must not be empty or contain '@' userinfo") }
+    if bs[s] == '[' {
+        return .Err("IPv6 literals (including IPv4-mapped IPv6) are blocked by SSRF policy")
+    }
+    let colon = e
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b == '@' { return .Err("URL authority must not be empty or contain '@' userinfo") }
+        if b == ']' { return .Err("IPv6 literals (including IPv4-mapped IPv6) are blocked by SSRF policy") }
+        if b == ':' {
+            if colon < e { return .Err("invalid host:port in URL") }
+            colon = i
+        }
+        i += 1u64
+    }
+    if colon == e {
+        return .Ok((s, e, default_port))
+    }
+    if colon == s || colon + 1u64 >= e {
+        return .Err("invalid host:port in URL")
+    }
+    let .Some(p) = parse_u16_range(bs, colon + 1u64, e) else { return .Err("invalid port number") }
+    if p == 0u16 { return .Err("port out of range") }
+    .Ok((s, colon, p))
 }
 
 /// Validates an outbound HTTP URL against SSRF, CRLF injection, `@` userinfo,
 /// obfuscated decimal/octal/hex IPs, IPv4-mapped IPv6, link-local, and private ranges.
 pub fn validate_client_url(url: str, allow_loopback: bool) -> Result<ParsedClientUrl, str> {
-    if url.is_empty() || has_crlf_or_nul(url) || url.contains(" ") || url.contains("\t") {
-        return .Err("URL contains whitespace, NUL, or CRLF")
+    let bs: [u8] = url
+    let n = bs.len
+    if n < 8u64 { return .Err("only http:// or https:// URLs are allowed") }
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b <= 32u8 { return .Err("URL contains whitespace, NUL, or CRLF") }
+        i += 1u64
     }
-    let (scheme, default_port, rest) = if url.starts_with("http://") {
-        ("http", 80u16, url[7u64..url.len()].clone())
-    } else if url.starts_with("https://") {
-        ("https", 443u16, url[8u64..url.len()].clone())
+    let (scheme, default_port, auth_s) = if slice_eq_lit(bs, 0u64, 7u64, "http://") {
+        ("http", 80u16, 7u64)
+    } else if n >= 8u64 && slice_eq_lit(bs, 0u64, 8u64, "https://") {
+        ("https", 443u16, 8u64)
     } else {
         return .Err("only http:// or https:// URLs are allowed")
     }
-    let slash_pos = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
-    let raw_auth = rest[0u64..slash_pos].clone()
-    let path = if slash_pos < rest.len() { rest[slash_pos..rest.len()].clone() } else { "/" }
-    if path.contains("#") || has_crlf_or_nul(path) {
+    let slash_pos = find_byte_range(bs, auth_s, n, '/')
+    if slash_pos < n && find_byte_range(bs, slash_pos, n, '#') < n {
         return .Err("invalid request path in URL")
     }
-    let (host_raw, port) = split_host_and_port(raw_auth, default_port)?
-    let host_lower = ascii_lower_str(host_raw)
-    let ip = validate_ssrf_host(host_lower, allow_loopback)?
-    let host_header = if port == default_port { host_lower.clone() } else { "${host_lower}:${port}" }
+    let (hs, he, port) = parse_url_authority_bytes(bs, auth_s, slash_pos, default_port)?
+    let ip = validate_ssrf_host_bytes(bs, hs, he, allow_loopback)?
+    let host_lower = lower_slice_to_str(bs, hs, he)
+    let path = if slash_pos < n { url[slash_pos..n].clone() } else { "/" }
+    let host_header = if port == default_port {
+        host_lower.clone()
+    } else {
+        let hb = std.bytes.Bytes.with_capacity(host_lower.len() + 6u64)
+        hb.push_str(host_lower)
+        hb.push_byte(':')
+        hb.push_u64(port.to_u64())
+        std.bytes.Bytes.into_str_lossy(move hb)
+    }
     .Ok(ParsedClientUrl {
         scheme: scheme,
         host: host_lower,

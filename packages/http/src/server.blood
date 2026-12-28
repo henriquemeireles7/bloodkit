@@ -47,34 +47,21 @@ pub fn bind_listener(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.N
     (move fd, actual_port)
 }
 
-priv fn find_crlf_crlf_bytes(bs: [u8]) -> Option<u64> {
-    if bs.len() < 4u64 { return .None }
-    let lim = bs.len() - 3u64
-    let i = 0u64
-    while i < lim {
-        if bs[i] == 13u8 && bs[i + 1u64] == 10u8 && bs[i + 2u64] == 13u8 && bs[i + 3u64] == 10u8 {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
-
 priv fn recv_upto_deadline(
     fd: std.os.Fd,
     mut buf: std.bytes.Bytes,
     chunk: u64,
     deadline_ms: i64,
 ) -> i64 needs { std.sys.Net, std.sys.Clock } {
-    let spins = 0u64
+    let spins: u64 = 0u64
     loop {
         let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, chunk)?) } catch { e => .Err(e) }
         match got {
             .Ok(n) => return n.to_i64()
             .Err(std.sys.IoError { kind, .. }) => {
                 if kind is .WouldBlock {
-                    if now_ms() >= deadline_ms { return -1i64 }
-                    let wait_ns = if spins < 2u64 { 50_000u64 } else if spins < 6u64 { 200_000u64 } else { 2_000_000u64 }
+                    if spins >= 4u64 && now_ms() >= deadline_ms { return -1i64 }
+                    let wait_ns = if spins < 4u64 { 10_000u64 } else if spins < 12u64 { 50_000u64 } else if spins < 24u64 { 250_000u64 } else { 1_000_000u64 }
                     std.time.sleep(std.time.nanos(wait_ns))
                     spins += 1u64
                     continue
@@ -97,9 +84,9 @@ priv fn parse_error_to_response(err: ParseError) -> HttpResponse {
 }
 
 priv fn copy_remainder(buf: [u8], from: u64) -> std.bytes.Bytes {
-    if from >= buf.len() { return std.bytes.Bytes.new() }
-    let out = std.bytes.Bytes.with_capacity(buf.len() - from)
-    out.push_bytes(buf[from..buf.len()])
+    if from >= buf.len { return std.bytes.Bytes.new() }
+    let out = std.bytes.Bytes.with_capacity(buf.len - from)
+    out.push_bytes(buf[from..buf.len])
     out
 }
 
@@ -108,14 +95,14 @@ priv fn try_parse_buffered_head(
     max_hdr: u64,
     max_body: u64,
 ) -> Result<Option<(u64, ParsedHead)>, HttpResponse> {
-    if find_crlf_crlf_bytes(buf) is .Some(pos) {
+    if find_crlf_crlf_fast(buf) is .Some(pos) {
         if pos > max_hdr { return .Err(error_response(431u16, "Request headers too large")) }
         let hdr_str = std.text.from_utf8_lossy(buf[0u64..pos])
         let head = parse_head_block(hdr_str, hdr_str.len(), max_body)
         if head.err is .Some(pe) { return .Err(parse_error_to_response(pe)) }
         return .Ok(.Some((pos + 4u64, move head)))
     }
-    if buf.len() > max_hdr {
+    if buf.len > max_hdr {
         return .Err(error_response(431u16, "Request headers too large"))
     }
     .Ok(.None)
@@ -131,7 +118,7 @@ priv fn finish_framed_request(
     if (head.method == "GET" || head.method == "HEAD") && head.content_length > 0u64 {
         return .Err(error_response(400u16, "Rejected body on GET/HEAD request"))
     }
-    if buf.len() < hdr_end + head.content_length {
+    if buf.len < hdr_end + head.content_length {
         return .Err(error_response(400u16, "Truncated HTTP request body"))
     }
     let body_end = hdr_end + head.content_length
@@ -145,10 +132,10 @@ priv fn read_one_request_framed(
     cfg: ServerConfig,
     move carry: std.bytes.Bytes,
 ) -> Result<(HttpRequest, std.bytes.Bytes), HttpResponse> needs { std.sys.Net, std.sys.Clock } {
-    let _nb = try std.sys.Net.set_nonblocking(fd, true)
     let budget = if cfg.read_timeout_ms <= 0i64 { DEFAULT_READ_TIMEOUT_MS } else { cfg.read_timeout_ms }
     let deadline = now_ms() + budget
     let buf = move carry
+    if buf.cap() < 2048u64 { buf.reserve(2048u64) }
     let max_hdr = if cfg.max_header_bytes == 0u64 { DEFAULT_MAX_HEADER_BYTES } else { cfg.max_header_bytes }
     let max_body = if cfg.max_body_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { cfg.max_body_bytes }
     let max_total = max_hdr + max_body
@@ -174,9 +161,9 @@ priv fn read_one_request_framed(
 }
 
 pub fn write_response_to_fd(fd: std.os.Fd, res: HttpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
-    let hdr = std.bytes.of_str(encode_headers(res))
-    let body = std.bytes.of_str(res.body)
-    let _ = std.sys.Net.send_vectored2(fd, hdr.view_of(), body.view_of())?
+    let hdr = encode_headers_bytes(res)
+    let body: [u8] = res.body
+    let _ = std.sys.Net.send_vectored2(fd, hdr.view_of(), body)?
 }
 
 priv fn process_conn_request(
@@ -217,6 +204,7 @@ pub fn serve_once(
         .None => false
         .Some(conn) => {
             defer std.sys.Net.close_quiet(move conn)
+            let _nb = try std.sys.Net.set_nonblocking(conn, true)
             let single_cfg = cfg
             single_cfg.max_keepalive_requests = 1u64
             let _ = process_conn_request(conn, single_cfg, 0u64, std.bytes.Bytes.new(), handler)
@@ -227,8 +215,8 @@ pub fn serve_once(
 }
 
 priv fn parked_index(list: [ParkedConn], raw: i32) -> Option<u64> {
-    let i = 0u64
-    while i < list.len() {
+    let i: u64 = 0u64
+    while i < list.len {
         if list[i].raw == raw { return .Some(i) }
         i += 1u64
     }
@@ -242,9 +230,19 @@ priv fn close_expired_parked(
     idle_ms: i64,
     cap: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
-    let expired: Vec<i32> = []
+    if parked.is_empty() { return }
     let over = if parked.len() > cap { parked.len() - cap } else { 0u64 }
-    let i = 0u64
+    let any_exp = over > 0u64
+    if !any_exp {
+        let j: u64 = 0u64
+        while j < parked.len() {
+            if now - parked[j].since_ms >= idle_ms { any_exp = true; break }
+            j += 1u64
+        }
+    }
+    if !any_exp { return }
+    let expired: Vec<i32> = []
+    let i: u64 = 0u64
     while i < parked.len() {
         if i < over || now - parked[i].since_ms >= idle_ms { expired.push(parked[i].raw) }
         i += 1u64
@@ -289,8 +287,9 @@ priv fn drive_active_conn(
     max_requests: u64,
     start_on_conn: u64,
     move start_carry: std.bytes.Bytes,
+    already_registered: bool,
     handler: (HttpRequest) -> HttpResponse,
-) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+) -> (u64, Option<ParkedConn>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let on_conn = start_on_conn
     let carry = move start_carry
     loop {
@@ -299,17 +298,30 @@ priv fn drive_active_conn(
         on_conn += 1u64
         carry = move next_carry
         if !keep || (max_requests > 0u64 && served_total >= max_requests) {
+            if already_registered {
+                let raw = conn.borrow().raw_fd()
+                try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
+            }
             try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
             std.sys.Net.close_quiet(move conn)
-            return served_total
+            return (served_total, .None)
         }
         if !carry.is_empty() { continue }
         let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
         if ready > 0u64 { continue }
+        if already_registered {
+            let raw = std.os.into_raw(move conn)
+            return (served_total, .Some(ParkedConn {
+                raw: raw,
+                since_ms: now_ms(),
+                served_on_conn: on_conn,
+                pending: move carry,
+            }))
+        }
         park_or_close_conn(mut p, mut parked, move conn, on_conn, move carry)
-        return served_total
+        return (served_total, .None)
     }
-    served_total
+    (served_total, .None)
 }
 
 priv fn close_all_parked(parked: [ParkedConn]) needs { std.sys.Net } {
@@ -334,9 +346,10 @@ priv fn handle_listen_event(
         }
     }
     let .Some(conn) = move got else { return (true, served) }
+    let _nb = try std.sys.Net.set_nonblocking(conn, true)
     let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 1u64 }
     if ready > 0u64 {
-        let next = drive_active_conn(mut p, mut parked, cfg, move conn, mut served, max_requests, 0u64, std.bytes.Bytes.new(), handler)
+        let (next, _) = drive_active_conn(mut p, mut parked, cfg, move conn, mut served, max_requests, 0u64, std.bytes.Bytes.new(), false, handler)
         return (true, next)
     }
     park_or_close_conn(mut p, mut parked, move conn, 0u64, std.bytes.Bytes.new())
@@ -354,10 +367,13 @@ priv fn handle_parked_event(
 ) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let raw = (token_raw - 1u64).to_i32()
     let .Some(idx) = parked_index(parked.view_of(), raw) else { return served }
-    try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
     let removed: Option<ParkedConn> = try { .Some(parked.remove(idx)?) } catch { std.NotFound { .. } => .None }
     let .Some(pc) = move removed else { return served }
-    drive_active_conn(mut p, mut parked, cfg, std.os.from_raw(pc.raw), mut served, max_requests, pc.served_on_conn, move pc.pending, handler)
+    let (next, keep_opt) = drive_active_conn(mut p, mut parked, cfg, std.os.from_raw(pc.raw), mut served, max_requests, pc.served_on_conn, move pc.pending, true, handler)
+    if move keep_opt is .Some(updated) {
+        parked.push(move updated)
+    }
+    next
 }
 
 priv fn dispatch_poll_events(
@@ -399,17 +415,28 @@ priv fn serve_poll_loop_inner(
     if !armed { return 0u64 }
     let parked = Vec.new<ParkedConn>()
     let evs = Vec.with_capacity<std.sys.PollEvent>(64u64)
-    let served = 0u64
+    let served: u64 = 0u64
     let idle_ms = if cfg.idle_timeout_ms <= 0i64 { DEFAULT_IDLE_TIMEOUT_MS } else { cfg.idle_timeout_ms }
     let cap = if cfg.idle_conn_cap == 0u64 { DEFAULT_IDLE_CONN_CAP } else { cfg.idle_conn_cap }
     let wait_ns = std.num.min(idle_ms.to_u64(), 1000u64) * 1_000_000u64
+    let last_sweep_ms = now_ms()
     loop {
         if max_requests > 0u64 && served >= max_requests { break }
         let _n = try { std.sys.Poll.wait(mut p, mut evs, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
         let (alive, next_served) = dispatch_poll_events(mut p, mut parked, listener, cfg, evs.view_of(), mut served, max_requests, handler)
         served = next_served
         if !alive { break }
-        close_expired_parked(mut p, mut parked, now_ms(), idle_ms, cap)
+        if !parked.is_empty() {
+            if parked.len() > cap {
+                close_expired_parked(mut p, mut parked, now_ms(), idle_ms, cap)
+            } else {
+                let now = now_ms()
+                if now - last_sweep_ms >= 250i64 {
+                    last_sweep_ms = now
+                    close_expired_parked(mut p, mut parked, now, idle_ms, cap)
+                }
+            }
+        }
     }
     close_all_parked(parked.view_of())
     served
@@ -434,53 +461,61 @@ pub fn serve_loop(
 
 pub fn build_client_get_wire(parsed: ParsedClientUrl, opts: ClientOptions) -> Result<str, str> {
     let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_bytes("GET ")
-    out.push_bytes(parsed.path)
-    out.push_bytes(" HTTP/1.1\r\nHost: ")
-    out.push_bytes(parsed.host_header)
-    out.push_bytes("\r\nUser-Agent: bloodkit-http/0.1\r\nConnection: close\r\n")
+    out.push_str("GET ")
+    out.push_str(parsed.path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(parsed.host_header)
+    out.push_str("\r\nUser-Agent: bloodkit-http/0.1\r\nConnection: close\r\n")
     for h in opts.headers {
         if !is_valid_header_name(h.name) || !is_valid_header_value(h.value) {
             return .Err("rejected invalid or CRLF-injected client header")
         }
-        out.push_bytes(h.name)
-        out.push_bytes(": ")
-        out.push_bytes(h.value)
-        out.push_bytes("\r\n")
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
     }
-    out.push_bytes("\r\n")
-    .Ok(std.text.from_utf8_lossy(out.view_of()))
+    out.push_str("\r\n")
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
 }
 
 pub fn parse_client_response(raw: str) -> Result<ClientResponse, str> {
-    let sep = try { raw.find("\r\n\r\n")? } catch { std.NotFound { .. } => return .Err("malformed HTTP response") }
-    let head = raw[0u64..sep].clone()
-    let body = raw[(sep + 4u64)..raw.len()].clone()
-    let lines = head.lines()
-    if lines.is_empty() { return .Err("empty HTTP response") }
-    let status_line = lines[0u64].trim()
-    let sp1 = try { status_line.find(" ")? } catch { std.NotFound { .. } => return .Err("malformed status line") }
-    let after_ver = status_line[(sp1 + 1u64)..status_line.len()].trim()
-    let sp2 = try { after_ver.find(" ")? } catch { std.NotFound { .. } => after_ver.len() }
-    let code_str = after_ver[0u64..sp2].clone()
-    let status_text = if sp2 < after_ver.len() { after_ver[(sp2 + 1u64)..after_ver.len()].trim() } else { "" }
-    let code_u64 = try { std.num.parse_u64(code_str)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid status code") }
+    let bs: [u8] = raw
+    let .Some(sep) = find_crlf_crlf_fast(bs) else { return .Err("malformed HTTP response") }
+    let body = raw[(sep + 4u64)..bs.len].clone()
+    let line0_end = find_byte_range(bs, 0u64, sep, '\n')
+    let (s0, e0) = trim_ws_range(bs, 0u64, line0_end)
+    if s0 >= e0 { return .Err("empty HTTP response") }
+    let sp1 = find_byte_range(bs, s0, e0, ' ')
+    if sp1 >= e0 { return .Err("malformed status line") }
+    let (as_, ae) = trim_ws_range(bs, sp1 + 1u64, e0)
+    let sp2 = find_byte_range(bs, as_, ae, ' ')
+    let .Some(code_u16) = parse_u16_range(bs, as_, sp2) else { return .Err("invalid status code") }
+    let status_text = if sp2 < ae {
+        let (ts, te) = trim_ws_range(bs, sp2 + 1u64, ae)
+        raw[ts..te].clone()
+    } else {
+        ""
+    }
     let headers: Vec<HttpHeader> = []
-    let i = 1u64
-    while i < lines.len() {
-        let line = lines[i].trim()
-        if !line.is_empty() {
-            let ci_opt: Option<u64> = try { .Some(line.find(":")?) } catch { std.NotFound { .. } => .None }
-            if ci_opt is .Some(ci) {
+    let pos = if line0_end < sep { line0_end + 1u64 } else { sep }
+    while pos < sep {
+        let lf = find_byte_range(bs, pos, sep, '\n')
+        let (ls, le) = trim_ws_range(bs, pos, lf)
+        if ls < le {
+            let ci = find_byte_range(bs, ls, le, ':')
+            if ci > ls && ci < le {
+                let (ns, ne) = trim_ws_range(bs, ls, ci)
+                let (vs, ve) = trim_ws_range(bs, ci + 1u64, le)
                 headers.push(HttpHeader {
-                    name: ascii_lower_str(line[0u64..ci].trim()),
-                    value: line[(ci + 1u64)..line.len()].trim(),
+                    name: lower_slice_to_str(bs, ns, ne),
+                    value: raw[vs..ve].clone(),
                 })
             }
         }
-        i += 1u64
+        pos = if lf < sep { lf + 1u64 } else { sep }
     }
-    .Ok(ClientResponse { status: code_u64.to_u16(), status_text: status_text, headers: headers, body: body })
+    .Ok(ClientResponse { status: code_u16, status_text: status_text, headers: headers, body: body })
 }
 
 /// SSRF-safe HTTP/1.1 GET client blocking private/loopback/link-local/obfuscated IPs by default.
@@ -498,8 +533,9 @@ pub fn http_get_safe(url: str, opts: ClientOptions) -> Result<ClientResponse, st
         .Err(_) => return .Err("TCP connect failed")
     }
     defer std.sys.Net.close_quiet(move fd)
+    let wire_bs: [u8] = wire
     let send_ok = try {
-        std.sys.Net.send(fd, std.bytes.of_str(wire).view_of())?
+        std.sys.Net.send(fd, wire_bs)?
         std.sys.Net.shutdown_write(fd)?
         true
     } catch { std.sys.IoError { .. } => false }
@@ -515,5 +551,5 @@ pub fn http_get_safe(url: str, opts: ClientOptions) -> Result<ClientResponse, st
         if n < 0i64 { return .Err("HTTP client read timed out") }
         if n == 0i64 { break }
     }
-    parse_client_response(std.text.from_utf8_lossy(buf.view_of()))
+    parse_client_response(std.bytes.Bytes.into_str_lossy(move buf))
 }

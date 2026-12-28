@@ -31,22 +31,27 @@ pub fn package_name() -> str {
     "bloodkit.sqlite"
 }
 
+@inline
 pub fn sql_text(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Text(std.bytes.of_str(s))
 }
 
+@inline
 pub fn sql_int(v: i64) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Int(v)
 }
 
+@inline
 pub fn sql_real(v: f64) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Real(v)
 }
 
+@inline
 pub fn sql_bool(v: bool) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Int(if v { 1i64 } else { 0i64 })
 }
 
+@inline
 pub fn sql_null() -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Null
 }
@@ -92,6 +97,17 @@ pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
     row_i64(row, idx) != 0i64
 }
 
+/// Safely finalizes a prepared `bsqlite.Statement` on its owning `Database`.
+pub fn finish_statement_quiet(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let cur = move st
+    loop {
+        match move bsqlite.Statement.finish(move cur, mut db) {
+            .Closed | .Failed(_) => break
+            .WrongOwner(orphan) => { cur = move orphan }
+        }
+    }
+}
+
 priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { bsqlite.Error } {
     try {
         std.crypto.SipKey.random()?
@@ -116,9 +132,6 @@ priv fn apply_connection_pragmas(mut db: bsqlite.Database, enable_wal: bool) nee
     db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
     let _ = db.exec("PRAGMA busy_timeout=5000")?
     let _ = db.exec("PRAGMA foreign_keys=ON")?
-    // bsqlite intentionally rejects temp_store=MEMORY (returns Error.Unsupported
-    // because large sorts spill to an unlinked file); apply MEMORY when supported
-    // and fall back cleanly to DEFAULT otherwise.
     match try db.exec("PRAGMA temp_store=MEMORY") {
         .Ok(_) => ()
         .Err(.Unsupported) => { let _ = db.exec("PRAGMA temp_store=DEFAULT")? }
@@ -253,7 +266,7 @@ pub fn apply_migrations(
 }
 
 // ---------------------------------------------------------------------------
-// Multi-Row Batch Transaction Helper + Busy-Retry Telemetry
+// Multi-Row Batch Transaction Helper (Prepared Statement Reuse) + Telemetry
 // ---------------------------------------------------------------------------
 
 priv fn begin_immediate_retry(
@@ -305,8 +318,30 @@ pub fn run_in_tx(
     executed
 }
 
-/// Multi-row batch insert helper: executes one parameterized SQL statement for each row
-/// inside a single atomic transaction with busy-retry telemetry.
+priv fn exec_prepared_rows(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    rows: [Vec<bsqlite.OwnedVal>],
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let expected_arity = st.parameter_count().to_u64()
+    let inserted: u64 = 0u64
+    for r in rows {
+        let rv = r.view_of()
+        if rv.len != expected_arity { fail bsqlite.Error.Usage }
+        st.reset(mut db)?
+        let i: u64 = 0u64
+        while i < rv.len {
+            st.bind((i + 1u64).to_u32(), rv[i])?
+            i += 1u64
+        }
+        while st.step(mut db)? is .Row { () }
+        inserted += 1u64
+    }
+    inserted
+}
+
+/// Multi-row batch insert helper: prepares `insert_sql` ONCE and reuses the compiled
+/// statement across every row inside a single atomic transaction with busy-retry telemetry.
 pub fn batch_insert_in_tx(
     mut db: bsqlite.Database,
     insert_sql: str,
@@ -315,20 +350,33 @@ pub fn batch_insert_in_tx(
 ) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     if rows.is_empty() { return 0u64 }
     begin_immediate_retry(mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
-    let inserted = 0u64
-    let batch_res = try {
-        for r in rows {
-            let _ = db.exec_params(insert_sql, r.view_of())?
-            inserted += 1u64
-        }
-        let _ = db.exec("COMMIT")?
-    }
-    if batch_res is .Err(e) {
+    let st_res = try db.prepare(insert_sql)
+    let .Ok(st) = move st_res else {
         let _rb = try db.exec("ROLLBACK")
         stats.rollbacks += 1u64
-        fail e
+        fail bsqlite.Error.Usage
     }
-    stats.transactions += 1u64
-    stats.rows_affected += inserted
-    inserted
+    let batch_res = try {
+        let n = exec_prepared_rows(mut db, mut st, rows)?
+        n
+    }
+    finish_statement_quiet(move st, mut db)
+    match batch_res {
+        .Ok(inserted) => {
+            let commit_res = try db.exec("COMMIT")
+            if commit_res is .Err(e) {
+                let _rb = try db.exec("ROLLBACK")
+                stats.rollbacks += 1u64
+                fail e
+            }
+            stats.transactions += 1u64
+            stats.rows_affected += inserted
+            inserted
+        }
+        .Err(e) => {
+            let _rb = try db.exec("ROLLBACK")
+            stats.rollbacks += 1u64
+            fail e
+        }
+    }
 }

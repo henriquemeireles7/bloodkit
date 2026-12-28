@@ -54,14 +54,17 @@ pub fn package_name() -> str {
     "bloodkit.mcp"
 }
 
+@inline
 pub fn mcp_ok(text: str) -> McpResponse {
     McpResponse { ok: true, is_error: false, text: text.clone() }
 }
 
+@inline
 pub fn mcp_tool_err(text: str) -> McpResponse {
     McpResponse { ok: false, is_error: true, text: text.clone() }
 }
 
+@inline
 pub fn mcp_rpc_err(code: i64, message: str) -> McpResponse {
     McpResponse { ok: false, is_error: true, error_code: code, error_message: message.clone() }
 }
@@ -109,7 +112,7 @@ priv fn push_tool_json(mut w: std.json.Writer, tool: McpTool) {
 }
 
 priv fn build_tools_list_result(tools: [McpTool]) -> str {
-    let w = std.json.Writer.with_capacity(tools.len() * 192u64 + 64u64)
+    let w = std.json.Writer.with_capacity(tools.len * 192u64 + 64u64)
     w.begin_object()
     w.key("tools")
     w.begin_array()
@@ -136,7 +139,13 @@ pub fn new_mcp_server(info: McpServerInfo, tools: Vec<McpTool>) -> McpServer {
 
 pub fn encode_jsonrpc_result(id_raw: str, result_raw: str) -> str {
     let id_part = if id_raw.is_empty() { "null" } else { id_raw }
-    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"result\":${result_raw}}"
+    let out = std.bytes.Bytes.with_capacity(id_part.len() + result_raw.len() + 34u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_part)
+    out.push_str(",\"result\":")
+    out.push_str(result_raw)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn encode_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
@@ -146,11 +155,23 @@ pub fn encode_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
     w.field_i64("code", code)
     w.field_str("message", message)
     w.end_object()
-    "{\"jsonrpc\":\"2.0\",\"id\":${id_part},\"error\":${w.finish()}}"
+    let err_json = w.finish()
+    let out = std.bytes.Bytes.with_capacity(id_part.len() + err_json.len() + 34u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_part)
+    out.push_str(",\"error\":")
+    out.push_str(err_json)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
-priv fn encode_tool_call_result(res: McpResponse) -> str {
-    let w = std.json.Writer.with_capacity(res.text.len() + 128u64)
+priv fn encode_tool_call_envelope(id_raw: str, res: McpResponse) -> str {
+    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    let w = std.json.Writer.with_capacity(res.text.len() + id_part.len() + 140u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    try { w.field_raw("id", id_part)? } catch { std.json.Bad { .. } => { w.key("id"); w.null() } }
+    w.key("result")
     w.begin_object()
     w.key("content")
     w.begin_array()
@@ -168,7 +189,16 @@ priv fn encode_tool_call_result(res: McpResponse) -> str {
         w.end_object()
     }
     w.end_object()
+    w.end_object()
     w.finish()
+}
+
+priv fn trim_json_bounds(bs: [u8]) -> (u64, u64) {
+    let s: u64 = 0u64
+    let e = bs.len
+    while s < e && bs[s] <= 32u8 { s += 1u64 }
+    while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+    (s, e)
 }
 
 priv fn extract_tools_call_params(root: std.json.Cursor) -> (str, str) {
@@ -186,13 +216,183 @@ priv fn extract_tools_call_params(root: std.json.Cursor) -> (str, str) {
     }
 }
 
+priv fn skip_ws(bs: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\r' || bs[i] == '\n') { i += 1u64 }
+    i
+}
+
+priv fn scan_plain_json_str(bs: [u8], pos: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if pos >= end || bs[pos] != '"' { return .None }
+    let i = pos + 1u64
+    while i < end {
+        let b = bs[i]
+        if b == '"' { return .Some((pos + 1u64, i, i + 1u64)) }
+        if b == '\\' || b < 32u8 { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn skip_json_string(bs: [u8], pos: u64, end: u64) -> Option<u64> {
+    let i = pos + 1u64
+    while i < end {
+        let c = bs[i]
+        if c == '\\' { i += 2u64; continue }
+        if c == '"' { return .Some(i + 1u64) }
+        if c < 32u8 { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn skip_json_container(bs: [u8], pos: u64, end: u64) -> Option<u64> {
+    let depth: u64 = 1u64
+    let i = pos + 1u64
+    while i < end && depth > 0u64 {
+        let c = bs[i]
+        if c == '"' {
+            let .Some(next) = skip_json_string(bs, i, end) else { return .None }
+            i = next
+            continue
+        }
+        if c == '{' || c == '[' { depth += 1u64 }
+        else if c == '}' || c == ']' { depth -= 1u64 }
+        i += 1u64
+    }
+    if depth == 0u64 { .Some(i) } else { .None }
+}
+
+priv fn skip_json_value_simple(bs: [u8], pos: u64, end: u64) -> Option<u64> {
+    if pos >= end { return .None }
+    let b = bs[pos]
+    if b == '"' { return skip_json_string(bs, pos, end) }
+    if b == '{' || b == '[' { return skip_json_container(bs, pos, end) }
+    let i = pos
+    while i < end {
+        let c = bs[i]
+        if c == ',' || c == '}' || c == ']' || c <= 32u8 { break }
+        i += 1u64
+    }
+    if i > pos { .Some(i) } else { .None }
+}
+
+priv fn scan_kv_entry(bs: [u8], i: u64, lim: u64) -> Option<(u64, u64, u64, u64, u64)> {
+    let .Some((ks, ke, after_k)) = scan_plain_json_str(bs, i, lim) else { return .None }
+    let col = skip_ws(bs, after_k, lim)
+    if col >= lim || bs[col] != ':' { return .None }
+    let vs = skip_ws(bs, col + 1u64, lim)
+    let .Some(ve) = skip_json_value_simple(bs, vs, lim) else { return .None }
+    let next = skip_ws(bs, ve, lim)
+    if next < lim {
+        if bs[next] != ',' { return .None }
+        return .Some((ks, ke, vs, ve, skip_ws(bs, next + 1u64, lim)))
+    }
+    .Some((ks, ke, vs, ve, next))
+}
+
+priv fn parse_params_fast(line: str, bs: [u8], ps: u64, pe: u64) -> Option<(str, str)> {
+    if ps + 1u64 >= pe || bs[ps] != '{' || bs[pe - 1u64] != '}' { return .None }
+    let name = ""
+    let args = "{}"
+    let lim = pe - 1u64
+    let i = skip_ws(bs, ps + 1u64, lim)
+    while i < lim {
+        let .Some((ks, ke, vs, ve, next)) = scan_kv_entry(bs, i, lim) else { return .None }
+        let klen = ke - ks
+        if klen == 4u64 && std.bytes.eq(bs[ks..ke], "name") {
+            let .Some((ns, ne, _)) = scan_plain_json_str(bs, vs, ve) else { return .None }
+            name = line[ns..ne].clone()
+        } else if klen == 9u64 && std.bytes.eq(bs[ks..ke], "arguments") {
+            args = line[vs..ve].clone()
+        }
+        i = next
+    }
+    .Some((move name, move args))
+}
+
+priv fn intern_rpc_method(line: str, bs: [u8], s: u64, e: u64) -> str {
+    let len = e - s
+    if len == 10u64 {
+        if std.bytes.eq(bs[s..e], "tools/list") { return "tools/list" }
+        if std.bytes.eq(bs[s..e], "tools/call") { return "tools/call" }
+        if std.bytes.eq(bs[s..e], "initialize") { return "initialize" }
+    } else if len == 4u64 && std.bytes.eq(bs[s..e], "ping") {
+        return "ping"
+    }
+    line[s..e].clone()
+}
+
+priv struct FastRpcScan {
+    has_id: bool = false
+    id_s: u64 = 0u64
+    id_e: u64 = 0u64
+    meth_s: u64 = 0u64
+    meth_e: u64 = 0u64
+    has_params: bool = false
+    params_s: u64 = 0u64
+    params_e: u64 = 0u64
+    ver_ok: bool = true
+}
+
+priv fn apply_rpc_field(mut st: FastRpcScan, bs: [u8], ks: u64, ke: u64, vs: u64, ve: u64) -> bool {
+    let klen = ke - ks
+    if klen == 2u64 && bs[ks] == 'i' && bs[ks + 1u64] == 'd' {
+        st.has_id = true; st.id_s = vs; st.id_e = ve; return true
+    }
+    if klen == 6u64 && std.bytes.eq(bs[ks..ke], "method") {
+        let .Some((ms, me, _)) = scan_plain_json_str(bs, vs, ve) else { return false }
+        st.meth_s = ms; st.meth_e = me; return true
+    }
+    if klen == 7u64 && std.bytes.eq(bs[ks..ke], "jsonrpc") {
+        let .Some((rs, re, _)) = scan_plain_json_str(bs, vs, ve) else { return false }
+        if re - rs != 3u64 || !std.bytes.eq(bs[rs..re], "2.0") { st.ver_ok = false }
+        return true
+    }
+    if klen == 6u64 && std.bytes.eq(bs[ks..ke], "params") {
+        st.has_params = true; st.params_s = vs; st.params_e = ve
+    }
+    true
+}
+
+priv fn parse_rpc_fast(line: str, bs: [u8], s: u64, e: u64) -> Option<McpRequest> {
+    if e - s < 2u64 || bs[s] != '{' || bs[e - 1u64] != '}' { return .None }
+    let st = FastRpcScan {}
+    let lim = e - 1u64
+    let i = skip_ws(bs, s + 1u64, lim)
+    while i < lim {
+        let .Some((ks, ke, vs, ve, next)) = scan_kv_entry(bs, i, lim) else { return .None }
+        if !apply_rpc_field(mut st, bs, ks, ke, vs, ve) { return .None }
+        i = next
+    }
+    if !st.ver_ok || st.meth_e <= st.meth_s { return .None }
+    let method = intern_rpc_method(line, bs, st.meth_s, st.meth_e)
+    let id_raw = if st.has_id { line[st.id_s..st.id_e].clone() } else { "null" }
+    let (tool_name, args_json) = if method == "tools/call" && st.has_params {
+        let .Some(pair) = parse_params_fast(line, bs, st.params_s, st.params_e) else { return .None }
+        pair
+    } else {
+        ("", "{}")
+    }
+    .Some(McpRequest {
+        id_raw: move id_raw,
+        has_id: st.has_id,
+        method: move method,
+        tool_name: move tool_name,
+        args_json: move args_json,
+    })
+}
+
 /// Parses a single JSON-RPC 2.0 MCP line into `McpRequest`, returning a JSON-RPC
 /// error `McpResponse` (`-32700` parse error or `-32600` invalid request) on failure.
 pub fn parse_rpc_line(line: str) -> Result<McpRequest, McpResponse> {
-    let trimmed = line.trim()
-    if trimmed.is_empty() { return .Err(mcp_rpc_err(-32600i64, "Invalid Request: empty line")) }
-    let bs = std.bytes.of_str(trimmed)
-    let root = std.json.Cursor.new(bs.view_of())
+    let bs: [u8] = line
+    let (s, e) = trim_json_bounds(bs)
+    if s >= e { return .Err(mcp_rpc_err(-32600i64, "Invalid Request: empty line")) }
+    if parse_rpc_fast(line, bs, s, e) is .Some(fast_req) {
+        return .Ok(move fast_req)
+    }
+    let root = std.json.Cursor.new(bs[s..e])
     let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid JSON")) }
     if !(kind is .Object) {
         return .Err(mcp_rpc_err(-32600i64, "Invalid Request: expected JSON object"))
@@ -227,9 +427,11 @@ pub fn parse_rpc_line(line: str) -> Result<McpRequest, McpResponse> {
     })
 }
 
-priv fn find_registered_tool(tools: [McpTool], name: str) -> Option<McpTool> {
-    for t in tools {
-        if t.name == name { return .Some(t.clone()) }
+priv fn find_tool_index(tools: [McpTool], name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tools.len {
+        if tools[i].name == name { return .Some(i) }
+        i += 1u64
     }
     .None
 }
@@ -241,44 +443,48 @@ pub fn dispatch_rpc_line(
     line: str,
     handler: (str, str) -> McpResponse,
 ) -> Option<str> {
-    if line.trim().is_empty() { return .None }
+    let bs: [u8] = line
+    let (s, e) = trim_json_bounds(bs)
+    if s >= e { return .None }
     let req = match parse_rpc_line(line) {
         .Ok(r) => r
         .Err(err) => return .Some(encode_jsonrpc_error("null", err.error_code, err.error_message))
     }
     if req.method.starts_with("notifications/") || !req.has_id { return .None }
-    if req.method == "initialize" {
-        return .Some(encode_jsonrpc_result(req.id_raw, server.cached_init_result))
-    }
-    if req.method == "ping" {
-        return .Some(encode_jsonrpc_result(req.id_raw, "{}"))
-    }
     if req.method == "tools/list" {
         return .Some(encode_jsonrpc_result(req.id_raw, server.cached_tools_list_result))
     }
     if req.method == "tools/call" {
-        if req.tool_name.trim().is_empty() {
+        if req.tool_name.is_empty() || req.tool_name.trim().is_empty() {
             return .Some(encode_jsonrpc_error(req.id_raw, -32602i64, "tools/call requires params.name"))
         }
-        let tool_opt = find_registered_tool(server.tools.view_of(), req.tool_name)
-        let .Some(tool) = tool_opt else {
+        let .Some(tidx) = find_tool_index(server.tools.view_of(), req.tool_name) else {
             return .Some(encode_jsonrpc_error(req.id_raw, -32602i64, "Unknown tool: ${req.tool_name}"))
         }
         let res = handler(req.tool_name, req.args_json)
-        if tool.money_gated {
+        if server.tools[tidx].money_gated {
             res.money_gated = true
             res.auto_heal_allowed = false
         }
         if res.error_code != 0i64 {
             return .Some(encode_jsonrpc_error(req.id_raw, res.error_code, res.error_message))
         }
-        return .Some(encode_jsonrpc_result(req.id_raw, encode_tool_call_result(res)))
+        return .Some(encode_tool_call_envelope(req.id_raw, res))
+    }
+    if req.method == "initialize" {
+        return .Some(encode_jsonrpc_result(req.id_raw, server.cached_init_result))
+    }
+    if req.method == "ping" {
+        return .Some(encode_jsonrpc_result(req.id_raw, "{}"))
     }
     .Some(encode_jsonrpc_error(req.id_raw, -32601i64, "Method not found: ${req.method}"))
 }
 
 priv fn write_stdout_line(resp: str) needs { std.sys.Stdio } {
-    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${resp}\n"))
+    let buf = std.bytes.Bytes.with_capacity(resp.len() + 1u64)
+    buf.push_str(resp)
+    buf.push_byte('\n')
+    let _ = try std.sys.Stdio.write_out(buf.view_of())
 }
 
 /// Runs the blocking stdio JSON-RPC 2.0 MCP server loop until EOF.

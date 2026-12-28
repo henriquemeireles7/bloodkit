@@ -2,10 +2,12 @@ namespace bloodkit.vault
 
 const REDACTED_MARKER: str = "[REDACTED]"
 
+@inline
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
+@inline
 priv fn is_token_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')
@@ -13,6 +15,7 @@ priv fn is_token_char(b: u8) -> bool {
         || b == '_' || b == '-' || b == '.' || b == '+' || b == '/' || b == '='
 }
 
+@inline
 priv fn is_email_local_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')
@@ -20,6 +23,7 @@ priv fn is_email_local_char(b: u8) -> bool {
         || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
 }
 
+@inline
 priv fn is_domain_char(b: u8) -> bool {
     (b >= 'a' && b <= 'z')
         || (b >= 'A' && b <= 'Z')
@@ -27,88 +31,110 @@ priv fn is_domain_char(b: u8) -> bool {
         || b == '-' || b == '.'
 }
 
+@inline
 priv fn to_lower_byte(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
-priv fn starts_with_ci(s: str, pos: u64, needle_lower: str) -> bool {
-    if pos + needle_lower.len() > s.len() { return false }
+@inline
+priv fn starts_with_ci(bs: [u8], pos: u64, needle_lower: str) -> bool {
+    let nb: [u8] = needle_lower
+    if pos + nb.len > bs.len { return false }
     let i: u64 = 0u64
-    while i < needle_lower.len() {
-        if to_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
-            return false
-        }
+    while i < nb.len {
+        if to_lower_byte(bs[pos + i]) != nb[i] { return false }
         i += 1u64
     }
     true
 }
 
-priv fn starts_with_exact(s: str, pos: u64, needle: str) -> bool {
-    if pos + needle.len() > s.len() { return false }
+@inline
+priv fn starts_with_exact(bs: [u8], pos: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if pos + nb.len > bs.len { return false }
     let i: u64 = 0u64
-    while i < needle.len() {
-        if s.byte(pos + i) != needle.byte(i) {
-            return false
-        }
+    while i < nb.len {
+        if bs[pos + i] != nb[i] { return false }
         i += 1u64
     }
     true
 }
 
-priv fn is_boundary_before(s: str, pos: u64) -> bool {
+@inline
+priv fn is_boundary_before(bs: [u8], pos: u64) -> bool {
     if pos == 0u64 { return true }
-    let prev = s.byte(pos - 1u64)
+    let prev = bs[pos - 1u64]
     !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_')
 }
 
-priv fn match_bearer_end(s: str, pos: u64) -> u64 {
-    if !is_boundary_before(s, pos) { return pos }
-    if !starts_with_ci(s, pos, "bearer ") { return pos }
+priv fn match_bearer_end(bs: [u8], pos: u64) -> u64 {
+    if !is_boundary_before(bs, pos) { return pos }
+    if !starts_with_ci(bs, pos, "bearer ") { return pos }
+    let n = bs.len
     let i = pos + 7u64
-    while i < s.len() && s.byte(i) == ' ' {
+    while i < n && bs[i] == ' ' {
         i += 1u64
     }
     let tok_start = i
-    while i < s.len() && is_token_char(s.byte(i)) {
+    while i < n && is_token_char(bs[i]) {
         i += 1u64
     }
     if i - tok_start >= 6u64 { i } else { pos }
 }
 
-priv fn match_prefixed_key_end(s: str, pos: u64) -> u64 {
-    if !is_boundary_before(s, pos) { return pos }
-    let prefixes: Vec<str> = [
-        "sk_", "pk_", "ghp_", "xoxb-", "glpat-", "AIza",
-        "whsec_", "rk_", "sk-ant-", "sk-proj-", "AKIA",
-    ]
-    for p in prefixes {
-        if starts_with_exact(s, pos, p) {
-            let end = pos + p.len()
-            while end < s.len() && is_token_char(s.byte(end)) {
-                end += 1u64
-            }
-            if end - (pos + p.len()) >= 6u64 {
-                return end
-            }
-        }
+priv fn scan_prefixed_token(bs: [u8], pos: u64, plen: u64) -> u64 {
+    let n = bs.len
+    let end = pos + plen
+    while end < n && is_token_char(bs[end]) {
+        end += 1u64
     }
-    pos
+    if end - (pos + plen) >= 6u64 { end } else { pos }
 }
 
-priv fn match_email_end(s: str, pos: u64) -> u64 {
-    if !is_boundary_before(s, pos) { return pos }
-    if !is_email_local_char(s.byte(pos)) || s.byte(pos) == '.' { return pos }
+priv fn match_prefixed_key_end(bs: [u8], pos: u64, b0: u8) -> u64 {
+    if !is_boundary_before(bs, pos) { return pos }
+    let plen: u64 = match b0 {
+        's' => {
+            if starts_with_exact(bs, pos, "sk-proj-") { 8u64 }
+            else if starts_with_exact(bs, pos, "sk-ant-") { 7u64 }
+            else if starts_with_exact(bs, pos, "sk_") { 3u64 }
+            else { 0u64 }
+        }
+        'p' => if starts_with_exact(bs, pos, "pk_") { 3u64 } else { 0u64 }
+        'g' => {
+            if starts_with_exact(bs, pos, "ghp_") { 4u64 }
+            else if starts_with_exact(bs, pos, "glpat-") { 6u64 }
+            else { 0u64 }
+        }
+        'x' => if starts_with_exact(bs, pos, "xoxb-") { 5u64 } else { 0u64 }
+        'A' => {
+            if starts_with_exact(bs, pos, "AIza") || starts_with_exact(bs, pos, "AKIA") { 4u64 }
+            else { 0u64 }
+        }
+        'w' => if starts_with_exact(bs, pos, "whsec_") { 6u64 } else { 0u64 }
+        'r' => if starts_with_exact(bs, pos, "rk_") { 3u64 } else { 0u64 }
+        _ => 0u64
+    }
+    if plen == 0u64 { return pos }
+    scan_prefixed_token(bs, pos, plen)
+}
+
+priv fn match_email_end(bs: [u8], pos: u64) -> u64 {
+    if !is_boundary_before(bs, pos) { return pos }
+    let b0 = bs[pos]
+    if !is_email_local_char(b0) || b0 == '.' { return pos }
+    let n = bs.len
     let i = pos
-    while i < s.len() && is_email_local_char(s.byte(i)) {
+    while i < n && is_email_local_char(bs[i]) {
         i += 1u64
     }
-    if i == pos || i >= s.len() || s.byte(i) != '@' { return pos }
+    if i == pos || i >= n || bs[i] != '@' { return pos }
     let dom_start = i + 1u64
     let j = dom_start
     let has_dot = false
     let last_dot: u64 = 0u64
-    while j < s.len() && is_domain_char(s.byte(j)) {
-        if s.byte(j) == '.' {
+    while j < n && is_domain_char(bs[j]) {
+        if bs[j] == '.' {
             has_dot = true
             last_dot = j
         }
@@ -120,8 +146,7 @@ priv fn match_email_end(s: str, pos: u64) -> u64 {
     j
 }
 
-priv fn luhn_valid(digits: [u8]) -> bool {
-    let n = digits.len
+priv fn luhn_valid_arr(digits: [u8; 20], n: u64) -> bool {
     if n < 13u64 || n > 19u64 { return false }
     let first = digits[0u64]
     if first < 3u8 || first > 6u8 { return false }
@@ -143,56 +168,90 @@ priv fn luhn_valid(digits: [u8]) -> bool {
     sum % 10u64 == 0u64
 }
 
-priv fn match_card_end(s: str, pos: u64) -> u64 {
-    if !is_ascii_digit(s.byte(pos)) { return pos }
-    if pos > 0u64 && is_ascii_digit(s.byte(pos - 1u64)) { return pos }
-    let digits: Vec<u8> = []
+priv fn match_card_end(bs: [u8], pos: u64) -> u64 {
+    let n = bs.len
+    if pos + 13u64 > n { return pos }
+    if pos > 0u64 && is_ascii_digit(bs[pos - 1u64]) { return pos }
+    let digits: [u8; 20] = [0u8; 20]
+    let dlen: u64 = 0u64
     let i = pos
     let last_digit_end = pos
-    while i < s.len() && digits.len() < 20u64 {
-        let b = s.byte(i)
+    while i < n && dlen < 20u64 {
+        let b = bs[i]
         if is_ascii_digit(b) {
-            digits.push(b - '0')
+            digits[dlen] = b - '0'
+            dlen += 1u64
             last_digit_end = i + 1u64
             i += 1u64
-        } else if (b == ' ' || b == '-') && i + 1u64 < s.len() && is_ascii_digit(s.byte(i + 1u64)) {
+        } else if (b == ' ' || b == '-') && i + 1u64 < n && is_ascii_digit(bs[i + 1u64]) {
             i += 1u64
         } else {
             break
         }
     }
-    if digits.len() < 13u64 || digits.len() > 19u64 { return pos }
-    if last_digit_end < s.len() && is_ascii_digit(s.byte(last_digit_end)) { return pos }
-    if !luhn_valid(digits.view_of()) { return pos }
+    if dlen < 13u64 || dlen > 19u64 { return pos }
+    if last_digit_end < n && is_ascii_digit(bs[last_digit_end]) { return pos }
+    if !luhn_valid_arr(digits, dlen) { return pos }
     last_digit_end
 }
 
-priv fn match_secret_span(s: str, pos: u64) -> (u64, str) {
-    let b_end = match_bearer_end(s, pos)
-    if b_end > pos { return (b_end, "Bearer [REDACTED]") }
-    let k_end = match_prefixed_key_end(s, pos)
-    if k_end > pos { return (k_end, REDACTED_MARKER) }
-    let e_end = match_email_end(s, pos)
-    if e_end > pos { return (e_end, REDACTED_MARKER) }
-    let c_end = match_card_end(s, pos)
-    if c_end > pos { return (c_end, REDACTED_MARKER) }
+priv fn match_secret_at(bs: [u8], pos: u64, has_at: bool) -> (u64, str) {
+    let b = bs[pos]
+    if b == 'B' || b == 'b' {
+        let b_end = match_bearer_end(bs, pos)
+        if b_end > pos { return (b_end, "Bearer [REDACTED]") }
+    } else if b == 's' || b == 'p' || b == 'g' || b == 'x' || b == 'A' || b == 'w' || b == 'r' {
+        let k_end = match_prefixed_key_end(bs, pos, b)
+        if k_end > pos { return (k_end, REDACTED_MARKER) }
+    } else if b >= '3' && b <= '6' {
+        let c_end = match_card_end(bs, pos)
+        if c_end > pos { return (c_end, REDACTED_MARKER) }
+    }
+    if has_at {
+        let e_end = match_email_end(bs, pos)
+        if e_end > pos { return (e_end, REDACTED_MARKER) }
+    }
     (pos, "")
 }
 
 /// Scrubs Bearer tokens, API keys (`sk_`/`pk_`/`ghp_`/`xoxb-`/`glpat-`/`AIza`),
 /// email addresses, and Luhn-valid payment card numbers while preserving 13-digit epoch ms timestamps.
 pub fn redact_secrets(text: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(text.len())
+    let bs: [u8] = text
+    let n = bs.len
+    if n < 5u64 { return text.clone() }
+    let has_at = std.bytes.rfind_byte(bs, '@').is_some()
     let i: u64 = 0u64
-    while i < text.len() {
-        let (end, repl) = match_secret_span(text, i)
+    let first_end: u64 = 0u64
+    let first_repl = ""
+    while i < n {
+        let (end, repl) = match_secret_at(bs, i, has_at)
         if end > i {
+            first_end = end
+            first_repl = repl
+            break
+        }
+        i += 1u64
+    }
+    if first_end == 0u64 {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    if i > 0u64 { out.push_bytes(bs[0u64..i]) }
+    out.push_str(first_repl)
+    i = first_end
+    let copy_from = i
+    while i < n {
+        let (end, repl) = match_secret_at(bs, i, has_at)
+        if end > i {
+            if i > copy_from { out.push_bytes(bs[copy_from..i]) }
             out.push_str(repl)
             i = end
+            copy_from = i
         } else {
-            out.push_byte(text.byte(i))
             i += 1u64
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
+    if copy_from < n { out.push_bytes(bs[copy_from..n]) }
+    std.bytes.Bytes.into_str_lossy(move out)
 }

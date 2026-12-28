@@ -127,35 +127,60 @@ pub fn ascii_lower_str(s: str) -> str {
     std.text.ascii_lower_str(s)
 }
 
-pub fn has_crlf_or_nul(s: str) -> bool {
-    let i = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == '\r' || b == '\n' || b == 0u8 { return true }
+@inline
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline
+priv fn bytes_have_crlf_or_nul(bs: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n = bs.len
+    while i < n {
+        let b = bs[i]
+        if b <= '\r' && (b == '\r' || b == '\n' || b == 0u8) { return true }
         i += 1u64
     }
     false
 }
 
-pub fn is_valid_header_name(name: str) -> bool {
-    if name.is_empty() || name.len() > 128u64 { return false }
-    let i = 0u64
-    while i < name.len() {
-        let b = name.byte(i)
+pub fn has_crlf_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    bytes_have_crlf_or_nul(bs)
+}
+
+@inline
+priv fn bytes_valid_header_name(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len == 0u64 || len > 128u64 { return false }
+    let i = s
+    while i < e {
+        let b = bs[i]
         if b <= 32u8 || b >= 127u8 || b == ':' { return false }
         i += 1u64
     }
     true
 }
 
-pub fn is_valid_header_value(value: str) -> bool {
-    let i = 0u64
-    while i < value.len() {
-        let b = value.byte(i)
+@inline
+priv fn bytes_valid_header_value(bs: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i < e {
+        let b = bs[i]
         if (b < 32u8 && b != '\t') || b == 127u8 { return false }
         i += 1u64
     }
     true
+}
+
+pub fn is_valid_header_name(name: str) -> bool {
+    let bs: [u8] = name
+    bytes_valid_header_name(bs, 0u64, bs.len)
+}
+
+pub fn is_valid_header_value(value: str) -> bool {
+    let bs: [u8] = value
+    bytes_valid_header_value(bs, 0u64, bs.len)
 }
 
 pub fn with_header(res: HttpResponse, name: str, value: str) -> Result<HttpResponse, str> {
@@ -214,14 +239,15 @@ pub fn error_response(status: u16, message: str) -> HttpResponse {
 }
 
 priv fn sanitize_sse_field(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
         if b != '\r' && b != '\n' && b != 0u8 { out.push_byte(b) }
         i += 1u64
     }
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn encode_sse_event(event_name: str, data: str, event_id: str) -> str {
@@ -229,23 +255,30 @@ pub fn encode_sse_event(event_name: str, data: str, event_id: str) -> str {
     let clean_id = sanitize_sse_field(event_id.trim())
     let out = std.bytes.Bytes.with_capacity(data.len() + clean_ev.len() + clean_id.len() + 32u64)
     if !clean_id.is_empty() {
-        out.push_bytes("id: ")
-        out.push_bytes(clean_id)
+        out.push_str("id: ")
+        out.push_str(clean_id)
         out.push_byte('\n')
     }
     if !clean_ev.is_empty() {
-        out.push_bytes("event: ")
-        out.push_bytes(clean_ev)
+        out.push_str("event: ")
+        out.push_str(clean_ev)
         out.push_byte('\n')
     }
-    for line in data.split("\n") {
-        let clean = if line.ends_with("\r") { line[0u64..(line.len() - 1u64)].clone() } else { line.clone() }
-        out.push_bytes("data: ")
-        out.push_bytes(clean)
+    let db: [u8] = data
+    let n = db.len
+    let pos: u64 = 0u64
+    loop {
+        let end = pos
+        while end < n && db[end] != '\n' { end += 1u64 }
+        let line_end = if end > pos && db[end - 1u64] == '\r' { end - 1u64 } else { end }
+        out.push_str("data: ")
+        if line_end > pos { out.push_bytes(db[pos..line_end]) }
         out.push_byte('\n')
+        if end >= n { break }
+        pos = end + 1u64
     }
     out.push_byte('\n')
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn sse_response(event_name: str, data: str, event_id: str) -> HttpResponse {
@@ -262,80 +295,97 @@ pub fn sse_response(event_name: str, data: str, event_id: str) -> HttpResponse {
 
 priv fn push_safe_sec_headers(mut out: std.bytes.Bytes, use_sandbox_csp: bool) {
     if !use_sandbox_csp {
-        out.push_bytes(DEFAULT_SEC_HEADERS)
+        out.push_str(DEFAULT_SEC_HEADERS)
         return
     }
-    out.push_bytes("X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: ")
-    out.push_bytes(SANDBOX_SITE_CSP)
-    out.push_bytes("\r\n")
+    out.push_str("X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: ")
+    out.push_str(SANDBOX_SITE_CSP)
+    out.push_str("\r\n")
 }
 
 priv fn push_extra_headers(mut out: std.bytes.Bytes, headers: [HttpHeader]) {
     for h in headers {
         if is_valid_header_name(h.name) && is_valid_header_value(h.value) {
-            out.push_bytes(h.name)
-            out.push_bytes(": ")
-            out.push_bytes(h.value)
-            out.push_bytes("\r\n")
+            out.push_str(h.name)
+            out.push_str(": ")
+            out.push_str(h.value)
+            out.push_str("\r\n")
         }
     }
 }
 
 priv fn push_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) {
-    let status_txt = if is_valid_header_value(res.status_text) && !res.status_text.is_empty() {
-        res.status_text.clone()
-    } else {
-        status_reason(res.status)
-    }
-    let ctype = if is_valid_header_value(res.content_type) && !res.content_type.is_empty() {
-        res.content_type.clone()
-    } else {
-        "application/octet-stream"
-    }
-    let cache = if is_valid_header_value(res.cache_control) && !res.cache_control.is_empty() {
-        res.cache_control.clone()
-    } else {
-        "no-cache"
-    }
-    out.push_bytes("HTTP/1.1 ")
-    out.push_bytes(std.text.show(res.status))
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(res.status.to_u64())
     out.push_byte(' ')
-    out.push_bytes(status_txt)
-    out.push_bytes("\r\nContent-Type: ")
-    out.push_bytes(ctype)
-    if !res.is_sse {
-        out.push_bytes("\r\nContent-Length: ")
-        out.push_bytes(std.text.show(res.body.len()))
-    }
-    out.push_bytes("\r\nCache-Control: ")
-    out.push_bytes(cache)
-    out.push_bytes("\r\n")
-    push_safe_sec_headers(mut out, res.use_sandbox_csp)
-    push_extra_headers(mut out, res.extra_headers.view_of())
-    if res.keep_alive && !res.is_sse {
-        out.push_bytes("Connection: keep-alive\r\n\r\n")
+    if !res.status_text.is_empty() && is_valid_header_value(res.status_text) {
+        out.push_str(res.status_text)
     } else {
-        out.push_bytes("Connection: close\r\n\r\n")
+        out.push_str(status_reason(res.status))
     }
+    out.push_str("\r\nContent-Type: ")
+    if !res.content_type.is_empty() && is_valid_header_value(res.content_type) {
+        out.push_str(res.content_type)
+    } else {
+        out.push_str("application/octet-stream")
+    }
+    if !res.is_sse {
+        out.push_str("\r\nContent-Length: ")
+        out.push_u64(res.body.len())
+    }
+    out.push_str("\r\nCache-Control: ")
+    if !res.cache_control.is_empty() && is_valid_header_value(res.cache_control) {
+        out.push_str(res.cache_control)
+    } else {
+        out.push_str("no-cache")
+    }
+    out.push_str("\r\n")
+    push_safe_sec_headers(mut out, res.use_sandbox_csp)
+    if !res.extra_headers.is_empty() {
+        push_extra_headers(mut out, res.extra_headers.view_of())
+    }
+    if res.keep_alive && !res.is_sse {
+        out.push_str("Connection: keep-alive\r\n\r\n")
+    } else {
+        out.push_str("Connection: close\r\n\r\n")
+    }
+}
+
+priv fn encode_headers_bytes(res: HttpResponse) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(420u64)
+    push_wire_headers(mut out, res)
+    out
 }
 
 pub fn encode_headers(res: HttpResponse) -> str {
-    let out = std.bytes.Bytes.with_capacity(384u64)
-    push_wire_headers(mut out, res)
-    std.text.from_utf8_lossy(out.view_of())
+    let out = encode_headers_bytes(res)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn encode_response(res: HttpResponse) -> str {
-    let out = std.bytes.Bytes.with_capacity(res.body.len() + 384u64)
+    let out = std.bytes.Bytes.with_capacity(res.body.len() + 420u64)
     push_wire_headers(mut out, res)
-    out.push_bytes(res.body)
-    std.text.from_utf8_lossy(out.view_of())
+    out.push_str(res.body)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn get_header(req: HttpRequest, name: str) -> str {
-    let target = ascii_lower_str(name.trim())
+    let nb: [u8] = name
+    let s: u64 = 0u64
+    let e = nb.len
+    while s < e && nb[s] <= 32u8 { s += 1u64 }
+    while e > s && nb[e - 1u64] <= 32u8 { e -= 1u64 }
+    let tlen = e - s
     for h in req.headers {
-        if h.name == target { return h.value.clone() }
+        let hb: [u8] = h.name
+        if hb.len != tlen { continue }
+        let ok = true
+        let i: u64 = 0u64
+        while i < tlen {
+            if hb[i] != lower_byte(nb[s + i]) { ok = false; break }
+            i += 1u64
+        }
+        if ok { return h.value.clone() }
     }
     ""
 }
@@ -344,30 +394,32 @@ pub fn get_header(req: HttpRequest, name: str) -> str {
 // URL Decoding, Query, Form-Urlencoded & Cookie Parsing
 // ---------------------------------------------------------------------------
 
-priv fn range_has_pct_or_plus(s: str, start: u64, end: u64) -> bool {
+@inline
+priv fn range_has_pct_or_plus_bytes(bs: [u8], start: u64, end: u64) -> bool {
     let i = start
     while i < end {
-        let b = s.byte(i)
+        let b = bs[i]
         if b == '%' || b == '+' { return true }
         i += 1u64
     }
     false
 }
 
-pub fn url_decode(s: str) -> str {
-    if !range_has_pct_or_plus(s, 0u64, s.len()) { return s.clone() }
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let i = 0u64
-    let n = s.len()
-    while i < n {
-        let b = s.byte(i)
+priv fn url_decode_range(s: str, bs: [u8], start: u64, end: u64) -> str {
+    if !range_has_pct_or_plus_bytes(bs, start, end) {
+        return s[start..end].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = bs[i]
         if b == '+' {
             out.push_byte(' ')
             i += 1u64
-        } else if b == '%' && i + 2u64 < n {
+        } else if b == '%' && i + 2u64 < end {
             let decoded = false
-            if std.enc.hex_nibble(s.byte(i + 1u64)) is .Some(hi) {
-                if std.enc.hex_nibble(s.byte(i + 2u64)) is .Some(lo) {
+            if std.enc.hex_nibble(bs[i + 1u64]) is .Some(hi) {
+                if std.enc.hex_nibble(bs[i + 2u64]) is .Some(lo) {
                     out.push_byte((hi << 4u8) | lo)
                     i += 3u64
                     decoded = true
@@ -379,28 +431,59 @@ pub fn url_decode(s: str) -> str {
             i += 1u64
         }
     }
-    std.text.from_utf8_lossy(out.view_of())
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn url_decode(s: str) -> str {
+    let bs: [u8] = s
+    url_decode_range(s, bs, 0u64, bs.len)
 }
 
 pub fn parse_query(query: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    if query.is_empty() { return out }
-    for pair in query.split("&") {
-        if pair.is_empty() { continue }
-        let eq_opt: Option<u64> = try { .Some(pair.find("=")?) } catch { std.NotFound { .. } => .None }
-        if eq_opt is .Some(eq) {
-            out.push((url_decode(pair[0u64..eq].clone()), url_decode(pair[(eq + 1u64)..pair.len()].clone())))
-        } else {
-            out.push((url_decode(pair), ""))
+    let bs: [u8] = query
+    let n = bs.len
+    if n == 0u64 { return out }
+    let pos: u64 = 0u64
+    while pos < n {
+        let amp = pos
+        while amp < n && bs[amp] != '&' { amp += 1u64 }
+        if amp > pos {
+            let eq = pos
+            while eq < amp && bs[eq] != '=' { eq += 1u64 }
+            if eq < amp {
+                out.push((url_decode_range(query, bs, pos, eq), url_decode_range(query, bs, eq + 1u64, amp)))
+            } else {
+                out.push((url_decode_range(query, bs, pos, amp), ""))
+            }
         }
+        pos = if amp < n { amp + 1u64 } else { n }
     }
     out
 }
 
+priv fn query_entry_key_matches(query: str, bs: [u8], pos: u64, eq: u64, key: str, kb: [u8]) -> bool {
+    if !range_has_pct_or_plus_bytes(bs, pos, eq) {
+        return eq - pos == kb.len && std.bytes.eq(bs[pos..eq], kb)
+    }
+    url_decode_range(query, bs, pos, eq) == key
+}
+
 pub fn query_param(query: str, key: str) -> str {
-    if query.is_empty() || key.is_empty() { return "" }
-    for pair in parse_query(query) {
-        if pair.0 == key { return pair.1.clone() }
+    let bs: [u8] = query
+    let kb: [u8] = key
+    if bs.len == 0u64 || kb.len == 0u64 { return "" }
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let amp = find_byte_range(bs, pos, n, '&')
+        if amp > pos {
+            let eq = find_byte_range(bs, pos, amp, '=')
+            if query_entry_key_matches(query, bs, pos, eq, key, kb) {
+                return if eq < amp { url_decode_range(query, bs, eq + 1u64, amp) } else { "" }
+            }
+        }
+        pos = if amp < n { amp + 1u64 } else { n }
     }
     ""
 }
@@ -409,26 +492,45 @@ pub fn parse_form_urlencoded(body: str) -> Vec<(str, str)> {
     parse_query(body)
 }
 
+priv fn split_cookie_pair(bs: [u8], pos: u64, semi: u64) -> Option<(u64, u64, u64, u64)> {
+    let (s, e) = trim_ws_range(bs, pos, semi)
+    let eq = find_byte_range(bs, s, e, '=')
+    if eq >= e { return .None }
+    let (_, ke) = trim_ws_range(bs, s, eq)
+    if ke <= s { return .None }
+    let (vs, _) = trim_ws_range(bs, eq + 1u64, e)
+    .Some((s, ke, vs, e))
+}
+
 pub fn parse_cookies(cookie_header: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    if cookie_header.is_empty() { return out }
-    for part in cookie_header.split(";") {
-        let t = part.trim()
-        if t.is_empty() { continue }
-        let eq_opt: Option<u64> = try { .Some(t.find("=")?) } catch { std.NotFound { .. } => .None }
-        if eq_opt is .Some(eq) {
-            let k = t[0u64..eq].trim()
-            let v = t[(eq + 1u64)..t.len()].trim()
-            if !k.is_empty() { out.push((k, v)) }
+    let bs: [u8] = cookie_header
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let semi = find_byte_range(bs, pos, n, ';')
+        if split_cookie_pair(bs, pos, semi) is .Some((ks, ke, vs, ve)) {
+            out.push((cookie_header[ks..ke].clone(), cookie_header[vs..ve].clone()))
         }
+        pos = if semi < n { semi + 1u64 } else { n }
     }
     out
 }
 
 pub fn get_cookie(req: HttpRequest, name: str) -> str {
-    if name.is_empty() { return "" }
-    for pair in parse_cookies(req.cookie_header) {
-        if pair.0 == name { return pair.1.clone() }
+    let nb: [u8] = name
+    let bs: [u8] = req.cookie_header
+    if nb.len == 0u64 || bs.len == 0u64 { return "" }
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let semi = find_byte_range(bs, pos, n, ';')
+        if split_cookie_pair(bs, pos, semi) is .Some((ks, ke, vs, ve)) {
+            if ke - ks == nb.len && std.bytes.eq(bs[ks..ke], nb) {
+                return req.cookie_header[vs..ve].clone()
+            }
+        }
+        pos = if semi < n { semi + 1u64 } else { n }
     }
     ""
 }

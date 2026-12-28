@@ -1,6 +1,7 @@
 namespace bloodkit.browser
 
 const MAX_LCS_CELLS: u64 = 250_000u64
+const INDENT_SPACES_32: str = "                                "
 
 @derive(Eq, Show)
 pub struct AriaNode {
@@ -31,35 +32,42 @@ pub struct AriaTreeResult {
     pub refs: Vec<AriaRef>
 }
 
-priv fn make_indent(depth: u64) -> str {
-    let capped = if depth > 16u64 { 16u64 } else { depth }
-    let out = std.bytes.Bytes.with_capacity(capped * 2u64)
-    let i: u64 = 0u64
-    while i < capped {
-        out.push_str("  ")
-        i += 1u64
+priv fn trim_ascii_range(bs: [u8]) -> (u64, u64) {
+    let start: u64 = 0u64
+    let end = bs.len
+    while start < end && (bs[start] == ' ' || bs[start] == '\t' || bs[start] == '\r' || bs[start] == '\n') {
+        start += 1u64
     }
-    std.text.from_utf8_lossy(out.view_of())
+    while end > start && (bs[end - 1u64] == ' ' || bs[end - 1u64] == '\t' || bs[end - 1u64] == '\r' || bs[end - 1u64] == '\n') {
+        end -= 1u64
+    }
+    (start, end)
 }
 
-priv fn format_aria_line(node: AriaNode, ref_opt: Option<str>) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str(make_indent(node.depth))
+priv fn write_aria_line_into(mut out: std.bytes.Bytes, node: AriaNode, ref_num: u64) {
+    let capped = if node.depth > 16u64 { 16u64 } else { node.depth }
+    if capped > 0u64 {
+        let ind_bs: [u8] = INDENT_SPACES_32
+        out.push_bytes(ind_bs[0u64..(capped * 2u64)])
+    }
     out.push_str("- ")
     out.push_str(node.role)
-    if !node.name.trim().is_empty() {
+    let nb: [u8] = node.name
+    let (ns, ne) = trim_ascii_range(nb)
+    if ns < ne {
         out.push_str(" \"")
-        out.push_str(json_escape_str(node.name.trim()))
+        push_json_escaped_range(mut out, nb, ns, ne)
         out.push_byte('"')
     }
-    if ref_opt is .Some(rid) {
-        out.push_str(" [ref=")
-        out.push_str(rid)
+    if ref_num > 0u64 {
+        out.push_str(" [ref=e")
+        out.push_u64(ref_num)
         out.push_byte(']')
     }
     if !node.value.is_empty() {
+        let vb: [u8] = node.value
         out.push_str(" [value=\"")
-        out.push_str(json_escape_str(node.value))
+        push_json_escaped_range(mut out, vb, 0u64, vb.len)
         out.push_str("\"]")
     }
     if node.focused { out.push_str(" [focused]") }
@@ -70,53 +78,75 @@ priv fn format_aria_line(node: AriaNode, ref_opt: Option<str>) -> str {
     if node.expanded is .Some(ex) {
         out.push_str(if ex { " [expanded]" } else { " [collapsed]" })
     }
-    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn format_ref_id(n: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(8u64)
+    buf.push_byte('e')
+    buf.push_u64(n)
+    std.bytes.Bytes.into_str_lossy(move buf)
 }
 
 /// Formats accessibility nodes into compact agent-friendly lines with `[ref=eN]` lookup table.
 pub fn format_aria_tree(nodes: Vec<AriaNode>, interactive_only: bool) -> AriaTreeResult {
-    let lines: Vec<str> = []
-    let refs: Vec<AriaRef> = []
+    let n = nodes.len()
+    let lines: Vec<str> = Vec.with_capacity(n)
+    let refs: Vec<AriaRef> = Vec.with_capacity(n)
+    let text_buf = std.bytes.Bytes.with_capacity(n * 48u64)
+    let line_buf = std.bytes.Bytes.with_capacity(96u64)
     let next_ref: u64 = 1u64
     for node in nodes {
         if interactive_only && !node.interactive {
             continue
         }
-        let ref_opt: Option<str> = if node.interactive || node.backend_dom_node_id > 0i64 {
-            let rid = "e${next_ref}"
+        let ref_num: u64 = if node.interactive || node.backend_dom_node_id > 0i64 {
+            let cur = next_ref
             next_ref += 1u64
             refs.push(AriaRef {
-                ref_id: rid.clone(),
+                ref_id: format_ref_id(cur),
                 role: node.role.clone(),
                 name: node.name.clone(),
                 backend_dom_node_id: node.backend_dom_node_id,
             })
-            .Some(rid)
+            cur
         } else {
-            .None
+            0u64
         }
-        lines.push(format_aria_line(node, ref_opt))
+        line_buf.clear()
+        write_aria_line_into(mut line_buf, node, ref_num)
+        if !lines.is_empty() { text_buf.push_byte('\n') }
+        text_buf.push_bytes(line_buf.view_of())
+        lines.push(std.text.from_utf8_lossy(line_buf.view_of()))
     }
-    let text = std.text.join(lines.clone(), "\n")
-    AriaTreeResult { text: text, lines: lines, refs: refs }
+    AriaTreeResult {
+        text: std.bytes.Bytes.into_str_lossy(move text_buf),
+        lines: lines,
+        refs: refs,
+    }
 }
 
 /// Parses `"@e1"` or `"e1"` into canonical `"e1"`, rejecting malformed references.
 pub fn parse_aria_ref(raw: str) -> str fails { BrowserError } {
-    let t = raw.trim()
-    let body = if t.starts_with("@") { t[1u64..t.len()].clone() } else { t }
-    if body.len() < 2u64 || body.byte(0u64) != 'e' {
+    let bs: [u8] = raw
+    let (s, e) = trim_ascii_range(bs)
+    let start = if s < e && bs[s] == '@' { s + 1u64 } else { s }
+    if e - start < 2u64 || bs[start] != 'e' {
         fail browser_err("invalid_aria_ref", "ARIA ref must match e<positive-int> or @e<positive-int>")
     }
-    let num_str = body[1u64..body.len()].clone()
-    let parsed: Option<u64> = try std.num.parse_u64(num_str)
-    let .Some(n) = parsed else {
-        fail browser_err("invalid_aria_ref", "ARIA ref index must be numeric")
+    let acc: u64 = 0u64
+    let i = start + 1u64
+    while i < e {
+        let c = bs[i]
+        if c < '0' || c > '9' {
+            fail browser_err("invalid_aria_ref", "ARIA ref index must be numeric")
+        }
+        acc = acc * 10u64 + (c - '0').to_u64()
+        i += 1u64
     }
-    if n == 0u64 {
+    if acc == 0u64 {
         fail browser_err("invalid_aria_ref", "ARIA ref index must be >= 1")
     }
-    "e${n}"
+    format_ref_id(acc)
 }
 
 pub fn lookup_aria_ref(refs: [AriaRef], raw_ref: str) -> Option<AriaRef> {
@@ -131,8 +161,19 @@ pub fn lookup_aria_ref(refs: [AriaRef], raw_ref: str) -> Option<AriaRef> {
 
 priv fn push_collapsed_unchanged(mut out: Vec<str>, count: u64) {
     if count > 0u64 {
-        out.push("... (${count} unchanged)")
+        let buf = std.bytes.Bytes.with_capacity(24u64)
+        buf.push_str("... (")
+        buf.push_u64(count)
+        buf.push_str(" unchanged)")
+        out.push(std.bytes.Bytes.into_str_lossy(move buf))
     }
+}
+
+priv fn push_prefixed_line(mut out: Vec<str>, prefix: str, line: str) {
+    let buf = std.bytes.Bytes.with_capacity(line.len() + 2u64)
+    buf.push_str(prefix)
+    buf.push_str(line)
+    out.push(std.bytes.Bytes.into_str_lossy(move buf))
 }
 
 priv fn lcs_diff_slice(prev: [str], curr: [str], mut out: Vec<str>) {
@@ -143,17 +184,20 @@ priv fn lcs_diff_slice(prev: [str], curr: [str], mut out: Vec<str>) {
     let i = m
     while i > 0u64 {
         i -= 1u64
+        let row_off = i * cols
+        let next_off = (i + 1u64) * cols
+        let pi_line = prev[i]
         let j = n
         while j > 0u64 {
             j -= 1u64
-            let cell = if prev[i] == curr[j] {
-                dp[(i + 1u64) * cols + (j + 1u64)] + 1u32
+            let cell = if pi_line == curr[j] {
+                dp[next_off + j + 1u64] + 1u32
             } else {
-                let down = dp[(i + 1u64) * cols + j]
-                let right = dp[i * cols + (j + 1u64)]
+                let down = dp[next_off + j]
+                let right = dp[row_off + j + 1u64]
                 if down >= right { down } else { right }
             }
-            dp[i * cols + j] = cell
+            dp[row_off + j] = cell
         }
     }
     let pi: u64 = 0u64
@@ -167,12 +211,12 @@ priv fn lcs_diff_slice(prev: [str], curr: [str], mut out: Vec<str>) {
         } else if cj < n && (pi == m || dp[pi * cols + (cj + 1u64)] >= dp[(pi + 1u64) * cols + cj]) {
             push_collapsed_unchanged(mut out, eq_run)
             eq_run = 0u64
-            out.push("+ ${curr[cj]}")
+            push_prefixed_line(mut out, "+ ", curr[cj])
             cj += 1u64
         } else {
             push_collapsed_unchanged(mut out, eq_run)
             eq_run = 0u64
-            out.push("- ${prev[pi]}")
+            push_prefixed_line(mut out, "- ", prev[pi])
             pi += 1u64
         }
     }
@@ -185,10 +229,10 @@ priv fn fallback_diff_slice(prev: [str], curr: [str], mut out: Vec<str>) {
     let prev_set: Set<str> = Set.new()
     for line in prev { prev_set.insert(line.clone()) }
     for line in prev {
-        if !curr_set.contains(line) { out.push("- ${line}") }
+        if !curr_set.contains(line) { push_prefixed_line(mut out, "- ", line) }
     }
     for line in curr {
-        if !prev_set.contains(line) { out.push("+ ${line}") }
+        if !prev_set.contains(line) { push_prefixed_line(mut out, "+ ", line) }
     }
 }
 

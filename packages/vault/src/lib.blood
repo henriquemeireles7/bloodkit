@@ -41,13 +41,8 @@ priv fn make_err(code: str, message: str) -> VaultError {
 }
 
 priv fn copy_32(src: [u8], off: u64) -> [u8; 32] {
-    let out: [u8; 32] = [0u8; 32]
-    let i: u64 = 0u64
-    while i < 32u64 {
-        out[i] = src[off + i]
-        i += 1u64
-    }
-    out
+    let v = std.simd.u8x32.load_slice(src, off)
+    std.simd.u8x32.to_array(v)
 }
 
 /// Derives independent 32-byte encryption and 32-byte MAC keys using PBKDF2-HMAC-SHA256.
@@ -61,8 +56,8 @@ pub fn derive_keys(passphrase: str, salt: [u8], iterations: u32) -> DerivedKeys 
     if iterations < MIN_KDF_ITERATIONS {
         fail make_err("weak_kdf", "vault KDF iterations below minimum")
     }
-    let pw = std.bytes.of_str(passphrase)
-    let raw = try std.crypto.pbkdf2_hmac_sha256(pw.view_of(), salt, iterations, 64u64)
+    let pw: [u8] = passphrase
+    let raw = try std.crypto.pbkdf2_hmac_sha256(pw, salt, iterations, 64u64)
     if raw is .Err(_) {
         fail make_err("kdf_failed", "key derivation failed")
     }
@@ -73,27 +68,63 @@ pub fn derive_keys(passphrase: str, salt: [u8], iterations: u32) -> DerivedKeys 
     }
 }
 
-/// Generates a CTR-mode SHA-256 keystream XORed with `input`.
-priv fn ctr_sha256_xor(enc_key: [u8; 32], nonce: [u8], input: [u8]) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(input.len)
-    let block_in = std.bytes.Bytes.with_capacity(52u64)
+@inline
+priv fn put_counter_be(mut block_in: [u8; 52], counter: u32) {
+    block_in[48u64] = ((counter >> 24u32) & 0xFFu32).to_u8()
+    block_in[49u64] = ((counter >> 16u32) & 0xFFu32).to_u8()
+    block_in[50u64] = ((counter >> 8u32) & 0xFFu32).to_u8()
+    block_in[51u64] = (counter & 0xFFu32).to_u8()
+}
+
+/// Generates a CTR-mode SHA-256 keystream XORed with `input` directly into `dst[dst_off..]`,
+/// reusing a fixed 52-byte stack block and 32-byte AVX2 SIMD XOR per block.
+priv fn ctr_sha256_xor_into(enc_key: [u8; 32], nonce: [u8], input: [u8], mut dst: [u8], dst_off: u64) {
+    let block_in: [u8; 52] = [0u8; 52]
+    let k: u64 = 0u64
+    while k < 32u64 {
+        block_in[k] = enc_key[k]
+        k += 1u64
+    }
+    let m: u64 = 0u64
+    while m < 16u64 {
+        block_in[32u64 + m] = nonce[m]
+        m += 1u64
+    }
     let counter: u32 = 0u32
     let pos: u64 = 0u64
-    while pos < input.len {
-        block_in.clear()
-        block_in.push_bytes(enc_key)
-        block_in.push_bytes(nonce)
-        block_in.push_u32_be(counter)
-        let ks = std.crypto.sha256(block_in.view_of())
-        let j: u64 = 0u64
-        while j < 32u64 && pos + j < input.len {
-            out.push_byte(input[pos + j] ^ ks[j])
-            j += 1u64
-        }
+    let n = input.len
+    while pos + 32u64 <= n {
+        put_counter_be(mut block_in, counter)
+        let ks = std.crypto.sha256(block_in)
+        let v_in = std.simd.u8x32.load_slice(input, pos)
+        let v_ks = std.simd.u8x32.from_array(ks)
+        std.simd.u8x32.store_slice(v_in ^ v_ks, mut dst, dst_off + pos)
         pos += 32u64
         counter += 1u32
     }
-    std.bytes.Bytes.into_vec(move out)
+    if pos < n {
+        put_counter_be(mut block_in, counter)
+        let ks = std.crypto.sha256(block_in)
+        let j: u64 = 0u64
+        let rem = n - pos
+        while j < rem {
+            dst[dst_off + pos + j] = input[pos + j] ^ ks[j]
+            j += 1u64
+        }
+    }
+}
+
+priv fn u64_be_bytes(v: u64) -> [u8; 8] {
+    [
+        ((v >> 56u64) & 0xFFu64).to_u8(),
+        ((v >> 48u64) & 0xFFu64).to_u8(),
+        ((v >> 40u64) & 0xFFu64).to_u8(),
+        ((v >> 32u64) & 0xFFu64).to_u8(),
+        ((v >> 24u64) & 0xFFu64).to_u8(),
+        ((v >> 16u64) & 0xFFu64).to_u8(),
+        ((v >> 8u64) & 0xFFu64).to_u8(),
+        (v & 0xFFu64).to_u8(),
+    ]
 }
 
 priv fn compute_envelope_mac(
@@ -104,19 +135,17 @@ priv fn compute_envelope_mac(
 ) -> [u8; 32] {
     let m = std.crypto.HmacSha256.new(mac_key)
     m.update(header)
-    let aad_len_buf = std.bytes.Bytes.with_capacity(8u64)
-    aad_len_buf.push_u64_be(aad.len)
-    m.update(aad_len_buf.view_of())
+    let aad_len = u64_be_bytes(aad.len)
+    m.update(aad_len)
     m.update(aad)
-    let ct_len_buf = std.bytes.Bytes.with_capacity(8u64)
-    ct_len_buf.push_u64_be(ciphertext.len)
-    m.update(ct_len_buf.view_of())
+    let ct_len = u64_be_bytes(ciphertext.len)
+    m.update(ct_len)
     m.update(ciphertext)
     m.finish()
 }
 
-priv fn random_16() -> Vec<u8> needs { std.sys.Random } fails { VaultError } {
-    let r = try std.sys.Random.bytes(16u64)
+priv fn random_bytes_exact(n: u64) -> Vec<u8> needs { std.sys.Random } fails { VaultError } {
+    let r = try std.sys.Random.bytes(n)
     let .Ok(bs) = r else {
         fail make_err("rng_failed", "system random generator unavailable")
     }
@@ -131,25 +160,31 @@ pub fn seal_bytes(
     aad: [u8],
     iterations: u32,
 ) -> Vec<u8> needs { std.sys.Random } fails { VaultError } {
-    let salt = random_16()?
-    let nonce = random_16()?
-    let keys = derive_keys(passphrase, salt.view_of(), iterations)?
-    let header = std.bytes.Bytes.with_capacity(HEADER_LEN)
-    header.push_byte(ENVELOPE_MAGIC_0)
-    header.push_byte(ENVELOPE_MAGIC_1)
-    header.push_byte(ENVELOPE_MAGIC_2)
-    header.push_byte(ENVELOPE_MAGIC_3)
-    header.push_u32_be(iterations)
-    header.push_bytes(salt.view_of())
-    header.push_bytes(nonce.view_of())
+    let rnd = random_bytes_exact(32u64)?
+    let rnd_v = rnd.view_of()
+    let salt = rnd_v[0u64..16u64]
+    let nonce = rnd_v[16u64..32u64]
+    let keys = derive_keys(passphrase, salt, iterations)?
 
-    let ct = ctr_sha256_xor(keys.enc_key, nonce.view_of(), plaintext)
-    let tag = compute_envelope_mac(keys.mac_key, header.view_of(), aad, ct.view_of())
+    let total_len = HEADER_LEN + plaintext.len + TAG_LEN
+    let out = std.bytes.Bytes.zeroed(total_len)
+    out.set(0u64, ENVELOPE_MAGIC_0)
+    out.set(1u64, ENVELOPE_MAGIC_1)
+    out.set(2u64, ENVELOPE_MAGIC_2)
+    out.set(3u64, ENVELOPE_MAGIC_3)
+    out.put_u32_be(4u64, iterations)
+    out.copy_from_slice(8u64, salt, 0u64, 16u64)
+    out.copy_from_slice(24u64, nonce, 0u64, 16u64)
 
-    let out = std.bytes.Bytes.with_capacity(HEADER_LEN + ct.len() + TAG_LEN)
-    out.push_bytes(header.view_of())
-    out.push_bytes(ct.view_of())
-    out.push_bytes(tag)
+    let ct_end = HEADER_LEN + plaintext.len
+    ctr_sha256_xor_into(keys.enc_key, nonce, plaintext, mut out.slice_mut(0u64, total_len), HEADER_LEN)
+    let tag = compute_envelope_mac(
+        keys.mac_key,
+        out.view_range(0u64, HEADER_LEN),
+        aad,
+        out.view_range(HEADER_LEN, ct_end),
+    )
+    out.copy_from_slice(ct_end, tag, 0u64, TAG_LEN)
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -177,7 +212,9 @@ pub fn open_bytes(passphrase: str, sealed: [u8], aad: [u8]) -> Vec<u8> fails { V
     if !std.crypto.ct_eq(expected_tag, stored_tag) {
         fail make_err("auth_failed", "vault authentication tag mismatch")
     }
-    ctr_sha256_xor(keys.enc_key, nonce, ct)
+    let out = std.bytes.Bytes.zeroed(ct.len)
+    ctr_sha256_xor_into(keys.enc_key, nonce, ct, mut out.slice_mut(0u64, ct.len), 0u64)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn seal_text(
@@ -185,9 +222,9 @@ pub fn seal_text(
     plaintext: str,
     aad: str,
 ) -> str needs { std.sys.Random } fails { VaultError } {
-    let pt = std.bytes.of_str(plaintext)
-    let ad = std.bytes.of_str(aad)
-    let sealed = seal_bytes(passphrase, pt.view_of(), ad.view_of(), DEFAULT_KDF_ITERATIONS)?
+    let pt: [u8] = plaintext
+    let ad: [u8] = aad
+    let sealed = seal_bytes(passphrase, pt, ad, DEFAULT_KDF_ITERATIONS)?
     std.enc.base64_str(sealed.view_of(), .Standard)
 }
 
@@ -197,8 +234,8 @@ pub fn open_text(passphrase: str, encoded: str, aad: str) -> str fails { VaultEr
     let .Ok(sealed) = dec else {
         fail make_err("bad_base64", "invalid base64 vault envelope")
     }
-    let ad = std.bytes.of_str(aad)
-    let plain = open_bytes(passphrase, sealed.view_of(), ad.view_of())?
+    let ad: [u8] = aad
+    let plain = open_bytes(passphrase, sealed.view_of(), ad)?
     let txt = try std.text.from_utf8(plain)
     let .Ok(s) = txt else {
         fail make_err("bad_utf8", "decrypted vault payload is not valid UTF-8")
@@ -211,20 +248,22 @@ pub fn validate_vault_path(path: str) needs { std.sys.Fs } fails { VaultError } 
     if path.trim().is_empty() {
         fail make_err("invalid_path", "vault path must not be empty")
     }
+    let bs: [u8] = path
+    let n = bs.len
     let i: u64 = 0u64
-    while i < path.len() {
-        if path.byte(i) == 0u8 {
+    while i < n {
+        let b = bs[i]
+        if b == 0u8 {
             fail make_err("invalid_path", "vault path must not contain NUL bytes")
         }
-        i += 1u64
-    }
-    for seg in path.split("/") {
-        if seg == ".." {
-            fail make_err("path_traversal", "vault path must not contain '..' segments")
+        if b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+            let before_sep = i == 0u64 || bs[i - 1u64] == '/' || bs[i - 1u64] == '\\'
+            let after_sep = i + 2u64 == n || bs[i + 2u64] == '/' || bs[i + 2u64] == '\\'
+            if (before_sep && after_sep) || (i + 2u64 < n && bs[i + 2u64] == '\\') || (i > 0u64 && bs[i - 1u64] == '\\') {
+                fail make_err("path_traversal", "vault path must not contain '..' segments")
+            }
         }
-    }
-    if path.contains("\\..") || path.contains("..\\") {
-        fail make_err("path_traversal", "vault path must not contain traversal segments")
+        i += 1u64
     }
     let st = try std.sys.Fs.lstat(path)
     if st is .Ok(meta) {
@@ -235,12 +274,13 @@ pub fn validate_vault_path(path: str) needs { std.sys.Fs } fails { VaultError } 
 }
 
 priv fn validate_label(label: str) fails { VaultError } {
-    if label.is_empty() || label.len() > 128u64 {
+    let bs: [u8] = label
+    if bs.len == 0u64 || bs.len > 128u64 {
         fail make_err("invalid_label", "secret label must be 1..128 characters")
     }
     let i: u64 = 0u64
-    while i < label.len() {
-        let b = label.byte(i)
+    while i < bs.len {
+        let b = bs[i]
         let ok = (b >= 'a' && b <= 'z')
             || (b >= 'A' && b <= 'Z')
             || (b >= '0' && b <= '9')
@@ -262,12 +302,12 @@ priv fn encode_entries(entries: Map<str, str>) -> Vec<u8> {
     buf.push_u32_be(keys.len().to_u32())
     for k in keys {
         let v = entries.lookup(k) ?? ""
-        let kb = std.bytes.of_str(k)
-        let vb = std.bytes.of_str(v)
-        buf.push_u32_be(kb.len().to_u32())
-        buf.push_bytes(kb.view_of())
-        buf.push_u32_be(vb.len().to_u32())
-        buf.push_bytes(vb.view_of())
+        let kb: [u8] = k
+        let vb: [u8] = v
+        buf.push_u32_be(kb.len.to_u32())
+        buf.push_bytes(kb)
+        buf.push_u32_be(vb.len.to_u32())
+        buf.push_bytes(vb)
     }
     std.bytes.Bytes.into_vec(move buf)
 }
@@ -313,11 +353,11 @@ priv fn write_file_atomic_0600(path: str, data: [u8]) needs { std.sys.Fs, std.sy
             }
         }
     }
-    let rnd = random_16()?
+    let rnd = random_bytes_exact(16u64)?
     let suffix = std.enc.base64_str(rnd.view_of(), .UrlNoPad)
     let tmp = "${path}.tmp.${suffix}"
     let fd_res = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, VAULT_FILE_MODE)
-    let .Ok(fd) = fd_res else {
+    let .Ok(fd) = move fd_res else {
         fail make_err("io_error", "failed to create 0600 temporary vault file")
     }
     let wr = try {
@@ -339,8 +379,8 @@ priv fn write_file_atomic_0600(path: str, data: [u8]) needs { std.sys.Fs, std.sy
 priv fn persist_store(store: VaultStore) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     validate_vault_path(store.path)?
     let plain = encode_entries(store.entries)
-    let aad = std.bytes.of_str(VAULT_AAD)
-    let sealed = seal_bytes(store.passphrase, plain.view_of(), aad.view_of(), store.iterations)?
+    let aad: [u8] = VAULT_AAD
+    let sealed = seal_bytes(store.passphrase, plain.view_of(), aad, store.iterations)?
     write_file_atomic_0600(store.path, sealed.view_of())?
 }
 
@@ -374,8 +414,8 @@ pub fn open_vault_with_iterations(
     let .Ok(sealed) = rd else {
         fail make_err("io_error", "failed to read vault file")
     }
-    let aad = std.bytes.of_str(VAULT_AAD)
-    let plain = open_bytes(passphrase, sealed.view_of(), aad.view_of())?
+    let aad: [u8] = VAULT_AAD
+    let plain = open_bytes(passphrase, sealed.view_of(), aad)?
     let entries = decode_entries(plain.view_of())?
     VaultStore {
         path: path.clone(),

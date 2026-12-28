@@ -19,6 +19,7 @@ pub struct SlidingWindow {
     pub limit: u64
     pub window_ms: i64
     priv timestamps: Vec<i64>
+    priv head: u64 = 0u64
 }
 
 @derive(Copy, Eq, Show)
@@ -59,11 +60,12 @@ pub fn TokenBucket.new(capacity: f64, refill_per_sec: f64, now_ms: i64) -> Token
 }
 
 /// Refills tokens based on elapsed time and consumes `cost` if available.
+@inline
 pub fn TokenBucket.allow(mut b: TokenBucket, now_ms: i64, cost: f64) -> bool {
     if cost <= 0.0 { return true }
     if now_ms > b.last_ms {
-        let elapsed_sec = (now_ms - b.last_ms).to_f64() / 1000.0
-        let refilled = b.tokens + elapsed_sec * b.refill_per_sec
+        let elapsed_ms = (now_ms - b.last_ms).to_f64()
+        let refilled = b.tokens + elapsed_ms * (b.refill_per_sec * 0.001)
         b.tokens = if refilled > b.capacity { b.capacity } else { refilled }
         b.last_ms = now_ms
     }
@@ -80,29 +82,44 @@ pub fn SlidingWindow.new(limit: u64, window_ms: i64) -> SlidingWindow {
     SlidingWindow {
         limit: limit,
         window_ms: win,
-        timestamps: [],
+        timestamps: Vec.with_capacity(if limit > 0u64 && limit <= 1024u64 { limit } else { 16u64 }),
+        head: 0u64,
     }
+}
+
+priv fn compact_sliding_window(mut w: SlidingWindow, cutoff: i64) {
+    let kept = Vec.with_capacity<i64>(w.timestamps.len() - w.head + 1u64)
+    let i = w.head
+    let n = w.timestamps.len()
+    while i < n {
+        let ts = w.timestamps[i]
+        if ts > cutoff { kept.push(ts) }
+        i += 1u64
+    }
+    w.timestamps = move kept
+    w.head = 0u64
 }
 
 /// Prunes expired timestamps and records `now_ms` if under the window limit.
 pub fn SlidingWindow.check_and_record(mut w: SlidingWindow, now_ms: i64) -> bool {
     let cutoff = now_ms - w.window_ms
-    let kept: Vec<i64> = []
-    for ts in w.timestamps {
-        if ts > cutoff {
-            kept.push(ts)
-        }
+    let n = w.timestamps.len()
+    while w.head < n && w.timestamps[w.head] <= cutoff {
+        w.head += 1u64
     }
-    w.timestamps = move kept
-    if w.timestamps.len() >= w.limit {
+    if w.head > 0u64 && (w.head == n || w.head * 2u64 >= n) {
+        compact_sliding_window(mut w, cutoff)
+    }
+    if w.timestamps.len() - w.head >= w.limit {
         return false
     }
     w.timestamps.push(now_ms)
     true
 }
 
+@inline
 pub fn SlidingWindow.current_count(w: SlidingWindow) -> u64 {
-    w.timestamps.len()
+    w.timestamps.len() - w.head
 }
 
 pub fn CircuitBreaker.new(
@@ -124,10 +141,12 @@ pub fn CircuitBreaker.new(
     }
 }
 
+@inline
 pub fn CircuitBreaker.state(cb: CircuitBreaker) -> CircuitState {
     cb.current_state
 }
 
+@inline
 pub fn CircuitBreaker.allow_request(mut cb: CircuitBreaker, now_ms: i64) -> bool {
     match cb.current_state {
         .Closed => true
@@ -144,6 +163,7 @@ pub fn CircuitBreaker.allow_request(mut cb: CircuitBreaker, now_ms: i64) -> bool
     }
 }
 
+@inline
 pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker) {
     match cb.current_state {
         .Closed => {
@@ -161,6 +181,7 @@ pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker) {
     }
 }
 
+@inline
 pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: i64) {
     match cb.current_state {
         .Closed => {
@@ -181,6 +202,7 @@ pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: i64) {
     }
 }
 
+@inline
 @overflow(wrap)
 priv fn splitmix64(x: u64) -> u64 {
     let z = x + 0x9E37_79B9_7F4A_7C15u64

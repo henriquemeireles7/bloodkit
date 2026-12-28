@@ -42,59 +42,130 @@ pub fn package_name() -> str {
 }
 
 // ---------------------------------------------------------------------------
-// Mandatory Child Environment Scrubber
+// Zero-Alloc Byte-Level Child Environment Scrubber
 // ---------------------------------------------------------------------------
 
-priv fn matches_sensitive_prefix(k: str) -> bool {
-    let prefixes: [str; 14] = [
-        "BLOODBOT_", "FREEWILL_", "OPENBOT_", "AWS_", "STRIPE_",
-        "GITHUB_", "OPENAI_", "ANTHROPIC_", "GEMINI_", "GOOGLE_API_",
-        "DYLD_", "LD_", "BASH_FUNC_", "CLOT_SECRET",
-    ]
-    for p in prefixes {
-        if k.starts_with(p) { return true }
-    }
-    false
+@inline
+priv fn upper_ascii_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
 }
 
-priv fn matches_sensitive_suffix(k: str) -> bool {
-    let suffixes: [str; 9] = [
-        "_TOKEN", "_SECRET", "_KEY", "_PASSWORD", "_PASSWD",
-        "_CREDENTIAL", "_CREDENTIALS", "_AUTH", "_COOKIE",
-    ]
-    for s in suffixes {
-        if k.ends_with(s) { return true }
-    }
-    false
+@inline
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
-priv fn matches_sensitive_exact(k: str) -> bool {
-    let exacts: [str; 12] = [
-        "GITHUB_TOKEN", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
-        "IFS", "ENV", "BASH_ENV", "CDPATH",
-        "NODE_OPTIONS", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
-    ]
-    for e in exacts {
-        if k == e { return true }
+priv fn trim_ascii_bounds(bs: [u8]) -> (u64, u64) {
+    let s: u64 = 0u64
+    let e: u64 = bs.len
+    while s < e && bs[s] <= 32u8 { s += 1u64 }
+    while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+    (s, e)
+}
+
+@inline
+priv fn eq_upper_ci(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s != lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if upper_ascii_byte(bs[s + i]) != lb[i] { return false }
+        i += 1u64
     }
-    false
+    true
+}
+
+@inline
+priv fn starts_upper_ci(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s < lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if upper_ascii_byte(bs[s + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn ends_upper_ci(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s < lb.len { return false }
+    let off = e - lb.len
+    let i: u64 = 0u64
+    while i < lb.len {
+        if upper_ascii_byte(bs[off + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn matches_sensitive_prefix_or_exact_a_g(bs: [u8], s: u64, e: u64, c0: u8) -> bool {
+    match c0 {
+        'A' => starts_upper_ci(bs, s, e, "AWS_") || starts_upper_ci(bs, s, e, "ANTHROPIC_")
+        'B' => starts_upper_ci(bs, s, e, "BLOODBOT_") || starts_upper_ci(bs, s, e, "BASH_FUNC_") || eq_upper_ci(bs, s, e, "BASH_ENV")
+        'C' => starts_upper_ci(bs, s, e, "CLOT_SECRET") || eq_upper_ci(bs, s, e, "CDPATH")
+        'D' => starts_upper_ci(bs, s, e, "DYLD_")
+        'E' => eq_upper_ci(bs, s, e, "ENV")
+        'F' => starts_upper_ci(bs, s, e, "FREEWILL_")
+        'G' => starts_upper_ci(bs, s, e, "GITHUB_") || starts_upper_ci(bs, s, e, "GEMINI_") || starts_upper_ci(bs, s, e, "GOOGLE_API_")
+        _ => false
+    }
+}
+
+priv fn matches_sensitive_prefix_or_exact_i_s(bs: [u8], s: u64, e: u64, c0: u8) -> bool {
+    match c0 {
+        'I' => eq_upper_ci(bs, s, e, "IFS")
+        'L' => starts_upper_ci(bs, s, e, "LD_")
+        'N' => eq_upper_ci(bs, s, e, "NODE_OPTIONS")
+        'O' => starts_upper_ci(bs, s, e, "OPENBOT_") || starts_upper_ci(bs, s, e, "OPENAI_")
+        'P' => eq_upper_ci(bs, s, e, "PYTHONPATH") || eq_upper_ci(bs, s, e, "PERL5OPT")
+        'R' => eq_upper_ci(bs, s, e, "RUBYOPT")
+        'S' => starts_upper_ci(bs, s, e, "STRIPE_")
+        _ => false
+    }
+}
+
+priv fn matches_sensitive_suffix_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    match upper_ascii_byte(bs[e - 1u64]) {
+        'N' => ends_upper_ci(bs, s, e, "_TOKEN")
+        'T' => ends_upper_ci(bs, s, e, "_SECRET")
+        'Y' => ends_upper_ci(bs, s, e, "_KEY")
+        'D' => ends_upper_ci(bs, s, e, "_PASSWORD") || ends_upper_ci(bs, s, e, "_PASSWD")
+        'L' => ends_upper_ci(bs, s, e, "_CREDENTIAL")
+        'S' => ends_upper_ci(bs, s, e, "_CREDENTIALS")
+        'H' => ends_upper_ci(bs, s, e, "_AUTH")
+        'E' => ends_upper_ci(bs, s, e, "_COOKIE")
+        _ => false
+    }
 }
 
 /// Returns true if an environment variable key holds secrets, provider credentials,
 /// or dynamic-linker / shell-injection hooks that MUST be stripped from child processes.
 pub fn is_sensitive_env_key(key: str) -> bool {
-    let k = std.text.ascii_upper_str(key.trim())
-    if k.is_empty() { return true }
-    matches_sensitive_exact(k) || matches_sensitive_prefix(k) || matches_sensitive_suffix(k)
+    let bs: [u8] = key
+    let (s, e) = trim_ascii_bounds(bs)
+    if s >= e { return true }
+    let c0 = upper_ascii_byte(bs[s])
+    if c0 <= 'G' {
+        if matches_sensitive_prefix_or_exact_a_g(bs, s, e, c0) { return true }
+    } else if c0 <= 'S' {
+        if matches_sensitive_prefix_or_exact_i_s(bs, s, e, c0) { return true }
+    }
+    matches_sensitive_suffix_bytes(bs, s, e)
 }
 
 /// Pure helper filtering `(key, value)` env pairs into `"KEY=VALUE"` entries with
 /// all sensitive variables stripped.
 pub fn filter_env_pairs(pairs: [(str, str)]) -> Vec<str> {
-    let kept: Vec<str> = []
+    let kept = Vec.with_capacity<str>(pairs.len)
     for pair in pairs {
         if !is_sensitive_env_key(pair.0) {
-            kept.push("${pair.0}=${pair.1}")
+            let buf = std.bytes.Bytes.with_capacity(pair.0.len() + pair.1.len() + 1u64)
+            buf.push_str(pair.0)
+            buf.push_byte('=')
+            buf.push_str(pair.1)
+            kept.push(std.bytes.Bytes.into_str_lossy(move buf))
         }
     }
     kept
@@ -110,45 +181,108 @@ pub fn scrub_child_env(mut cmd: std.sys.Command) needs { std.sys.Env } {
 // Strict Executable & Argument Allowlist Validation
 // ---------------------------------------------------------------------------
 
-priv fn path_basename(p: str) -> str {
-    let i = p.len()
-    while i > 0u64 {
+priv fn basename_start(bs: [u8], s: u64, e: u64) -> u64 {
+    let i = e
+    while i > s {
         i -= 1u64
-        if p.byte(i) == '/' {
-            return p[(i + 1u64)..p.len()].clone()
-        }
+        if bs[i] == '/' { return i + 1u64 }
     }
-    p.clone()
+    s
+}
+
+@inline
+priv fn eq_lower_ci(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s != lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if lower_ascii_byte(bs[s + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_blocked_shell_range(bs: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return false }
+    let len = e - s
+    if len < 2u64 || len > 10u64 { return false }
+    match lower_ascii_byte(bs[s]) {
+        's' => eq_lower_ci(bs, s, e, "sh") || eq_lower_ci(bs, s, e, "su") || eq_lower_ci(bs, s, e, "sudo")
+        'b' => eq_lower_ci(bs, s, e, "bash")
+        'z' => eq_lower_ci(bs, s, e, "zsh")
+        'd' => eq_lower_ci(bs, s, e, "dash") || eq_lower_ci(bs, s, e, "doas")
+        'a' => eq_lower_ci(bs, s, e, "ash")
+        'c' => eq_lower_ci(bs, s, e, "csh") || eq_lower_ci(bs, s, e, "cmd") || eq_lower_ci(bs, s, e, "cmd.exe")
+        't' => eq_lower_ci(bs, s, e, "tcsh")
+        'k' => eq_lower_ci(bs, s, e, "ksh")
+        'f' => eq_lower_ci(bs, s, e, "fish")
+        'p' => eq_lower_ci(bs, s, e, "pwsh") || eq_lower_ci(bs, s, e, "powershell")
+        'e' => eq_lower_ci(bs, s, e, "env") || eq_lower_ci(bs, s, e, "eval") || eq_lower_ci(bs, s, e, "exec")
+        'x' => eq_lower_ci(bs, s, e, "xargs")
+        'n' => eq_lower_ci(bs, s, e, "nohup")
+        _ => false
+    }
 }
 
 pub fn is_blocked_shell_bin(bin: str) -> bool {
-    let base = std.text.ascii_lower_str(path_basename(bin.trim()))
-    let shells: [str; 21] = [
-        "sh", "bash", "zsh", "dash", "ash", "csh", "tcsh", "ksh", "fish",
-        "cmd", "cmd.exe", "powershell", "pwsh", "env", "eval", "exec",
-        "sudo", "su", "doas", "xargs", "nohup",
-    ]
-    for s in shells {
-        if base == s { return true }
+    let bs: [u8] = bin
+    let (s, e) = trim_ascii_bounds(bs)
+    let base_s = basename_start(bs, s, e)
+    is_blocked_shell_range(bs, base_s, e)
+}
+
+@inline
+priv fn is_meta_byte(b: u8) -> bool {
+    if b <= '\r' { return b == 0u8 || b == '\r' || b == '\n' }
+    if b > '}' { return false }
+    b == ';' || b == '|' || b == '&' || b == '`' || b == '$'
+        || b == '(' || b == ')' || b == '<' || b == '>' || b == '{' || b == '}'
+}
+
+pub fn has_shell_metachars(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    let n = bs.len
+    while i < n {
+        if is_meta_byte(bs[i]) { return true }
+        i += 1u64
     }
     false
 }
 
-pub fn has_shell_metachars(s: str) -> bool {
-    let i = 0u64
-    while i < s.len() {
-        let b = s.byte(i)
-        if b == 0u8 || b == '\r' || b == '\n' { return true }
-        if b == ';' || b == '|' || b == '&' || b == '`' || b == '$' { return true }
-        if b == '(' || b == ')' || b == '<' || b == '>' || b == '{' || b == '}' { return true }
+priv fn has_path_traversal_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i + 1u64 < e {
+        if bs[i] == '.' && bs[i + 1u64] == '.' {
+            let before_sep = i == s || bs[i - 1u64] == '/' || bs[i - 1u64] == '\\'
+            let after_sep = i + 2u64 == e || bs[i + 2u64] == '/' || bs[i + 2u64] == '\\'
+            if before_sep && after_sep { return true }
+            if i + 2u64 < e && bs[i + 2u64] == '\\' { return true }
+            if i > s && bs[i - 1u64] == '\\' { return true }
+        }
         i += 1u64
     }
     false
 }
 
 pub fn has_path_traversal(s: str) -> bool {
-    if s == ".." || s.starts_with("../") || s.ends_with("/..") || s.contains("/../") { return true }
-    if s.contains("..\\") || s.contains("\\..") { return true }
+    let bs: [u8] = s
+    has_path_traversal_bytes(bs, 0u64, bs.len)
+}
+
+priv fn list_contains_range(items: [str], bs: [u8], s: u64, e: u64) -> bool {
+    let want_len = e - s
+    for it in items {
+        let ib: [u8] = it
+        if ib.len != want_len { continue }
+        let matched = true
+        let i: u64 = 0u64
+        while i < want_len {
+            if ib[i] != bs[s + i] { matched = false; break }
+            i += 1u64
+        }
+        if matched { return true }
+    }
     false
 }
 
@@ -160,34 +294,55 @@ priv fn list_contains_exact(items: [str], needle: str) -> bool {
 }
 
 priv fn validate_one_arg(policy: ProcPolicy, arg: str) -> Result<bool, str> {
-    if has_shell_metachars(arg) {
-        return .Err("blocked shell metacharacter or control byte in argument")
-    }
-    if !policy.allow_path_traversal && has_path_traversal(arg) {
-        return .Err("blocked '..' path traversal in argument")
-    }
-    if !policy.allow_leading_dash_args && arg.starts_with("-") {
+    let bs: [u8] = arg
+    let n = bs.len
+    if !policy.allow_leading_dash_args && n > 0u64 && bs[0u64] == '-' {
         return .Err("blocked leading-dash argument injection: ${arg}")
+    }
+    let check_trav = !policy.allow_path_traversal
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if is_meta_byte(b) {
+            return .Err("blocked shell metacharacter or control byte in argument")
+        }
+        if check_trav && b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+            let before_sep = i == 0u64 || bs[i - 1u64] == '/' || bs[i - 1u64] == '\\'
+            let after_sep = i + 2u64 == n || bs[i + 2u64] == '/' || bs[i + 2u64] == '\\'
+            if (before_sep && after_sep) || (i + 2u64 < n && bs[i + 2u64] == '\\') || (i > 0u64 && bs[i - 1u64] == '\\') {
+                return .Err("blocked '..' path traversal in argument")
+            }
+        }
+        i += 1u64
     }
     .Ok(true)
 }
 
 /// Validates a subprocess invocation against `ProcPolicy` before spawning.
 pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result<bool, str> {
-    let bin = program.trim()
-    if bin.is_empty() { return .Err("empty executable") }
-    if has_shell_metachars(bin) || has_path_traversal(bin) {
+    let bs: [u8] = program
+    let (s, e) = trim_ascii_bounds(bs)
+    if s >= e { return .Err("empty executable") }
+    let i = s
+    while i < e {
+        if is_meta_byte(bs[i]) {
+            return .Err("blocked shell metacharacter or traversal in executable")
+        }
+        i += 1u64
+    }
+    if has_path_traversal_bytes(bs, s, e) {
         return .Err("blocked shell metacharacter or traversal in executable")
     }
-    if is_blocked_shell_bin(bin) {
-        return .Err("shell/privilege wrapper executable is unconditionally blocked: ${bin}")
+    let base_s = basename_start(bs, s, e)
+    if is_blocked_shell_range(bs, base_s, e) {
+        return .Err("shell/privilege wrapper executable is unconditionally blocked: ${program.trim()}")
     }
     if policy.allowed_bins.is_empty() {
         return .Err("executable allowlist is empty (fail-closed)")
     }
-    let base = path_basename(bin)
-    if !list_contains_exact(policy.allowed_bins.view_of(), bin) && !list_contains_exact(policy.allowed_bins.view_of(), base) {
-        return .Err("executable not in allowlist: ${bin}")
+    let bins = policy.allowed_bins.view_of()
+    if !list_contains_range(bins, bs, s, e) && (base_s == s || !list_contains_range(bins, bs, base_s, e)) {
+        return .Err("executable not in allowlist: ${program.trim()}")
     }
     if !policy.cwd.is_empty() {
         if has_shell_metachars(policy.cwd) || has_path_traversal(policy.cwd) {
@@ -259,25 +414,42 @@ pub fn run_sandboxed(
 // Linux /proc/<pid>/status Memory RSS / HWM Reader
 // ---------------------------------------------------------------------------
 
-priv fn parse_leading_u64(s: str) -> u64 {
-    let t = s.trim()
-    let end = 0u64
-    while end < t.len() {
-        let b = t.byte(end)
+priv fn parse_leading_u64_bytes(bs: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && bs[i] <= 32u8 { i += 1u64 }
+    let acc: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < end {
+        let b = bs[i]
         if b < '0' || b > '9' { break }
-        end += 1u64
+        acc = acc * 10u64 + (b - '0').to_u64()
+        digits += 1u64
+        i += 1u64
     }
-    if end == 0u64 { return 0u64 }
-    try { std.num.parse_u64(t[0u64..end].clone())? } catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    if digits == 0u64 { 0u64 } else { acc }
 }
 
 /// Parses a kilobyte memory metric (e.g., `"VmRSS:"`, `"VmHWM:"`) from `/proc/<pid>/status` text.
 pub fn parse_proc_status_kb(status_text: str, field_prefix: str) -> u64 {
-    for line in status_text.lines() {
-        let t = line.trim()
-        if t.starts_with(field_prefix) {
-            return parse_leading_u64(t[field_prefix.len()..t.len()].clone())
+    let bs: [u8] = status_text
+    let pb: [u8] = field_prefix
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let end = pos
+        while end < n && bs[end] != '\n' { end += 1u64 }
+        let s = pos
+        while s < end && bs[s] <= 32u8 { s += 1u64 }
+        if end - s >= pb.len {
+            let ok = true
+            let j: u64 = 0u64
+            while j < pb.len {
+                if bs[s + j] != pb[j] { ok = false; break }
+                j += 1u64
+            }
+            if ok { return parse_leading_u64_bytes(bs, s + pb.len, end) }
         }
+        pos = if end < n { end + 1u64 } else { n }
     }
     0u64
 }
