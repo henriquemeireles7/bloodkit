@@ -119,3 +119,142 @@ test "ResilienceStore durable SQLite idempotency and sliding-window quota across
         }
     }
 }
+
+test "red-team resilience CircuitBreaker: half_open_max_probes, clock skew, i64 overflow, and zero thresholds" {
+    // Zero/negative thresholds normalize safely
+    let cb0 = CircuitBreaker.new(0u32, -500i64, 0u32)
+    assert cb0.failure_threshold == 1u32 && cb0.recovery_ms == 1000i64 && cb0.half_open_successes == 1u32
+
+    // Backward clock skew in Open must not open prematurely or rewind opened_at_ms
+    let cb = CircuitBreaker.new(1u32, 5000i64, 2u32)
+    cb.record_failure(10_000i64)
+    assert cb.state() == .Open
+    assert !cb.allow_request(5_000i64)
+    cb.record_failure(1_000i64) // backward skew while Open: must NOT rewind opened_at_ms
+    assert !cb.allow_request(14_999i64)
+
+    // half_open_max_probes (default 1) blocks thundering herd until probe finishes
+    assert cb.allow_request(15_000i64)
+    assert cb.state() == .HalfOpen
+    assert !cb.allow_request(15_001i64)
+    cb.record_success()
+    assert cb.state() == .HalfOpen
+    assert cb.allow_request(15_002i64)
+    assert !cb.allow_request(15_003i64)
+    cb.record_success()
+    assert cb.state() == .Closed
+
+    // Custom half_open_max_probes = 2 admits 2 concurrent probes and blocks the 3rd
+    let cb2 = CircuitBreaker.new(1u32, 1000i64, 2u32)
+    cb2.half_open_max_probes = 2u32
+    cb2.record_failure(100i64)
+    assert cb2.allow_request(1100i64)
+    assert cb2.allow_request(1101i64)
+    assert !cb2.allow_request(1102i64)
+
+    // Extreme i64::MAX and i64::MIN -> 0 timestamps do not overflow elapsed calculation
+    let cb_ovf = CircuitBreaker.new(1u32, 5000i64, 1u32)
+    cb_ovf.record_failure(9_223_372_036_854_775_000i64)
+    assert !cb_ovf.allow_request(9_223_372_036_854_775_807i64)
+    let cb_min = CircuitBreaker.new(1u32, 5000i64, 1u32)
+    cb_min.record_failure(-9_223_372_036_854_775_807i64 - 1i64)
+    assert cb_min.allow_request(0i64)
+}
+
+test "red-team resilience TokenBucket, SlidingWindow, and backoff_delay_ms edge cases" {
+    // TokenBucket: backward clock skew, negative-to-i64::MAX elapsed, NaN/Inf sanitization
+    let tb = TokenBucket.new(2.0, 1.0, 1000i64)
+    assert tb.allow(1000i64, 2.0)
+    assert !tb.allow(500i64, 0.5) // backward skew grants zero tokens
+    assert !tb.allow(1000i64, 0.5) // last_ms stayed at 1000
+
+    let tb_neg = TokenBucket.new(5.0, 1.0, -1000i64)
+    assert tb_neg.allow(9_223_372_036_854_775_807i64, 5.0)
+    let inf = 1.0 / 0.0
+    let nan = 0.0 / 0.0
+    let tb_bad = TokenBucket.new(inf, nan, 0i64)
+    assert tb_bad.capacity == 1.0 && tb_bad.refill_per_sec == 0.0
+    assert !tb_bad.allow(0i64, nan)
+
+    // SlidingWindow: limit 0 denies, i64::MIN safe, backward clock skew preserves sorted eviction
+    let w0 = SlidingWindow.new(0u64, -10i64)
+    assert w0.window_ms == 1i64 && !w0.check_and_record(100i64)
+
+    let w_min = SlidingWindow.new(1u64, 1000i64)
+    assert w_min.check_and_record(-9_223_372_036_854_775_807i64 - 1i64)
+
+    let w_skew = SlidingWindow.new(2u64, 1000i64)
+    assert w_skew.check_and_record(1000i64)
+    assert w_skew.check_and_record(500i64) // backward skew inserted in sorted order
+    assert !w_skew.check_and_record(1200i64) // both 500 and 1000 active (cutoff=200)
+    // At 1600ms (cutoff=600): 500 MUST be evicted even though 1000 was recorded first!
+    assert w_skew.check_and_record(1600i64)
+    assert w_skew.current_count() == 2u64
+
+    // Backoff: attempt >= 63, base > max, zero inputs, u64::MAX cap
+    assert backoff_delay_ms(0u32, 0u64, 1000u64, 1u64) == 0u64
+    assert backoff_delay_ms(0u32, 100u64, 0u64, 1u64) == 0u64
+    let d_inv = backoff_delay_ms(0u32, 5000u64, 1000u64, 7u64)
+    assert d_inv >= 500u64 && d_inv <= 1000u64
+    let d63 = backoff_delay_ms(63u32, 100u64, 5000u64, 7u64)
+    assert d63 >= 2500u64 && d63 <= 5000u64
+    let d_max_att = backoff_delay_ms(4_294_967_295u32, 100u64, 5000u64, 7u64)
+    assert d_max_att >= 2500u64 && d_max_att <= 5000u64
+    let d_u64max = backoff_delay_ms(64u32, 100u64, 18_446_744_073_709_551_615u64, 7u64)
+    assert d_u64max >= 9_223_372_036_854_775_807u64
+}
+
+test "red-team resilience ResilienceStore: write-once complete, release, expiry reclaim, quota boundary/zero, saturation, and bad path" {
+    provide { std.sys.Host } {
+        // Empty, whitespace, and NUL db paths fail closed
+        for bad_path in ["", "   ", "/tmp/bad\x00.db"] {
+            let opened = match move try ResilienceStore.open(bad_path) {
+                .Ok(s) => { ResilienceStore.close(move s); true }
+                .Err(_) => false
+            }
+            assert !opened
+        }
+
+        let store = ResilienceStore.open(":memory:")?
+        defer ResilienceStore.close(move store)
+
+        // Write-once completion: second complete on already-completed key returns false and preserves cached response
+        assert claim_idempotency_key(mut store, "k_once", "pay", 10_000i64, 1_000i64)? == .Claimed
+        assert complete_idempotency_key(mut store, "k_once", "pay", "{\"ok\":1}", 1_100i64)?
+        assert !complete_idempotency_key(mut store, "k_once", "pay", "{\"mutated\":2}", 1_200i64)?
+        assert claim_idempotency_key(mut store, "k_once", "pay", 10_000i64, 1_300i64)? == .Duplicate { response_json: "{\"ok\":1}" }
+
+        // Release in-flight works; release on completed key is a safe no-op returning false
+        assert !release_idempotency_key(mut store, "k_once", "pay")?
+        assert claim_idempotency_key(mut store, "k_fail", "pay", 10_000i64, 1_000i64)? == .Claimed
+        assert release_idempotency_key(mut store, "k_fail", "pay")?
+        assert claim_idempotency_key(mut store, "k_fail", "pay", 10_000i64, 1_050i64)? == .Claimed
+
+        // Exact expiry boundary (now_ms == expires_ms) atomically reclaims without prior prune
+        assert claim_idempotency_key(mut store, "k_once", "pay", 5_000i64, 11_000i64)? == .Claimed
+        // Extreme ttl_ms saturates expires_ms without i64 overflow
+        assert claim_idempotency_key(mut store, "k_sat", "pay", 9_223_372_036_854_775_807i64, 5_000i64)? == .Claimed
+
+        // Quota limit == 0 fails closed with retry_after_ms == window_ms
+        let q_zero = check_persistent_quota(mut store, "b_zero", 0u64, 30_000i64, 10_000i64)?
+        assert !q_zero.allowed && q_zero.count == 0u64 && q_zero.retry_after_ms == 30_000i64
+
+        // Quota exact window boundary: hit at 1000 with window 500 -> denied at 1499 (retry=1), allowed at 1500
+        let qb1 = check_persistent_quota(mut store, "b_edge", 1u64, 500i64, 1000i64)?
+        assert qb1.allowed && qb1.count == 1u64
+        let qb2 = check_persistent_quota(mut store, "b_edge", 1u64, 500i64, 1499i64)?
+        assert !qb2.allowed && qb2.retry_after_ms == 1i64
+        let qb3 = check_persistent_quota(mut store, "b_edge", 1u64, 500i64, 1500i64)?
+        assert qb3.allowed && qb3.count == 1u64
+
+        // Periodic pruning path (quota_ops & 63 == 0) and i64::MIN saturation
+        let i: i64 = 0i64
+        while i < 70i64 {
+            let qr = check_persistent_quota(mut store, "b_prune", 5u64, 100i64, 10_000i64 + i * 200i64)?
+            assert qr.allowed
+            i += 1i64
+        }
+        let q_min = check_persistent_quota(mut store, "b_min", 1u64, 1000i64, -9_223_372_036_854_775_807i64 - 1i64)?
+        assert q_min.allowed
+    }
+}

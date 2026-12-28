@@ -29,8 +29,8 @@ pub linear struct ResilienceStore {
 
 priv const SQL_IDEM_INS: str = "INSERT OR IGNORE INTO bk_idempotency_keys (scope, idem_key, status, response_json, created_ms, updated_ms, expires_ms) VALUES (?1, ?2, 'in_flight', '', ?3, ?3, ?4)"
 priv const SQL_IDEM_SEL: str = "SELECT status, response_json, expires_ms FROM bk_idempotency_keys WHERE scope = ?1 AND idem_key = ?2"
-priv const SQL_IDEM_RECLAIM: str = "UPDATE bk_idempotency_keys SET status = 'in_flight', response_json = '', created_ms = ?1, updated_ms = ?1, expires_ms = ?2 WHERE scope = ?3 AND idem_key = ?4"
-priv const SQL_IDEM_COMPLETE: str = "UPDATE bk_idempotency_keys SET status = 'completed', response_json = ?1, updated_ms = ?2 WHERE scope = ?3 AND idem_key = ?4"
+priv const SQL_IDEM_RECLAIM: str = "UPDATE bk_idempotency_keys SET status = 'in_flight', response_json = '', created_ms = ?1, updated_ms = ?1, expires_ms = ?2 WHERE scope = ?3 AND idem_key = ?4 AND expires_ms <= ?1"
+priv const SQL_IDEM_COMPLETE: str = "UPDATE bk_idempotency_keys SET status = 'completed', response_json = ?1, updated_ms = ?2 WHERE scope = ?3 AND idem_key = ?4 AND status = 'in_flight'"
 priv const SQL_QUOTA_COUNT: str = "SELECT COUNT(*), COALESCE(MIN(ts_ms), 0) FROM bk_rate_limit_hits WHERE bucket_key = ?1 AND ts_ms > ?2"
 priv const SQL_QUOTA_INS: str = "INSERT INTO bk_rate_limit_hits (bucket_key, ts_ms) VALUES (?1, ?2)"
 priv const SQL_QUOTA_PRUNE: str = "DELETE FROM bk_rate_limit_hits WHERE bucket_key = ?1 AND ts_ms <= ?2"
@@ -177,8 +177,21 @@ priv fn build_store_from_db(move db: bsqlite.Database) -> ResilienceStore needs 
     }
 }
 
+priv fn path_has_nul(path: str) -> bool {
+    let bs: [u8] = path
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] == 0u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
 /// Opens a durable SQLite-backed `ResilienceStore` in WAL mode with a random SipHash key.
 pub fn ResilienceStore.open(db_path: str) -> ResilienceStore needs { std.sys.Fs, std.sys.Random } fails { ResilienceError } {
+    if db_path.trim().is_empty() || path_has_nul(db_path) {
+        fail res_err("invalid_arg", "db_path must be non-empty and must not contain NUL")
+    }
     let key_res = try std.crypto.SipKey.random()
     let .Ok(key) = key_res else {
         fail res_err("rng_failed", "failed generating random SipKey for bsqlite")
@@ -251,13 +264,24 @@ priv fn run_idem_insert(
     now_ms: i64,
     ttl_ms: i64,
 ) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    store.st_idem_ins.reset(mut store.db)?
-    store.st_idem_ins.bind(1u32, sql_text(scope))?
-    store.st_idem_ins.bind(2u32, sql_text(key))?
-    store.st_idem_ins.bind(3u32, sql_int(now_ms))?
-    store.st_idem_ins.bind(4u32, sql_int(now_ms + ttl_ms))?
-    drain_stmt(mut store.st_idem_ins, mut store.db)?
-    store.db.changes()
+    let expires_ms = sat_add_i64(now_ms, ttl_ms)
+    let res = try {
+        store.st_idem_ins.reset(mut store.db)?
+        store.st_idem_ins.bind(1u32, sql_text(scope))?
+        store.st_idem_ins.bind(2u32, sql_text(key))?
+        store.st_idem_ins.bind(3u32, sql_int(now_ms))?
+        store.st_idem_ins.bind(4u32, sql_int(expires_ms))?
+        drain_stmt(mut store.st_idem_ins, mut store.db)?
+        store.st_idem_ins.reset(mut store.db)?
+        store.db.changes()
+    }
+    match res {
+        .Ok(n) => n
+        .Err(e) => {
+            let _ = try store.st_idem_ins.reset(mut store.db)
+            fail e
+        }
+    }
 }
 
 priv fn claim_existing_in_tx(
@@ -267,6 +291,7 @@ priv fn claim_existing_in_tx(
     ttl_ms: i64,
     now_ms: i64,
 ) -> IdempotencyClaim needs { std.sys.Fs } fails { bsqlite.Error } {
+    let expires_ms_new = sat_add_i64(now_ms, ttl_ms)
     let _ = store.db.exec("BEGIN IMMEDIATE")?
     let res = try {
         store.st_idem_sel.reset(mut store.db)?
@@ -281,10 +306,11 @@ priv fn claim_existing_in_tx(
             if expires_ms <= now_ms {
                 store.st_idem_reclaim.reset(mut store.db)?
                 store.st_idem_reclaim.bind(1u32, sql_int(now_ms))?
-                store.st_idem_reclaim.bind(2u32, sql_int(now_ms + ttl_ms))?
+                store.st_idem_reclaim.bind(2u32, sql_int(expires_ms_new))?
                 store.st_idem_reclaim.bind(3u32, sql_text(scope))?
                 store.st_idem_reclaim.bind(4u32, sql_text(key))?
                 drain_stmt(mut store.st_idem_reclaim, mut store.db)?
+                store.st_idem_reclaim.reset(mut store.db)?
                 IdempotencyClaim.Claimed
             } else if status == "completed" {
                 IdempotencyClaim.Duplicate { response_json: cached }
@@ -303,6 +329,8 @@ priv fn claim_existing_in_tx(
         .Ok(claim) => claim
         .Err(e) => {
             let _ = try store.st_idem_sel.reset(mut store.db)
+            let _ = try store.st_idem_reclaim.reset(mut store.db)
+            let _ = try store.st_idem_ins.reset(mut store.db)
             let _ = try store.db.exec("ROLLBACK")
             fail e
         }
@@ -335,7 +363,7 @@ pub fn claim_idempotency_key(
     }
 }
 
-/// Marks a claimed idempotency key completed and stores its cached JSON response.
+/// Marks an in-flight idempotency key completed (write-once) and stores its cached JSON response.
 pub fn complete_idempotency_key(
     mut store: ResilienceStore,
     key: str,
@@ -343,6 +371,9 @@ pub fn complete_idempotency_key(
     response_json: str,
     now_ms: i64,
 ) -> bool needs { std.sys.Fs } fails { ResilienceError } {
+    if key.trim().is_empty() || scope.trim().is_empty() {
+        fail res_err("invalid_arg", "idempotency key and scope are required")
+    }
     let res = try {
         store.st_idem_complete.reset(mut store.db)?
         store.st_idem_complete.bind(1u32, sql_text(response_json))?
@@ -350,10 +381,32 @@ pub fn complete_idempotency_key(
         store.st_idem_complete.bind(3u32, sql_text(scope))?
         store.st_idem_complete.bind(4u32, sql_text(key))?
         drain_stmt(mut store.st_idem_complete, mut store.db)?
+        store.st_idem_complete.reset(mut store.db)?
         store.db.changes()
     }
     let .Ok(rows) = res else {
+        let _ = try store.st_idem_complete.reset(mut store.db)
         fail res_err("db_error", "failed completing idempotency key")
+    }
+    rows > 0i64
+}
+
+/// Releases an in-flight idempotency key on transient failure without touching completed keys.
+pub fn release_idempotency_key(
+    mut store: ResilienceStore,
+    key: str,
+    scope: str,
+) -> bool needs { std.sys.Fs } fails { ResilienceError } {
+    if key.trim().is_empty() || scope.trim().is_empty() {
+        fail res_err("invalid_arg", "idempotency key and scope are required")
+    }
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(scope), sql_text(key)]
+    let res = try store.db.exec_params(
+        "DELETE FROM bk_idempotency_keys WHERE scope = ?1 AND idem_key = ?2 AND status = 'in_flight'",
+        params.view_of(),
+    )
+    let .Ok(rows) = res else {
+        fail res_err("db_error", "failed releasing in-flight idempotency key")
     }
     rows > 0i64
 }
@@ -381,7 +434,7 @@ priv fn quota_in_tx(
     window_ms: i64,
     now_ms: i64,
 ) -> QuotaResult needs { std.sys.Fs } fails { bsqlite.Error } {
-    let cutoff = now_ms - window_ms
+    let cutoff = sat_sub_i64(now_ms, window_ms)
     let _ = store.db.exec("BEGIN IMMEDIATE")?
     let res = try {
         store.quota_ops += 1u64
@@ -390,6 +443,7 @@ priv fn quota_in_tx(
             store.st_quota_prune.bind(1u32, sql_text(bucket_key))?
             store.st_quota_prune.bind(2u32, sql_int(cutoff))?
             drain_stmt(mut store.st_quota_prune, mut store.db)?
+            store.st_quota_prune.reset(mut store.db)?
         }
         store.st_quota_count.reset(mut store.db)?
         store.st_quota_count.bind(1u32, sql_text(bucket_key))?
@@ -406,6 +460,7 @@ priv fn quota_in_tx(
             store.st_quota_ins.bind(1u32, sql_text(bucket_key))?
             store.st_quota_ins.bind(2u32, sql_int(now_ms))?
             drain_stmt(mut store.st_quota_ins, mut store.db)?
+            store.st_quota_ins.reset(mut store.db)?
             QuotaResult {
                 allowed: true,
                 count: cur_count + 1u64,
@@ -413,7 +468,11 @@ priv fn quota_in_tx(
                 retry_after_ms: 0i64,
             }
         } else {
-            let wait_ms = (oldest + window_ms) - now_ms
+            let wait_ms = if cur_count == 0u64 {
+                window_ms
+            } else {
+                sat_sub_i64(sat_add_i64(oldest, window_ms), now_ms)
+            }
             QuotaResult {
                 allowed: false,
                 count: cur_count,
@@ -427,7 +486,9 @@ priv fn quota_in_tx(
     match res {
         .Ok(qr) => qr
         .Err(e) => {
+            let _ = try store.st_quota_prune.reset(mut store.db)
             let _ = try store.st_quota_count.reset(mut store.db)
+            let _ = try store.st_quota_ins.reset(mut store.db)
             let _ = try store.db.exec("ROLLBACK")
             fail e
         }
@@ -444,6 +505,14 @@ pub fn check_persistent_quota(
 ) -> QuotaResult needs { std.sys.Fs } fails { ResilienceError } {
     if bucket_key.trim().is_empty() || window_ms <= 0i64 {
         fail res_err("invalid_arg", "bucket_key and positive window_ms are required")
+    }
+    if limit == 0u64 {
+        return QuotaResult {
+            allowed: false,
+            count: 0u64,
+            limit: 0u64,
+            retry_after_ms: window_ms,
+        }
     }
     try {
         quota_in_tx(mut store, bucket_key, limit, window_ms, now_ms)?

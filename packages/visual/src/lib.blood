@@ -2,6 +2,8 @@ namespace bloodkit.visual
 
 const PNG_HEADER_BYTES: u64 = 33u64
 const IHDR_DATA_LEN: u32 = 13u32
+const PNG_MAX_DIM: u32 = 0x7FFF_FFFFu32
+const MAX_RGBA_PIXELS: u64 = 4_611_686_018_427_387_903u64
 
 /// Exact WCAG 2.2 sRGB -> linear luminance LUT (`c <= 0.04045 ? c/12.92 : ((c+0.055)/1.055)^2.4`).
 const SRGB_LINEAR_LUT: [f64; 256] = [
@@ -156,12 +158,15 @@ priv fn has_png_signature(bs: [u8]) -> bool {
 }
 
 priv fn is_valid_ihdr_format(bit_depth: u8, color_type: u8) -> bool {
-    let valid_depth = bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8 || bit_depth == 16u8
-    let valid_color = color_type == 0u8 || color_type == 2u8 || color_type == 3u8 || color_type == 4u8 || color_type == 6u8
-    valid_depth && valid_color
+    match color_type {
+        0u8 => bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8 || bit_depth == 16u8
+        2u8 | 4u8 | 6u8 => bit_depth == 8u8 || bit_depth == 16u8
+        3u8 => bit_depth == 1u8 || bit_depth == 2u8 || bit_depth == 4u8 || bit_depth == 8u8
+        _ => false
+    }
 }
 
-/// O(1) PNG header inspection validating 8-byte signature, IHDR chunk, dimensions, and CRC-32.
+/// O(1) PNG header inspection validating 8-byte signature, IHDR chunk, dimensions, format, and CRC-32.
 pub fn inspect_png_bytes(bytes: [u8]) -> PngInfo fails { VisualError } {
     if bytes.len < PNG_HEADER_BYTES {
         fail vis_err("png_truncated", "PNG header requires at least 33 bytes")
@@ -183,13 +188,16 @@ pub fn inspect_png_bytes(bytes: [u8]) -> PngInfo fails { VisualError } {
     }
     let width = std.bytes.load_u32_be(bytes, 16u64)
     let height = std.bytes.load_u32_be(bytes, 20u64)
-    if width == 0u32 || height == 0u32 {
-        fail vis_err("png_zero_dim", "PNG dimensions must be non-zero")
+    if width == 0u32 || height == 0u32 || width > PNG_MAX_DIM || height > PNG_MAX_DIM {
+        fail vis_err("png_bad_dim", "PNG dimensions must be in 1..=2147483647")
     }
     let bit_depth = bytes[24u64]
     let color_type = bytes[25u64]
     if !is_valid_ihdr_format(bit_depth, color_type) {
-        fail vis_err("png_bad_format", "invalid PNG bit_depth or color_type")
+        fail vis_err("png_bad_format", "invalid PNG bit_depth or color_type combination")
+    }
+    if bytes[26u64] != 0u8 || bytes[27u64] != 0u8 || bytes[28u64] > 1u8 {
+        fail vis_err("png_bad_method", "invalid PNG compression, filter, or interlace method")
     }
     PngInfo {
         width: width,
@@ -282,10 +290,10 @@ pub fn diff_rgba_buffers(
     channel_tolerance: u8,
 ) -> VisualDiff fails { VisualError } {
     let total_pixels = width.to_u64() * height.to_u64()
-    let expected_bytes = total_pixels * 4u64
-    if total_pixels == 0u64 {
-        fail vis_err("invalid_dimensions", "RGBA dimensions must be non-zero")
+    if total_pixels == 0u64 || total_pixels > MAX_RGBA_PIXELS {
+        fail vis_err("invalid_dimensions", "RGBA dimensions must be non-zero and must not overflow byte size")
     }
+    let expected_bytes = total_pixels * 4u64
     if a.len != expected_bytes || b.len != expected_bytes {
         fail vis_err("buffer_mismatch", "RGBA buffer length does not match width * height * 4")
     }
@@ -315,10 +323,10 @@ pub fn diff_rgba_buffers(
 
 @inline
 priv fn hex_nibble(b: u8) -> u8 fails { VisualError } {
-    if b >= '0' && b <= '9' { return b - '0' }
-    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
-    if b >= 'A' && b <= 'F' { return b - 'A' + 10u8 }
-    fail vis_err("bad_hex", "invalid hex digit in RGB color")
+    match std.enc.hex_nibble(b) {
+        .Some(v) => v
+        .None => fail vis_err("bad_hex", "invalid hex digit in RGB color")
+    }
 }
 
 /// Parses `#RRGGBB`, `RRGGBB`, `#RGB`, or `RGB` into `Rgb`.
@@ -353,29 +361,33 @@ pub fn relative_luminance(rgb: Rgb) -> f64 {
         + 0.0722 * SRGB_LINEAR_LUT[rgb.b.to_u64()]
 }
 
-/// Returns WCAG 2.2 contrast ratio multiplied by 100 (e.g., `21.00:1` -> `2100`, `4.54:1` -> `454`).
 @inline
-pub fn contrast_ratio_x100(fg: Rgb, bg: Rgb) -> u64 {
+priv fn exact_contrast_ratio(fg: Rgb, bg: Rgb) -> f64 {
     let l1 = relative_luminance(fg)
     let l2 = relative_luminance(bg)
     let hi = if l1 >= l2 { l1 } else { l2 }
     let lo = if l1 >= l2 { l2 } else { l1 }
-    let ratio = (hi + 0.05) / (lo + 0.05)
-    std.f64.round(ratio * 100.0).to_u64()
+    (hi + 0.05) / (lo + 0.05)
 }
 
-/// Checks WCAG 2.2 AA contrast threshold (`>= 4.50:1` normal text, `>= 3.00:1` large text).
+/// Returns WCAG 2.2 contrast ratio multiplied by 100 (e.g., `21.00:1` -> `2100`, `4.54:1` -> `454`).
+@inline
+pub fn contrast_ratio_x100(fg: Rgb, bg: Rgb) -> u64 {
+    std.f64.round(exact_contrast_ratio(fg, bg) * 100.0).to_u64()
+}
+
+/// Checks WCAG 2.2 AA contrast threshold (`>= 4.5:1` normal text, `>= 3.0:1` large text) without rounding up.
 @inline
 pub fn passes_wcag_aa(fg: Rgb, bg: Rgb, large_text: bool) -> bool {
-    let ratio = contrast_ratio_x100(fg, bg)
-    if large_text { ratio >= 300u64 } else { ratio >= 450u64 }
+    let ratio = exact_contrast_ratio(fg, bg)
+    if large_text { ratio >= 3.0 } else { ratio >= 4.5 }
 }
 
-/// Checks WCAG 2.2 AAA contrast threshold (`>= 7.00:1` normal text, `>= 4.50:1` large text).
+/// Checks WCAG 2.2 AAA contrast threshold (`>= 7.0:1` normal text, `>= 4.5:1` large text) without rounding up.
 @inline
 pub fn passes_wcag_aaa(fg: Rgb, bg: Rgb, large_text: bool) -> bool {
-    let ratio = contrast_ratio_x100(fg, bg)
-    if large_text { ratio >= 450u64 } else { ratio >= 700u64 }
+    let ratio = exact_contrast_ratio(fg, bg)
+    if large_text { ratio >= 4.5 } else { ratio >= 7.0 }
 }
 
 /// Verifies a real PNG screenshot matches the viewport width (1x or DPR) and minimum byte floor.
@@ -397,8 +409,9 @@ pub fn check_png_matches_viewport(
             reason: "PNG byte size ${st.len} is below minimum floor ${min_bytes}",
         }
     }
-    let scaled_w = spec.width * spec.dpr.to_u32()
-    let width_ok = info.width == spec.width || info.width == scaled_w
+    let scaled_w = spec.width.to_u64() * spec.dpr.to_u64()
+    let info_w = info.width.to_u64()
+    let width_ok = info_w == spec.width.to_u64() || (scaled_w > 0u64 && info_w == scaled_w)
     if !width_ok {
         return ViewportCheckResult {
             ok: false,

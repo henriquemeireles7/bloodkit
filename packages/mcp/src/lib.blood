@@ -125,20 +125,60 @@ priv fn build_tools_list_result(tools: [McpTool]) -> str {
 }
 
 /// Builds an `McpServer` with pre-serialized `initialize` and `tools/list` payloads
-/// for zero-allocation fast-path JSON-RPC dispatch.
+/// for zero-allocation fast-path JSON-RPC dispatch. Enforces Four-Stops invariants
+/// (`money_gated: true` => `auto_heal_allowed: false`) on every registered tool.
 pub fn new_mcp_server(info: McpServerInfo, tools: Vec<McpTool>) -> McpServer {
+    let normalized = Vec.with_capacity<McpTool>(tools.len())
+    for t in tools {
+        let copy = t.clone()
+        if copy.money_gated || is_four_stops_text(copy.name, copy.description) {
+            copy.money_gated = true
+            copy.auto_heal_allowed = false
+        }
+        normalized.push(move copy)
+    }
     let init_json = build_init_result(info.clone())
-    let list_json = build_tools_list_result(tools.view_of())
+    let list_json = build_tools_list_result(normalized.view_of())
     McpServer {
         info: info.clone(),
-        tools: tools.clone(),
+        tools: move normalized,
         cached_init_result: init_json,
         cached_tools_list_result: list_json,
     }
 }
 
+priv fn is_valid_json_int_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return false }
+    let i = if bs[s] == '-' { s + 1u64 } else { s }
+    if i >= e { return false }
+    if bs[i] == '0' { return i + 1u64 == e }
+    while i < e {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_jsonrpc_id_str(id_raw: str) -> bool {
+    let bs: [u8] = id_raw
+    if bs.len == 0u64 { return false }
+    if bs.len == 4u64 && std.bytes.eq(bs, "null") { return true }
+    if is_valid_json_int_bytes(bs, 0u64, bs.len) { return true }
+    let cur = std.json.Cursor.new(bs)
+    let ok = try {
+        let k = cur.kind()?
+        let raw = cur.raw()?
+        raw.len == bs.len && (k is .Str || k is .Number || k is .Null)
+    } catch { std.json.Bad { .. } => false }
+    ok
+}
+
+priv fn safe_jsonrpc_id(id_raw: str) -> str {
+    if is_valid_jsonrpc_id_str(id_raw) { id_raw.clone() } else { "null" }
+}
+
 pub fn encode_jsonrpc_result(id_raw: str, result_raw: str) -> str {
-    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    let id_part = safe_jsonrpc_id(id_raw)
     let out = std.bytes.Bytes.with_capacity(id_part.len() + result_raw.len() + 34u64)
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     out.push_str(id_part)
@@ -149,7 +189,7 @@ pub fn encode_jsonrpc_result(id_raw: str, result_raw: str) -> str {
 }
 
 pub fn encode_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
-    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    let id_part = safe_jsonrpc_id(id_raw)
     let w = std.json.Writer.with_capacity(message.len() + 64u64)
     w.begin_object()
     w.field_i64("code", code)
@@ -166,7 +206,7 @@ pub fn encode_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
 }
 
 priv fn encode_tool_call_envelope(id_raw: str, res: McpResponse) -> str {
-    let id_part = if id_raw.is_empty() { "null" } else { id_raw }
+    let id_part = safe_jsonrpc_id(id_raw)
     let w = std.json.Writer.with_capacity(res.text.len() + id_part.len() + 140u64)
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
@@ -201,19 +241,15 @@ priv fn trim_json_bounds(bs: [u8]) -> (u64, u64) {
     (s, e)
 }
 
-priv fn extract_tools_call_params(root: std.json.Cursor) -> (str, str) {
-    let params_opt = try { root.get_field("params")? } catch { std.json.Bad { .. } => .None }
-    match params_opt {
-        .None => ("", "{}")
-        .Some(pc) => {
-            let name = try { pc.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
-            let args_raw = match (try { pc.get_field("arguments")? } catch { std.json.Bad { .. } => .None }) {
-                .Some(ac) => try { std.text.from_utf8_lossy(ac.raw()?) } catch { std.json.Bad { .. } => "{}" }
-                .None => "{}"
-            }
-            (name, args_raw)
-        }
+priv fn has_ctl_or_del(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { return true }
+        i += 1u64
     }
+    false
 }
 
 priv fn skip_ws(bs: [u8], pos: u64, end: u64) -> u64 {
@@ -228,87 +264,96 @@ priv fn scan_plain_json_str(bs: [u8], pos: u64, end: u64) -> Option<(u64, u64, u
     while i < end {
         let b = bs[i]
         if b == '"' { return .Some((pos + 1u64, i, i + 1u64)) }
-        if b == '\\' || b < 32u8 { return .None }
+        if b == '\\' || b < 32u8 || b == 127u8 { return .None }
         i += 1u64
     }
     .None
 }
 
-priv fn skip_json_string(bs: [u8], pos: u64, end: u64) -> Option<u64> {
-    let i = pos + 1u64
-    while i < end {
-        let c = bs[i]
-        if c == '\\' { i += 2u64; continue }
-        if c == '"' { return .Some(i + 1u64) }
-        if c < 32u8 { return .None }
-        i += 1u64
-    }
-    .None
+priv fn scan_empty_container(bs: [u8], pos: u64, end: u64, close_b: u8) -> Option<u64> {
+    let p = skip_ws(bs, pos + 1u64, end)
+    if p < end && bs[p] == close_b { .Some(p + 1u64) } else { .None }
 }
 
-priv fn skip_json_container(bs: [u8], pos: u64, end: u64) -> Option<u64> {
-    let depth: u64 = 1u64
-    let i = pos + 1u64
-    while i < end && depth > 0u64 {
-        let c = bs[i]
-        if c == '"' {
-            let .Some(next) = skip_json_string(bs, i, end) else { return .None }
-            i = next
-            continue
-        }
-        if c == '{' || c == '[' { depth += 1u64 }
-        else if c == '}' || c == ']' { depth -= 1u64 }
-        i += 1u64
-    }
-    if depth == 0u64 { .Some(i) } else { .None }
-}
-
-priv fn skip_json_value_simple(bs: [u8], pos: u64, end: u64) -> Option<u64> {
-    if pos >= end { return .None }
-    let b = bs[pos]
-    if b == '"' { return skip_json_string(bs, pos, end) }
-    if b == '{' || b == '[' { return skip_json_container(bs, pos, end) }
+priv fn scan_literal_or_int(bs: [u8], pos: u64, end: u64) -> Option<u64> {
     let i = pos
     while i < end {
         let c = bs[i]
-        if c == ',' || c == '}' || c == ']' || c <= 32u8 { break }
+        if c == ',' || c == '}' || c == ']' || c == ' ' || c == '\t' || c == '\r' || c == '\n' { break }
         i += 1u64
     }
-    if i > pos { .Some(i) } else { .None }
-}
-
-priv fn scan_kv_entry(bs: [u8], i: u64, lim: u64) -> Option<(u64, u64, u64, u64, u64)> {
-    let .Some((ks, ke, after_k)) = scan_plain_json_str(bs, i, lim) else { return .None }
-    let col = skip_ws(bs, after_k, lim)
-    if col >= lim || bs[col] != ':' { return .None }
-    let vs = skip_ws(bs, col + 1u64, lim)
-    let .Some(ve) = skip_json_value_simple(bs, vs, lim) else { return .None }
-    let next = skip_ws(bs, ve, lim)
-    if next < lim {
-        if bs[next] != ',' { return .None }
-        return .Some((ks, ke, vs, ve, skip_ws(bs, next + 1u64, lim)))
+    if i == pos { return .None }
+    let len = i - pos
+    if (len == 4u64 && (std.bytes.eq(bs[pos..i], "null") || std.bytes.eq(bs[pos..i], "true")))
+        || (len == 5u64 && std.bytes.eq(bs[pos..i], "false"))
+        || is_valid_json_int_bytes(bs, pos, i) {
+        return .Some(i)
     }
-    .Some((ks, ke, vs, ve, next))
+    .None
 }
 
-priv fn parse_params_fast(line: str, bs: [u8], ps: u64, pe: u64) -> Option<(str, str)> {
-    if ps + 1u64 >= pe || bs[ps] != '{' || bs[pe - 1u64] != '}' { return .None }
+priv fn skip_json_value_fast(bs: [u8], pos: u64, end: u64) -> Option<u64> {
+    if pos >= end { return .None }
+    let b = bs[pos]
+    if b == '"' {
+        if scan_plain_json_str(bs, pos, end) is .Some((_, _, after)) { return .Some(after) }
+        return .None
+    }
+    if b == '{' { return scan_empty_container(bs, pos, end, '}') }
+    if b == '[' { return scan_empty_container(bs, pos, end, ']') }
+    scan_literal_or_int(bs, pos, end)
+}
+
+priv fn apply_params_field_fast(
+    line: str,
+    bs: [u8],
+    ks: u64,
+    ke: u64,
+    vs: u64,
+    ve: u64,
+    mut name: str,
+    mut seen_name: bool,
+    mut seen_args: bool,
+) -> bool {
+    let klen = ke - ks
+    if klen == 4u64 && std.bytes.eq(bs[ks..ke], "name") {
+        if seen_name { return false }
+        let .Some((ns, ne, _)) = scan_plain_json_str(bs, vs, ve) else { return false }
+        seen_name = true
+        name = line[ns..ne].clone()
+        return true
+    }
+    if klen == 9u64 && std.bytes.eq(bs[ks..ke], "arguments") {
+        if seen_args || bs[vs] != '{' { return false }
+        seen_args = true
+    }
+    true
+}
+
+priv fn scan_params_object_fast(line: str, bs: [u8], ps: u64, lim_outer: u64) -> Option<(str, str, u64)> {
+    if ps >= lim_outer || bs[ps] != '{' { return .None }
     let name = ""
-    let args = "{}"
-    let lim = pe - 1u64
-    let i = skip_ws(bs, ps + 1u64, lim)
-    while i < lim {
-        let .Some((ks, ke, vs, ve, next)) = scan_kv_entry(bs, i, lim) else { return .None }
-        let klen = ke - ks
-        if klen == 4u64 && std.bytes.eq(bs[ks..ke], "name") {
-            let .Some((ns, ne, _)) = scan_plain_json_str(bs, vs, ve) else { return .None }
-            name = line[ns..ne].clone()
-        } else if klen == 9u64 && std.bytes.eq(bs[ks..ke], "arguments") {
-            args = line[vs..ve].clone()
+    let seen_name = false
+    let seen_args = false
+    let i = skip_ws(bs, ps + 1u64, lim_outer)
+    if i < lim_outer && bs[i] == '}' { return .Some(("", "{}", i + 1u64)) }
+    while i < lim_outer {
+        let .Some((ks, ke, after_k)) = scan_plain_json_str(bs, i, lim_outer) else { return .None }
+        let col = skip_ws(bs, after_k, lim_outer)
+        if col >= lim_outer || bs[col] != ':' { return .None }
+        let vs = skip_ws(bs, col + 1u64, lim_outer)
+        let .Some(ve) = skip_json_value_fast(bs, vs, lim_outer) else { return .None }
+        if !apply_params_field_fast(line, bs, ks, ke, vs, ve, mut name, mut seen_name, mut seen_args) {
+            return .None
         }
-        i = next
+        let next = skip_ws(bs, ve, lim_outer)
+        if next >= lim_outer { return .None }
+        if bs[next] == '}' { return .Some((move name, "{}", next + 1u64)) }
+        if bs[next] != ',' { return .None }
+        i = skip_ws(bs, next + 1u64, lim_outer)
+        if i >= lim_outer || bs[i] == '}' { return .None }
     }
-    .Some((move name, move args))
+    .None
 }
 
 priv fn intern_rpc_method(line: str, bs: [u8], s: u64, e: u64) -> str {
@@ -327,32 +372,66 @@ priv struct FastRpcScan {
     has_id: bool = false
     id_s: u64 = 0u64
     id_e: u64 = 0u64
+    seen_method: bool = false
     meth_s: u64 = 0u64
     meth_e: u64 = 0u64
-    has_params: bool = false
-    params_s: u64 = 0u64
-    params_e: u64 = 0u64
-    ver_ok: bool = true
+    seen_params: bool = false
+    tool_name: str = ""
+    args_json: str = "{}"
+    seen_jsonrpc: bool = false
+    ver_ok: bool = false
 }
 
-priv fn apply_rpc_field(mut st: FastRpcScan, bs: [u8], ks: u64, ke: u64, vs: u64, ve: u64) -> bool {
+priv fn is_fast_valid_id(bs: [u8], vs: u64, ve: u64) -> bool {
+    if vs >= ve { return false }
+    if bs[vs] == '"' { return scan_plain_json_str(bs, vs, ve).is_some() }
+    if ve - vs == 4u64 && std.bytes.eq(bs[vs..ve], "null") { return true }
+    is_valid_json_int_bytes(bs, vs, ve)
+}
+
+priv fn apply_rpc_field_fast(mut st: FastRpcScan, bs: [u8], ks: u64, ke: u64, vs: u64, ve: u64) -> bool {
     let klen = ke - ks
     if klen == 2u64 && bs[ks] == 'i' && bs[ks + 1u64] == 'd' {
+        if st.has_id || !is_fast_valid_id(bs, vs, ve) { return false }
         st.has_id = true; st.id_s = vs; st.id_e = ve; return true
     }
     if klen == 6u64 && std.bytes.eq(bs[ks..ke], "method") {
+        if st.seen_method { return false }
         let .Some((ms, me, _)) = scan_plain_json_str(bs, vs, ve) else { return false }
-        st.meth_s = ms; st.meth_e = me; return true
+        st.seen_method = true; st.meth_s = ms; st.meth_e = me; return true
     }
     if klen == 7u64 && std.bytes.eq(bs[ks..ke], "jsonrpc") {
+        if st.seen_jsonrpc { return false }
         let .Some((rs, re, _)) = scan_plain_json_str(bs, vs, ve) else { return false }
-        if re - rs != 3u64 || !std.bytes.eq(bs[rs..re], "2.0") { st.ver_ok = false }
-        return true
-    }
-    if klen == 6u64 && std.bytes.eq(bs[ks..ke], "params") {
-        st.has_params = true; st.params_s = vs; st.params_e = ve
+        st.seen_jsonrpc = true
+        st.ver_ok = re - rs == 3u64 && std.bytes.eq(bs[rs..re], "2.0")
+        return st.ver_ok
     }
     true
+}
+
+priv fn scan_rpc_entry_fast(mut st: FastRpcScan, line: str, bs: [u8], i: u64, lim: u64) -> Option<u64> {
+    let .Some((ks, ke, after_k)) = scan_plain_json_str(bs, i, lim) else { return .None }
+    let col = skip_ws(bs, after_k, lim)
+    if col >= lim || bs[col] != ':' { return .None }
+    let vs = skip_ws(bs, col + 1u64, lim)
+    let ve = if ke - ks == 6u64 && std.bytes.eq(bs[ks..ke], "params") {
+        if st.seen_params { return .None }
+        let .Some((tn, aj, end_p)) = scan_params_object_fast(line, bs, vs, lim) else { return .None }
+        st.seen_params = true
+        st.tool_name = move tn
+        st.args_json = move aj
+        end_p
+    } else {
+        let .Some(end_v) = skip_json_value_fast(bs, vs, lim) else { return .None }
+        if !apply_rpc_field_fast(mut st, bs, ks, ke, vs, end_v) { return .None }
+        end_v
+    }
+    let next = skip_ws(bs, ve, lim)
+    if next >= lim { return .Some(next) }
+    if bs[next] != ',' { return .None }
+    let after_c = skip_ws(bs, next + 1u64, lim)
+    if after_c >= lim { .None } else { .Some(after_c) }
 }
 
 priv fn parse_rpc_fast(line: str, bs: [u8], s: u64, e: u64) -> Option<McpRequest> {
@@ -361,23 +440,158 @@ priv fn parse_rpc_fast(line: str, bs: [u8], s: u64, e: u64) -> Option<McpRequest
     let lim = e - 1u64
     let i = skip_ws(bs, s + 1u64, lim)
     while i < lim {
-        let .Some((ks, ke, vs, ve, next)) = scan_kv_entry(bs, i, lim) else { return .None }
-        if !apply_rpc_field(mut st, bs, ks, ke, vs, ve) { return .None }
-        i = next
+        let .Some(next_i) = scan_rpc_entry_fast(mut st, line, bs, i, lim) else { return .None }
+        i = next_i
     }
-    if !st.ver_ok || st.meth_e <= st.meth_s { return .None }
+    if !st.seen_jsonrpc || !st.ver_ok || !st.seen_method || st.meth_e <= st.meth_s { return .None }
     let method = intern_rpc_method(line, bs, st.meth_s, st.meth_e)
+    if method.trim().is_empty() { return .None }
     let id_raw = if st.has_id { line[st.id_s..st.id_e].clone() } else { "null" }
-    let (tool_name, args_json) = if method == "tools/call" && st.has_params {
-        let .Some(pair) = parse_params_fast(line, bs, st.params_s, st.params_e) else { return .None }
-        pair
-    } else {
-        ("", "{}")
-    }
+    let (tool_name, args_json) = if method == "tools/call" { (move st.tool_name, move st.args_json) } else { ("", "{}") }
     .Some(McpRequest {
         id_raw: move id_raw,
         has_id: st.has_id,
         method: move method,
+        tool_name: move tool_name,
+        args_json: move args_json,
+    })
+}
+
+priv fn parse_cursor_tool_name(val: std.json.Cursor, seen: bool) -> Result<str, McpResponse> {
+    if seen { return .Err(mcp_rpc_err(-32602i64, "Invalid params: duplicate name")) }
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid name")) }
+    if !(k is .Str) { return .Err(mcp_rpc_err(-32602i64, "Invalid params: name must be string")) }
+    let s = try { val.as_str()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid name string")) }
+    if has_ctl_or_del(s) { return .Err(mcp_rpc_err(-32602i64, "Invalid params: control character in tool name")) }
+    .Ok(move s)
+}
+
+priv fn parse_cursor_tool_args(val: std.json.Cursor, seen: bool) -> Result<str, McpResponse> {
+    if seen { return .Err(mcp_rpc_err(-32602i64, "Invalid params: duplicate arguments")) }
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid arguments")) }
+    if !(k is .Object) { return .Err(mcp_rpc_err(-32602i64, "Invalid params: arguments must be JSON object")) }
+    let raw = try { val.raw()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid arguments")) }
+    .Ok(std.text.from_utf8_lossy(raw))
+}
+
+priv fn parse_tools_call_params_cursor(params_raw: str) -> Result<(str, str), McpResponse> {
+    let pbs: [u8] = params_raw
+    let pc = std.json.Cursor.new(pbs)
+    let pk = try { pc.kind()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid params")) }
+    if !(pk is .Object) {
+        return .Err(mcp_rpc_err(-32602i64, "Invalid params: expected JSON object"))
+    }
+    let cur = pc
+    let name = ""
+    let args_json = "{}"
+    let seen_name = false
+    let seen_args = false
+    loop {
+        let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: malformed params")) }
+        let .Some(f) = field_opt else { break }
+        if f.key_eq("name") {
+            name = parse_cursor_tool_name(f.value, seen_name)?
+            seen_name = true
+        } else if f.key_eq("arguments") {
+            args_json = parse_cursor_tool_args(f.value, seen_args)?
+            seen_args = true
+        }
+    }
+    .Ok((move name, move args_json))
+}
+
+priv struct CursorRpcState {
+    has_id: bool = false
+    id_raw: str = "null"
+    seen_method: bool = false
+    method: str = ""
+    seen_jsonrpc: bool = false
+    ver_ok: bool = false
+    seen_params: bool = false
+    params_raw: str = ""
+}
+
+priv fn apply_cursor_id(mut st: CursorRpcState, val: std.json.Cursor) -> Option<McpResponse> {
+    if st.has_id { return .Some(mcp_rpc_err(-32600i64, "Invalid Request: duplicate id")) }
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Some(mcp_rpc_err(-32700i64, "Parse error: malformed id")) }
+    if !(k is .Str || k is .Number || k is .Null) {
+        return .Some(mcp_rpc_err(-32600i64, "Invalid Request: id must be string, number, or null"))
+    }
+    let raw = try { val.raw()? } catch { std.json.Bad { .. } => return .Some(mcp_rpc_err(-32700i64, "Parse error: malformed id")) }
+    st.has_id = true
+    st.id_raw = std.text.from_utf8_lossy(raw)
+    .None
+}
+
+priv fn apply_cursor_method(mut st: CursorRpcState, val: std.json.Cursor) -> Option<McpResponse> {
+    if st.seen_method { return .Some(mcp_rpc_err(-32600i64, "Invalid Request: duplicate method")) }
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Some(mcp_rpc_err(-32700i64, "Parse error: malformed method")) }
+    if !(k is .Str) { return .Some(mcp_rpc_err(-32600i64, "Invalid Request: method must be string")) }
+    let m = try { val.as_str()? } catch { std.json.Bad { .. } => return .Some(mcp_rpc_err(-32700i64, "Parse error: malformed method")) }
+    if m.trim().is_empty() || has_ctl_or_del(m) {
+        return .Some(mcp_rpc_err(-32600i64, "Invalid Request: invalid method name"))
+    }
+    st.seen_method = true
+    st.method = move m
+    .None
+}
+
+priv fn apply_cursor_jsonrpc(mut st: CursorRpcState, val: std.json.Cursor) -> Option<McpResponse> {
+    if st.seen_jsonrpc { return .Some(mcp_rpc_err(-32600i64, "Invalid Request: duplicate jsonrpc")) }
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Some(mcp_rpc_err(-32700i64, "Parse error: malformed jsonrpc")) }
+    if !(k is .Str) { return .Some(mcp_rpc_err(-32600i64, "Invalid Request: jsonrpc must be string 2.0")) }
+    let v = try { val.as_str()? } catch { std.json.Bad { .. } => return .Some(mcp_rpc_err(-32700i64, "Parse error: malformed jsonrpc")) }
+    st.seen_jsonrpc = true
+    st.ver_ok = v == "2.0"
+    .None
+}
+
+priv fn apply_cursor_rpc_field(mut st: CursorRpcState, f: std.json.Field) -> Option<McpResponse> {
+    if f.key_eq("id") { return apply_cursor_id(mut st, f.value) }
+    if f.key_eq("method") { return apply_cursor_method(mut st, f.value) }
+    if f.key_eq("jsonrpc") { return apply_cursor_jsonrpc(mut st, f.value) }
+    if f.key_eq("params") {
+        if st.seen_params { return .Some(mcp_rpc_err(-32600i64, "Invalid Request: duplicate params")) }
+        let raw = try { f.value.raw()? } catch { std.json.Bad { .. } => return .Some(mcp_rpc_err(-32700i64, "Parse error: malformed params")) }
+        st.seen_params = true
+        st.params_raw = std.text.from_utf8_lossy(raw)
+    }
+    .None
+}
+
+priv fn parse_rpc_cursor(bs: [u8], s: u64, e: u64) -> Result<McpRequest, McpResponse> {
+    let slice = bs[s..e]
+    let root = std.json.Cursor.new(slice)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid JSON")) }
+    if !(kind is .Object) {
+        return .Err(mcp_rpc_err(-32600i64, "Invalid Request: expected JSON object"))
+    }
+    let full_raw = try { root.raw()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid JSON")) }
+    if full_raw.len != slice.len {
+        return .Err(mcp_rpc_err(-32700i64, "Parse error: trailing data after JSON object"))
+    }
+    let cur = root
+    let st = CursorRpcState {}
+    loop {
+        let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid JSON object")) }
+        let .Some(f) = field_opt else { break }
+        if apply_cursor_rpc_field(mut st, f) is .Some(err_res) { return .Err(err_res) }
+    }
+    if !st.seen_jsonrpc || !st.ver_ok {
+        return .Err(mcp_rpc_err(-32600i64, "Invalid Request: jsonrpc must be 2.0"))
+    }
+    if !st.seen_method || st.method.is_empty() {
+        return .Err(mcp_rpc_err(-32600i64, "Invalid Request: missing method"))
+    }
+    let (tool_name, args_json) = if st.method == "tools/call" && st.seen_params {
+        parse_tools_call_params_cursor(st.params_raw)?
+    } else {
+        ("", "{}")
+    }
+    .Ok(McpRequest {
+        id_raw: move st.id_raw,
+        has_id: st.has_id,
+        method: move st.method,
         tool_name: move tool_name,
         args_json: move args_json,
     })
@@ -392,39 +606,7 @@ pub fn parse_rpc_line(line: str) -> Result<McpRequest, McpResponse> {
     if parse_rpc_fast(line, bs, s, e) is .Some(fast_req) {
         return .Ok(move fast_req)
     }
-    let root = std.json.Cursor.new(bs[s..e])
-    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid JSON")) }
-    if !(kind is .Object) {
-        return .Err(mcp_rpc_err(-32600i64, "Invalid Request: expected JSON object"))
-    }
-    let has_id = false
-    let id_raw = "null"
-    let method = ""
-    let rpc_ver = ""
-    let ok = try {
-        if root.get_field("id")? is .Some(id_c) {
-            has_id = true
-            id_raw = std.text.from_utf8_lossy(id_c.raw()?)
-        }
-        method = root.str_or("method", "")?
-        rpc_ver = root.str_or("jsonrpc", "2.0")?
-        true
-    } catch { std.json.Bad { .. } => false }
-    if !ok { return .Err(mcp_rpc_err(-32700i64, "Parse error: malformed JSON-RPC fields")) }
-    if rpc_ver != "2.0" { return .Err(mcp_rpc_err(-32600i64, "Invalid Request: jsonrpc must be 2.0")) }
-    if method.is_empty() { return .Err(mcp_rpc_err(-32600i64, "Invalid Request: missing method")) }
-    let (tool_name, args_json) = if method == "tools/call" {
-        extract_tools_call_params(root)
-    } else {
-        ("", "{}")
-    }
-    .Ok(McpRequest {
-        id_raw: id_raw,
-        has_id: has_id,
-        method: method,
-        tool_name: tool_name,
-        args_json: args_json,
-    })
+    parse_rpc_cursor(bs, s, e)
 }
 
 priv fn find_tool_index(tools: [McpTool], name: str) -> Option<u64> {
@@ -455,14 +637,14 @@ pub fn dispatch_rpc_line(
         return .Some(encode_jsonrpc_result(req.id_raw, server.cached_tools_list_result))
     }
     if req.method == "tools/call" {
-        if req.tool_name.is_empty() || req.tool_name.trim().is_empty() {
+        if req.tool_name.trim().is_empty() {
             return .Some(encode_jsonrpc_error(req.id_raw, -32602i64, "tools/call requires params.name"))
         }
         let .Some(tidx) = find_tool_index(server.tools.view_of(), req.tool_name) else {
             return .Some(encode_jsonrpc_error(req.id_raw, -32602i64, "Unknown tool: ${req.tool_name}"))
         }
         let res = handler(req.tool_name, req.args_json)
-        if server.tools[tidx].money_gated {
+        if server.tools[tidx].money_gated || res.money_gated {
             res.money_gated = true
             res.auto_heal_allowed = false
         }

@@ -16,7 +16,8 @@ priv struct ParsedHead {
     auth: str = ""
     cookie: str = ""
     content_type: str = ""
-    connection: str = ""
+    conn_saw_close: bool = false
+    conn_saw_ka: bool = false
     content_length: u64 = 0u64
     has_content_length: bool = false
     headers: Vec<HttpHeader> = []
@@ -25,6 +26,7 @@ priv struct ParsedHead {
     seen_origin: bool = false
     seen_referer: bool = false
     seen_fetch_site: bool = false
+    seen_content_type: bool = false
     err: Option<ParseError> = .None
 }
 
@@ -121,6 +123,17 @@ priv fn intern_method(raw: str, bs: [u8], s: u64, e: u64) -> str {
     raw[s..e].clone()
 }
 
+priv fn record_connection_tokens(mut h: ParsedHead, bs: [u8], vs: u64, ve: u64) {
+    let pos = vs
+    while pos < ve {
+        let comma = find_byte_range(bs, pos, ve, ',')
+        let (ts, te) = trim_bounds(bs, pos, comma)
+        if eq_ci_range(bs, ts, te, "close") { h.conn_saw_close = true }
+        else if eq_ci_range(bs, ts, te, "keep-alive") { h.conn_saw_ka = true }
+        pos = if comma < ve { comma + 1u64 } else { ve }
+    }
+}
+
 priv fn apply_c_header(
     mut h: ParsedHead,
     name: str,
@@ -140,9 +153,15 @@ priv fn apply_c_header(
         }
         return
     }
-    if nlen == 10u64 && name == "connection" { h.connection = lower_slice_to_str(bs, vs, ve); return }
-    if nlen == 12u64 && name == "content-type" { h.content_type = val.clone(); return }
-    if nlen == 6u64 && name == "cookie" { h.cookie = val.clone() }
+    if nlen == 10u64 && name == "connection" { record_connection_tokens(mut h, bs, vs, ve); return }
+    if nlen == 12u64 && name == "content-type" {
+        set_unique_raw(mut h.seen_content_type, mut h.content_type, val, mut h.err)
+        return
+    }
+    if nlen == 6u64 && name == "cookie" {
+        if h.cookie.is_empty() { h.cookie = val.clone() }
+        else if !val.is_empty() { h.cookie = "${h.cookie}; ${val}" }
+    }
 }
 
 priv fn set_unique_lower(mut seen: bool, mut dst: str, bs: [u8], vs: u64, ve: u64, mut err: Option<ParseError>) {
@@ -216,19 +235,25 @@ priv fn parse_header_line(
 }
 
 priv fn parse_request_line(mut h: ParsedHead, raw: str, bs: [u8], start: u64, end: u64) {
-    let (s, e) = trim_bounds(bs, start, end)
-    if s >= e || range_has_ctl(bs, s, e) { h.err = .Some(.HeaderInjection); return }
-    let sp1 = find_byte_range(bs, s, e, ' ')
-    if sp1 >= e || !range_is_upper_alpha(bs, s, sp1) { h.err = .Some(.BadRequest); return }
-    let sp2 = find_byte_range(bs, sp1 + 1u64, e, ' ')
-    if sp2 <= sp1 + 1u64 || sp2 >= e || find_byte_range(bs, sp2 + 1u64, e, ' ') < e {
+    if start >= end || bs[start] == ' ' || bs[start] == '\t' || bs[end - 1u64] == ' ' || bs[end - 1u64] == '\t' {
+        h.err = .Some(.HeaderInjection)
+        return
+    }
+    if range_has_ctl(bs, start, end) { h.err = .Some(.HeaderInjection); return }
+    let sp1 = find_byte_range(bs, start, end, ' ')
+    if sp1 >= end || !range_is_upper_alpha(bs, start, sp1) { h.err = .Some(.BadRequest); return }
+    let sp2 = find_byte_range(bs, sp1 + 1u64, end, ' ')
+    if sp2 <= sp1 + 1u64 || sp2 >= end || find_byte_range(bs, sp2 + 1u64, end, ' ') < end {
         h.err = .Some(.BadRequest)
         return
     }
-    if bs[sp1 + 1u64] != '/' { h.err = .Some(.BadRequest); return }
-    let ver = if slice_eq_lit(bs, sp2 + 1u64, e, "HTTP/1.1") {
+    if bs[sp1 + 1u64] != '/' || find_byte_range(bs, sp1 + 1u64, sp2, '#') < sp2 {
+        h.err = .Some(.BadRequest)
+        return
+    }
+    let ver = if slice_eq_lit(bs, sp2 + 1u64, end, "HTTP/1.1") {
         "HTTP/1.1"
-    } else if slice_eq_lit(bs, sp2 + 1u64, e, "HTTP/1.0") {
+    } else if slice_eq_lit(bs, sp2 + 1u64, end, "HTTP/1.0") {
         "HTTP/1.0"
     } else {
         h.err = .Some(.BadRequest)
@@ -238,7 +263,7 @@ priv fn parse_request_line(mut h: ParsedHead, raw: str, bs: [u8], start: u64, en
     let dec_path = url_decode_range(raw, bs, sp1 + 1u64, q_pos)
     let dec_bs: [u8] = dec_path
     if range_has_ctl(dec_bs, 0u64, dec_bs.len) { h.err = .Some(.HeaderInjection); return }
-    h.method = intern_method(raw, bs, s, sp1)
+    h.method = intern_method(raw, bs, start, sp1)
     h.path = move dec_path
     h.query = if q_pos < sp2 { raw[(q_pos + 1u64)..sp2].clone() } else { "" }
     h.version = ver
@@ -251,10 +276,12 @@ priv fn parse_head_block(raw: str, head_end: u64, max_body_bytes: u64) -> Parsed
     let is_first = true
     while pos < head_end {
         let lf = find_byte_range(bs, pos, head_end, '\n')
-        if lf == pos || bs[lf - 1u64] != '\r' {
-            if lf < head_end { h.err = .Some(.HeaderInjection); return h }
+        let clean_end = if lf < head_end {
+            if lf == pos || bs[lf - 1u64] != '\r' { h.err = .Some(.HeaderInjection); return h }
+            lf - 1u64
+        } else {
+            head_end
         }
-        let clean_end = if lf > pos && bs[lf - 1u64] == '\r' { lf - 1u64 } else { lf }
         let next_pos = if lf < head_end { lf + 1u64 } else { head_end }
         if is_first {
             is_first = false
@@ -265,18 +292,18 @@ priv fn parse_head_block(raw: str, head_end: u64, max_body_bytes: u64) -> Parsed
         if h.err.is_some() { return h }
         pos = next_pos
     }
-    if is_first { h.err = .Some(.BadRequest) }
+    if is_first || (h.version == "HTTP/1.1" && !h.seen_host) { h.err = .Some(.BadRequest) }
     h
 }
 
-priv fn connection_wants_keep_alive(version: str, conn_hdr: str) -> bool {
-    if !conn_hdr.is_empty() && conn_hdr.contains("close") { return false }
+priv fn connection_wants_keep_alive(version: str, saw_close: bool, saw_ka: bool) -> bool {
+    if saw_close { return false }
     if version == "HTTP/1.1" { return true }
-    !conn_hdr.is_empty() && conn_hdr.contains("keep-alive")
+    saw_ka
 }
 
 priv fn head_to_http_request(move h: ParsedHead, move body: str) -> HttpRequest {
-    let ka = connection_wants_keep_alive(h.version, h.connection)
+    let ka = connection_wants_keep_alive(h.version, h.conn_saw_close, h.conn_saw_ka)
     HttpRequest {
         method: h.method,
         path: h.path,
@@ -303,7 +330,7 @@ priv fn check_cl0_smuggling(h: ParsedHead, rem: u64) -> Option<ParseError> {
     if !h.has_content_length && rem > 0u64 {
         return .Some(.Smuggling)
     }
-    if (h.method == "GET" || h.method == "HEAD") && h.content_length > 0u64 {
+    if (h.method == "GET" || h.method == "HEAD" || h.method == "TRACE") && h.content_length > 0u64 {
         return .Some(.Smuggling)
     }
     .None

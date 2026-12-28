@@ -67,35 +67,131 @@ priv fn decode_utf8_cp_bytes(bs: [u8], i: u64) -> (u32, u64) {
 }
 
 @inline
+priv fn decode_hex2(bs: [u8], pos: u64) -> Option<u8> {
+    let .Some(hi) = std.enc.hex_nibble(bs[pos]) else { return .None }
+    let .Some(lo) = std.enc.hex_nibble(bs[pos + 1u64]) else { return .None }
+    .Some((hi << 4u8) | lo)
+}
+
+@inline
+priv fn decode_hex4(bs: [u8], pos: u64) -> Option<u32> {
+    let .Some(b0) = decode_hex2(bs, pos) else { return .None }
+    let .Some(b1) = decode_hex2(bs, pos + 2u64) else { return .None }
+    .Some((b0.to_u32() << 8u32) | b1.to_u32())
+}
+
+priv fn decode_escaped_cp(bs: [u8], i: u64) -> Option<(u32, u64)> {
+    let n = bs.len
+    let b0 = bs[i]
+    if b0 == '\\' && i + 5u64 < n && (bs[i + 1u64] == 'u' || bs[i + 1u64] == 'U') {
+        let .Some(u1) = decode_hex4(bs, i + 2u64) else { return .None }
+        if u1 >= 0xD800u32 && u1 <= 0xDBFFu32 && i + 11u64 < n && bs[i + 6u64] == '\\' && (bs[i + 7u64] == 'u' || bs[i + 7u64] == 'U') {
+            if decode_hex4(bs, i + 8u64) is .Some(u2) && u2 >= 0xDC00u32 && u2 <= 0xDFFFu32 {
+                let full = 0x10000u32 + ((u1 - 0xD800u32) << 10u32) + (u2 - 0xDC00u32)
+                return .Some((full, 12u64))
+            }
+        }
+        return .Some((u1, 6u64))
+    }
+    if b0 == '\\' && i + 3u64 < n && (bs[i + 1u64] == 'x' || bs[i + 1u64] == 'X') {
+        if decode_hex2(bs, i + 2u64) is .Some(v) { return .Some((v.to_u32(), 4u64)) }
+    }
+    if b0 == '%' && i + 2u64 < n {
+        if decode_hex2(bs, i + 1u64) is .Some(v) { return .Some((v.to_u32(), 3u64)) }
+    }
+    .None
+}
+
+priv fn decode_next_unit(bs: [u8], i: u64) -> (u32, u64) {
+    let b0 = bs[i]
+    if b0 == '\\' || b0 == '%' {
+        if decode_escaped_cp(bs, i) is .Some(pair) { return pair }
+    }
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    decode_utf8_cp_bytes(bs, i)
+}
+
+@inline
 priv fn is_invisible_format_cp(cp: u32) -> bool {
-    if cp == 0u32 || cp == 0x00ADu32 || cp == 0x034Fu32 || cp == 0xFEFFu32 { return true }
-    if cp >= 0x200Bu32 && cp <= 0x200Fu32 { return true }
-    if cp >= 0x202Au32 && cp <= 0x202Eu32 { return true }
-    cp >= 0x2060u32 && cp <= 0x2069u32
+    if cp == 0u32 || cp == 0x00ADu32 || cp == 0x034Fu32 || cp == 0x061Cu32 || cp == 0x180Eu32 || cp == 0xFEFFu32 {
+        return true
+    }
+    if (cp >= 0x0300u32 && cp <= 0x036Fu32) || (cp >= 0x1AB0u32 && cp <= 0x1AFFu32) { return true }
+    if (cp >= 0x1DC0u32 && cp <= 0x1DFFu32) || (cp >= 0x20D0u32 && cp <= 0x20FFu32) { return true }
+    if (cp >= 0x200Bu32 && cp <= 0x200Fu32) || (cp >= 0x202Au32 && cp <= 0x202Eu32) { return true }
+    if (cp >= 0x2060u32 && cp <= 0x206Fu32) || (cp >= 0xFE00u32 && cp <= 0xFE0Fu32) { return true }
+    cp >= 0xFE20u32 && cp <= 0xFE2Fu32
+}
+
+priv const LATIN_FOLD_192: str = "aaaaaa_ceeeeiiiidnooooo_ouuuuy_saaaaaa_ceeeeiiiidnooooo_ouuuuy_yaaaaaaccccccccddddeeeeeeeeeegggggggghhhhiiiiiiiiii__jjkkkllllllllllnnnnnnnnnoooooo__rrrrrrssssssssttttttuuuuuuuuuuuuwwyyyzzzzzzs"
+
+priv fn map_latin_diacritic(cp: u32) -> u8 {
+    if cp == 0x0261u32 { return 'g' }
+    if cp < 0x00C0u32 || cp > 0x017Fu32 { return 0u8 }
+    let tb: [u8] = LATIN_FOLD_192
+    let b = tb[(cp - 0x00C0u32).to_u64()]
+    if b == '_' { 0u8 } else { b }
+}
+
+priv fn map_math_alnum(cp: u32) -> u8 {
+    if cp >= 0x1D7CEu32 && cp <= 0x1D7FFu32 {
+        return (48u32 + ((cp - 0x1D7CEu32) % 10u32)).to_u8()
+    }
+    if cp >= 0x1D400u32 && cp <= 0x1D6A3u32 {
+        let off = (cp - 0x1D400u32) % 52u32
+        let letter = if off < 26u32 { off } else { off - 26u32 }
+        return (97u32 + letter).to_u8()
+    }
+    0u8
 }
 
 priv fn map_cyrillic_greek_homoglyph(cp: u32) -> u8 {
     if cp >= 0xFF01u32 && cp <= 0xFF5Eu32 {
         return lower_b((cp - 0xFEE0u32).to_u8())
     }
+    if cp >= 0x00C0u32 && cp <= 0x0261u32 {
+        let lat = map_latin_diacritic(cp)
+        if lat != 0u8 { return lat }
+    }
+    if cp >= 0x1D400u32 && cp <= 0x1D7FFu32 {
+        return map_math_alnum(cp)
+    }
     match cp {
         0x0410u32 | 0x0430u32 | 0x0391u32 | 0x03B1u32 => 'a'
-        0x0412u32 | 0x0432u32 => 'b'
+        0x0412u32 | 0x0432u32 | 0x0392u32 => 'b'
         0x0421u32 | 0x0441u32 => 'c'
-        0x0415u32 | 0x0435u32 | 0x0395u32 | 0x03B5u32 => 'e'
-        0x041Du32 | 0x043Du32 => 'h'
+        0x0500u32 | 0x0501u32 => 'd'
+        0x0415u32 | 0x0435u32 | 0x0401u32 | 0x0451u32 | 0x0395u32 | 0x03B5u32 => 'e'
+        0x041Du32 | 0x043Du32 | 0x0397u32 => 'h'
         0x0406u32 | 0x0456u32 | 0x0399u32 | 0x03B9u32 => 'i'
         0x0408u32 | 0x0458u32 => 'j'
-        0x041Au32 | 0x043Au32 | 0x039Au32 | 0x03BAu32 => 'k'
-        0x041Cu32 | 0x043Cu32 => 'm'
+        0x041Au32 | 0x043Au32 | 0x039Au32 | 0x03BAu32 | 0x212Au32 => 'k'
+        0x04C0u32 | 0x04CFu32 => 'l'
+        0x041Cu32 | 0x043Cu32 | 0x039Cu32 => 'm'
+        0x039Du32 => 'n'
         0x041Eu32 | 0x043Eu32 | 0x039Fu32 | 0x03BFu32 => 'o'
         0x0420u32 | 0x0440u32 | 0x03A1u32 | 0x03C1u32 => 'p'
+        0x051Au32 | 0x051Bu32 => 'q'
         0x0405u32 | 0x0455u32 => 's'
         0x0422u32 | 0x0442u32 | 0x03A4u32 | 0x03C4u32 => 't'
-        0x039Du32 | 0x03BDu32 => 'v'
-        0x0423u32 | 0x0443u32 => 'y'
+        0x03C5u32 => 'u'
+        0x03BDu32 => 'v'
+        0x051Cu32 | 0x051Du32 => 'w'
         0x0425u32 | 0x0445u32 | 0x03A7u32 | 0x03C7u32 => 'x'
+        0x0423u32 | 0x0443u32 | 0x03A5u32 => 'y'
+        0x0396u32 => 'z'
         _ => 0u8
+    }
+}
+
+priv fn push_ligature_if_any(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    match cp {
+        0xFB00u32 => { out.push_str("ff"); true }
+        0xFB01u32 => { out.push_str("fi"); true }
+        0xFB02u32 => { out.push_str("fl"); true }
+        0xFB03u32 => { out.push_str("ffi"); true }
+        0xFB04u32 => { out.push_str("ffl"); true }
+        _ => false
     }
 }
 
@@ -104,14 +200,37 @@ priv fn is_clean_lower_ascii(bs: [u8]) -> bool {
     let n = bs.len
     while i < n {
         let b = bs[i]
-        if b < 32u8 || b >= 127u8 || (b >= 'A' && b <= 'Z') { return false }
+        if b < 32u8 || b >= 127u8 || (b >= 'A' && b <= 'Z') || b == '\\' || b == '%' { return false }
         i += 1u64
     }
     true
 }
 
-/// Strips NUL, control bytes, zero-width/bidi format characters, folds Cyrillic/Greek
-/// and fullwidth homoglyphs to lowercase ASCII so bypass tricks cannot evade gates.
+@derive(Copy, Eq)
+priv enum FoldMode {
+    Readable,
+    CompactAlnum,
+}
+
+priv fn push_folded_cp(mut out: std.bytes.Bytes, cp: u32, mode: FoldMode) {
+    if cp < 128u32 {
+        let b = cp.to_u8()
+        if mode == .CompactAlnum {
+            let lo = lower_b(b)
+            if is_lower_alnum(lo) { out.push_byte(lo) }
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(lower_b(b))
+        }
+        return
+    }
+    if is_invisible_format_cp(cp) || push_ligature_if_any(mut out, cp) { return }
+    let mapped = map_cyrillic_greek_homoglyph(cp)
+    if mapped != 0u8 && (mode == .Readable || is_lower_alnum(mapped)) { out.push_byte(mapped) }
+}
+
+/// Strips NUL, control bytes, combining marks, zero-width/bidi format characters, decodes
+/// `\uXXXX`/`\xXX`/`%XX` escapes, and folds Latin/Cyrillic/Greek/math/fullwidth confusables
+/// to lowercase ASCII so bypass tricks cannot evade gates.
 pub fn normalize_security_text(input: str) -> str {
     let bs: [u8] = input
     if is_clean_lower_ascii(bs) { return input.clone() }
@@ -119,17 +238,9 @@ pub fn normalize_security_text(input: str) -> str {
     let i: u64 = 0u64
     let n = bs.len
     while i < n {
-        let b0 = bs[i]
-        if b0 < 128u8 {
-            i += 1u64
-            if b0 >= 32u8 && b0 < 127u8 { out.push_byte(lower_b(b0)) }
-        } else {
-            let (cp, step) = decode_utf8_cp_bytes(bs, i)
-            i += step
-            if is_invisible_format_cp(cp) { continue }
-            let mapped = map_cyrillic_greek_homoglyph(cp)
-            if mapped != 0u8 { out.push_byte(mapped) }
-        }
+        let (cp, step) = decode_next_unit(bs, i)
+        i += step
+        push_folded_cp(mut out, cp, .Readable)
     }
     std.bytes.Bytes.into_str_lossy(move out)
 }
@@ -139,19 +250,20 @@ priv fn push_normalized_compact(mut out: std.bytes.Bytes, input: str) {
     let i: u64 = 0u64
     let n = bs.len
     while i < n {
-        let b0 = bs[i]
-        if b0 < 128u8 {
-            i += 1u64
-            let lo = lower_b(b0)
-            if is_lower_alnum(lo) { out.push_byte(lo) }
-        } else {
-            let (cp, step) = decode_utf8_cp_bytes(bs, i)
-            i += step
-            if is_invisible_format_cp(cp) { continue }
-            let mapped = map_cyrillic_greek_homoglyph(cp)
-            if is_lower_alnum(mapped) { out.push_byte(mapped) }
-        }
+        let (cp, step) = decode_next_unit(bs, i)
+        i += step
+        push_folded_cp(mut out, cp, .CompactAlnum)
     }
+}
+
+/// Returns true if `(action, text)` matches any Four-Stops money/external-action keyword
+/// after Unicode homoglyph, combining-mark, invisible-char, and escape normalization.
+pub fn is_four_stops_text(action: str, text: str) -> bool {
+    let compact = std.bytes.Bytes.with_capacity(action.len() + text.len() + 1u64)
+    push_normalized_compact(mut compact, action)
+    compact.push_byte(' ')
+    push_normalized_compact(mut compact, text)
+    !match_four_stops_bytes(compact.view_of(), []).is_empty()
 }
 
 @inline
@@ -296,43 +408,80 @@ priv fn is_weak_placeholder_bytes(bs: [u8]) -> bool {
         || contains_ci_ascii(bs, "bypass")
         || contains_ci_ascii(bs, "password")
         || contains_ci_ascii(bs, "12345678")
+        || contains_ci_ascii(bs, "changeme")
+        || contains_ci_ascii(bs, "placeholder")
+        || contains_ci_ascii(bs, "dummy")
+        || contains_ci_ascii(bs, "default")
+        || contains_ci_ascii(bs, "example")
+        || contains_ci_ascii(bs, "test-token")
+        || contains_ci_ascii(bs, "test_token")
+        || contains_ci_ascii(bs, "admin")
+}
+
+priv fn is_periodic_token_bytes(bs: [u8]) -> bool {
+    let n = bs.len
+    let period: u64 = 1u64
+    while period <= 8u64 && period * 2u64 <= n {
+        let matches = true
+        let i = period
+        while i < n {
+            if bs[i] != bs[i % period] { matches = false; break }
+            i += 1u64
+        }
+        if matches { return true }
+        period += 1u64
+    }
+    false
+}
+
+@inline
+priv fn token_char_class_bit(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { return 1u8 }
+    if b >= 'A' && b <= 'Z' { return 2u8 }
+    if b >= '0' && b <= '9' { return 4u8 }
+    8u8
+}
+
+@inline
+priv fn count_mask_bits4(mask: u8) -> u8 {
+    (mask & 1u8) + ((mask >> 1u8) & 1u8) + ((mask >> 2u8) & 1u8) + ((mask >> 3u8) & 1u8)
+}
+
+priv fn scan_token_metrics(bs: [u8]) -> Option<(u64, u64, u8)> {
+    let counts: [u64; 128] = [0u64; 128]
+    let distinct: u64 = 0u64
+    let max_freq: u64 = 0u64
+    let run_len: u64 = 0u64
+    let prev: u8 = 0u8
+    let class_mask: u8 = 0u8
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 { return .None }
+        let idx = b.to_u64()
+        if counts[idx] == 0u64 { distinct += 1u64 }
+        counts[idx] = counts[idx] + 1u64
+        if counts[idx] > max_freq { max_freq = counts[idx] }
+        run_len = if i > 0u64 && b == prev { run_len + 1u64 } else { 1u64 }
+        if run_len >= 4u64 { return .None }
+        prev = b
+        class_mask = class_mask | token_char_class_bit(b)
+        i += 1u64
+    }
+    .Some((distinct, max_freq, count_mask_bits4(class_mask)))
 }
 
 /// Validates approval token length (`>= 24` by default), character diversity,
-/// absence of whitespace/control chars, and mixed character classes.
+/// absence of whitespace/control chars, anti-repetition, and mixed character classes.
 pub fn is_strong_approval_token(token: str, policy: MoneyGatePolicy) -> bool {
     let bs: [u8] = token
     let min_len = if policy.min_token_len < MIN_MONEY_APPROVAL_TOKEN_LEN { MIN_MONEY_APPROVAL_TOKEN_LEN } else { policy.min_token_len }
     if bs.len < min_len { return false }
-    let seen: [bool; 128] = [false; 128]
-    let distinct: u64 = 0u64
-    let has_lo = false
-    let has_hi = false
-    let has_dig = false
-    let has_sym = false
-    let i: u64 = 0u64
-    while i < bs.len {
-        let b = bs[i]
-        if b <= 32u8 || b >= 127u8 { return false }
-        let idx = b.to_u64()
-        if !seen[idx] {
-            seen[idx] = true
-            distinct += 1u64
-        }
-        if b >= 'a' && b <= 'z' { has_lo = true }
-        else if b >= 'A' && b <= 'Z' { has_hi = true }
-        else if b >= '0' && b <= '9' { has_dig = true }
-        else { has_sym = true }
-        i += 1u64
-    }
-    let min_dist = if policy.min_distinct_chars == 0u64 { MIN_MONEY_APPROVAL_DISTINCT } else { policy.min_distinct_chars }
-    if distinct < min_dist { return false }
-    let classes = (if has_lo { 1u64 } else { 0u64 })
-        + (if has_hi { 1u64 } else { 0u64 })
-        + (if has_dig { 1u64 } else { 0u64 })
-        + (if has_sym { 1u64 } else { 0u64 })
-    if policy.require_mixed_classes && classes < 2u64 { return false }
-    !is_weak_placeholder_bytes(bs)
+    let .Some((distinct, max_freq, classes)) = scan_token_metrics(bs) else { return false }
+    let min_dist = if policy.min_distinct_chars < MIN_MONEY_APPROVAL_DISTINCT { MIN_MONEY_APPROVAL_DISTINCT } else { policy.min_distinct_chars }
+    if distinct < min_dist || max_freq * 5u64 >= bs.len * 2u64 { return false }
+    if policy.require_mixed_classes && classes < 2u8 { return false }
+    !is_periodic_token_bytes(bs) && !is_weak_placeholder_bytes(bs)
 }
 
 /// Evaluates the Four-Stops Money-Gate on `(action, category, text)` with Unicode

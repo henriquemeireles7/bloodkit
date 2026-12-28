@@ -151,16 +151,36 @@ pub fn has_crlf_or_nul(s: str) -> bool {
 }
 
 @inline
+priv fn is_http_tchar(b: u8) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+        return true
+    }
+    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
+        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+@inline
 priv fn bytes_valid_header_name(bs: [u8], s: u64, e: u64) -> bool {
     let len = e - s
     if len == 0u64 || len > 128u64 { return false }
     let i = s
     while i < e {
-        let b = bs[i]
-        if b <= 32u8 || b >= 127u8 || b == ':' { return false }
+        if !is_http_tchar(bs[i]) { return false }
         i += 1u64
     }
     true
+}
+
+priv fn is_forbidden_framing_header(name: str) -> bool {
+    let bs: [u8] = name
+    let n = bs.len
+    if n == 2u64 { return eq_ci_range(bs, 0u64, n, "te") }
+    if n == 7u64 { return eq_ci_range(bs, 0u64, n, "upgrade") || eq_ci_range(bs, 0u64, n, "trailer") }
+    if n == 10u64 { return eq_ci_range(bs, 0u64, n, "connection") || eq_ci_range(bs, 0u64, n, "keep-alive") }
+    if n == 14u64 { return eq_ci_range(bs, 0u64, n, "content-length") }
+    if n == 16u64 { return eq_ci_range(bs, 0u64, n, "proxy-connection") }
+    if n == 17u64 { return eq_ci_range(bs, 0u64, n, "transfer-encoding") }
+    false
 }
 
 @inline
@@ -186,6 +206,7 @@ pub fn is_valid_header_value(value: str) -> bool {
 
 pub fn with_header(res: HttpResponse, name: str, value: str) -> Result<HttpResponse, str> {
     if !is_valid_header_name(name) { return .Err("invalid header name") }
+    if is_forbidden_framing_header(name) { return .Err("forbidden framing or hop-by-hop response header") }
     if !is_valid_header_value(value) { return .Err("CRLF or control byte in header value") }
     let out = res.clone()
     out.extra_headers.push(HttpHeader { name: name.clone(), value: value.clone() })
@@ -245,10 +266,21 @@ priv fn sanitize_sse_field(s: str) -> str {
     let i: u64 = 0u64
     while i < bs.len {
         let b = bs[i]
-        if b != '\r' && b != '\n' && b != 0u8 { out.push_byte(b) }
+        if b >= 32u8 && b != 127u8 { out.push_byte(b) }
         i += 1u64
     }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn push_sse_data_line(mut out: std.bytes.Bytes, db: [u8], start: u64, end: u64) {
+    out.push_str("data: ")
+    let i = start
+    while i < end {
+        let b = db[i]
+        if b != 0u8 { out.push_byte(b) }
+        i += 1u64
+    }
+    out.push_byte('\n')
 }
 
 pub fn encode_sse_event(event_name: str, data: str, event_id: str) -> str {
@@ -270,13 +302,14 @@ pub fn encode_sse_event(event_name: str, data: str, event_id: str) -> str {
     let pos: u64 = 0u64
     loop {
         let end = pos
-        while end < n && db[end] != '\n' { end += 1u64 }
-        let line_end = if end > pos && db[end - 1u64] == '\r' { end - 1u64 } else { end }
-        out.push_str("data: ")
-        if line_end > pos { out.push_bytes(db[pos..line_end]) }
-        out.push_byte('\n')
+        while end < n && db[end] != '\n' && db[end] != '\r' { end += 1u64 }
+        push_sse_data_line(mut out, db, pos, end)
         if end >= n { break }
-        pos = end + 1u64
+        if db[end] == '\r' && end + 1u64 < n && db[end + 1u64] == '\n' {
+            pos = end + 2u64
+        } else {
+            pos = end + 1u64
+        }
     }
     out.push_byte('\n')
     std.bytes.Bytes.into_str_lossy(move out)
@@ -306,7 +339,7 @@ priv fn push_safe_sec_headers(mut out: std.bytes.Bytes, use_sandbox_csp: bool) {
 
 priv fn push_extra_headers(mut out: std.bytes.Bytes, headers: [HttpHeader]) {
     for h in headers {
-        if is_valid_header_name(h.name) && is_valid_header_value(h.value) {
+        if is_valid_header_name(h.name) && !is_forbidden_framing_header(h.name) && is_valid_header_value(h.value) {
             out.push_str(h.name)
             out.push_str(": ")
             out.push_str(h.value)
@@ -383,7 +416,7 @@ pub fn get_header(req: HttpRequest, name: str) -> str {
         let ok = true
         let i: u64 = 0u64
         while i < tlen {
-            if hb[i] != lower_byte(nb[s + i]) { ok = false; break }
+            if lower_byte(hb[i]) != lower_byte(nb[s + i]) { ok = false; break }
             i += 1u64
         }
         if ok { return h.value.clone() }

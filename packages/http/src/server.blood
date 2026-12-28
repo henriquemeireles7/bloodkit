@@ -81,6 +81,30 @@ priv fn copy_remainder(buf: [u8], from: u64) -> std.bytes.Bytes {
     out
 }
 
+priv enum ReadReqOutcome {
+    Parsed { req: HttpRequest, leftover: std.bytes.Bytes },
+    PeerClosed,
+    Error(HttpResponse),
+}
+
+priv enum ConnStep {
+    KeepAlive(std.bytes.Bytes),
+    ServedClose,
+    PeerClosed,
+}
+
+@derive(Copy, Eq)
+priv enum KeepAlivePolicy {
+    RespectRequest,
+    ForceClose,
+}
+
+@inline
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    let max_u64 = 18_446_744_073_709_551_615u64
+    if a > max_u64 - b { max_u64 } else { a + b }
+}
+
 priv fn try_parse_buffered_head(
     buf: [u8],
     max_hdr: u64,
@@ -93,7 +117,7 @@ priv fn try_parse_buffered_head(
         if head.err is .Some(pe) { return .Err(parse_error_to_response(pe)) }
         return .Ok(.Some((pos + 4u64, move head)))
     }
-    if buf.len > max_hdr {
+    if buf.len > sat_add_u64(max_hdr, 3u64) {
         return .Err(error_response(431u16, "Request headers too large"))
     }
     .Ok(.None)
@@ -104,48 +128,55 @@ priv fn finish_framed_request(
     have_head: bool,
     hdr_end: u64,
     move head: ParsedHead,
-) -> Result<(HttpRequest, std.bytes.Bytes), HttpResponse> {
-    if !have_head { return .Err(error_response(400u16, "Malformed HTTP request")) }
-    if (head.method == "GET" || head.method == "HEAD") && head.content_length > 0u64 {
-        return .Err(error_response(400u16, "Rejected body on GET/HEAD request"))
+) -> ReadReqOutcome {
+    if !have_head {
+        if buf.len == 0u64 { return .PeerClosed }
+        return .Error(error_response(400u16, "Malformed HTTP request"))
     }
-    if buf.len < hdr_end + head.content_length {
-        return .Err(error_response(400u16, "Truncated HTTP request body"))
+    if (head.method == "GET" || head.method == "HEAD" || head.method == "TRACE") && head.content_length > 0u64 {
+        return .Error(error_response(400u16, "Rejected body on GET/HEAD/TRACE request"))
     }
-    let body_end = hdr_end + head.content_length
+    let body_end = sat_add_u64(hdr_end, head.content_length)
+    if buf.len < body_end {
+        return .Error(error_response(400u16, "Truncated HTTP request body"))
+    }
     let body = if head.content_length > 0u64 { std.text.from_utf8_lossy(buf[hdr_end..body_end]) } else { "" }
     let leftover = copy_remainder(buf, body_end)
-    .Ok((head_to_http_request(move head, move body), move leftover))
+    .Parsed { req: head_to_http_request(move head, move body), leftover: move leftover }
 }
 
 priv fn read_one_request_framed(
     fd: std.os.Fd,
     cfg: ServerConfig,
     move carry: std.bytes.Bytes,
-) -> Result<(HttpRequest, std.bytes.Bytes), HttpResponse> needs { std.sys.Net, std.sys.Clock } {
+) -> ReadReqOutcome needs { std.sys.Net, std.sys.Clock } {
     let budget = if cfg.read_timeout_ms <= 0i64 { DEFAULT_READ_TIMEOUT_MS } else { cfg.read_timeout_ms }
     let deadline = now_ms() + budget
     let buf = move carry
     if buf.cap() < 2048u64 { buf.reserve(2048u64) }
     let max_hdr = if cfg.max_header_bytes == 0u64 { DEFAULT_MAX_HEADER_BYTES } else { cfg.max_header_bytes }
     let max_body = if cfg.max_body_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { cfg.max_body_bytes }
-    let max_total = max_hdr + max_body
+    let max_total = sat_add_u64(sat_add_u64(max_hdr, 4u64), max_body)
     let have_head = false
     let hdr_end = 0u64
     let head = ParsedHead {}
     loop {
         if !have_head {
-            if try_parse_buffered_head(buf.view_of(), max_hdr, max_body)? is .Some((he, parsed)) {
-                have_head = true
-                hdr_end = he
-                head = move parsed
+            match move try_parse_buffered_head(buf.view_of(), max_hdr, max_body) {
+                .Err(err_res) => return .Error(err_res)
+                .Ok(.Some((he, parsed))) => {
+                    have_head = true
+                    hdr_end = he
+                    head = move parsed
+                }
+                .Ok(.None) => ()
             }
         }
-        if have_head && buf.len() >= hdr_end + head.content_length { break }
-        if buf.len() >= max_total { return .Err(error_response(413u16, "Payload too large")) }
+        if have_head && buf.len() >= sat_add_u64(hdr_end, head.content_length) { break }
+        if buf.len() >= max_total { return .Error(error_response(413u16, "Payload too large")) }
         let want = std.num.min(32_768u64, max_total - buf.len())
         let n = recv_upto_deadline(fd, mut buf, want, deadline)
-        if n < 0i64 { return .Err(error_response(408u16, "Request read timed out")) }
+        if n < 0i64 { return .Error(error_response(408u16, "Request read timed out")) }
         if n == 0i64 { break }
     }
     finish_framed_request(buf.view_of(), have_head, hdr_end, move head)
@@ -181,25 +212,27 @@ priv fn process_conn_request(
     fd: std.os.Fd,
     cfg: ServerConfig,
     served_on_conn: u64,
+    ka_policy: KeepAlivePolicy,
     move carry: std.bytes.Bytes,
     handler: (HttpRequest) -> HttpResponse,
-) -> (bool, std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+) -> ConnStep needs { std.sys.Net, std.sys.Clock } {
     let max_ka = if cfg.max_keepalive_requests == 0u64 { 1u64 } else { cfg.max_keepalive_requests }
     match move read_one_request_framed(fd, cfg, move carry) {
-        .Err(err_res) => {
+        .PeerClosed => .PeerClosed
+        .Error(err_res) => {
             err_res.keep_alive = false
             try { write_response_to_fd(fd, err_res)? } catch { std.sys.IoError { .. } => () }
-            (false, std.bytes.Bytes.new())
+            .ServedClose
         }
-        .Ok((req, leftover)) => {
+        .Parsed { req, leftover } => {
             let res = match check_request_security(req, cfg) {
                 .Some(denied) => denied
                 .None => handler(req)
             }
-            let allow_ka = req.keep_alive && !res.is_sse && (served_on_conn + 1u64 < max_ka) && res.status < 400u16
+            let allow_ka = ka_policy == .RespectRequest && req.keep_alive && !res.is_sse && (served_on_conn + 1u64 < max_ka) && res.status < 400u16
             res.keep_alive = allow_ka
             let sent = try { write_response_to_fd(fd, res)?; true } catch { std.sys.IoError { .. } => false }
-            (sent && allow_ka, move leftover)
+            if sent && allow_ka { .KeepAlive(move leftover) } else { .ServedClose }
         }
     }
 }
@@ -218,7 +251,7 @@ pub fn serve_once(
             let _nb = try std.sys.Net.set_nonblocking(conn, true)
             let single_cfg = cfg
             single_cfg.max_keepalive_requests = 1u64
-            let _ = process_conn_request(conn, single_cfg, 0u64, std.bytes.Bytes.new(), handler)
+            let _ = process_conn_request(conn, single_cfg, 0u64, .ForceClose, std.bytes.Bytes.new(), handler)
             try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
             true
         }

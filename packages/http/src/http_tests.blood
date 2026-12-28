@@ -346,3 +346,178 @@ test "non-blocking Poll server: large 1MB POST crossing read-step boundary compl
         }
     }
 }
+
+test "red-team http parser: TRACE body, missing HTTP/1.1 Host, bare LF, whitespace line, fragment, dup CT, cookies, Connection tokens" {
+    // TRACE with body rejected as smuggling
+    assert parse_request("TRACE / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 2\r\n\r\nhi") is .Err(.Smuggling)
+
+    // HTTP/1.1 without Host rejected; HTTP/1.0 without Host permitted
+    assert parse_request("GET / HTTP/1.1\r\n\r\n") is .Err(.BadRequest)
+    let h10 = parse_request("GET / HTTP/1.0\r\n\r\n")
+    assert h10 is .Ok(r10) && !r10.keep_alive
+
+    // Bare LF without CR, leading/trailing space on request line, fragment in target
+    assert parse_request("GET / HTTP/1.1\nHost: 127.0.0.1:8080\r\n\r\n") is .Err(.HeaderInjection)
+    assert parse_request(" GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n") is .Err(.HeaderInjection)
+    assert parse_request("GET / HTTP/1.1 \r\nHost: 127.0.0.1:8080\r\n\r\n") is .Err(.HeaderInjection)
+    assert parse_request("GET /a#frag HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n") is .Err(.BadRequest)
+
+    // Duplicate Content-Type rejected
+    assert parse_request("POST / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}") is .Err(.BadRequest)
+
+    // Multiple Cookie headers merged with "; "
+    let multi_ck = parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nCookie: a=1\r\nCookie: b=2\r\n\r\n")
+    assert multi_ck is .Ok(rc) && get_cookie(rc, "a") == "1" && get_cookie(rc, "b") == "2"
+
+    // Exact Connection token parsing: "keep-alive, close" closes, "x-close" keeps alive
+    let conn_close = parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: keep-alive, close\r\n\r\n")
+    assert conn_close is .Ok(r_cl) && !r_cl.keep_alive
+    let conn_ext = parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: x-close\r\n\r\n")
+    assert conn_ext is .Ok(r_ex) && r_ex.keep_alive
+    let h10_ka = parse_request("GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+    assert h10_ka is .Ok(r_k10) && r_k10.keep_alive
+}
+
+test "red-team http response headers, SSE framing, and case-insensitive get_header" {
+    let base = json_response(200u16, "{\"ok\":true}")
+    // Forbidden framing/hop-by-hop headers rejected in with_header
+    for bad_hdr in ["Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "TE", "Upgrade", "Trailer", "Proxy-Connection"] {
+        assert with_header(base, bad_hdr, "1") is .Err(_)
+    }
+    // Non-tchar header names rejected
+    for bad_name in ["X(Foo)", "X[1]", "X/Y", "X@Z", ""] {
+        assert with_header(base, bad_name, "ok") is .Err(_)
+    }
+    // Manually pushed forbidden header stripped on wire encoding
+    let tampered = base.clone()
+    tampered.extra_headers.push(HttpHeader { name: "Transfer-Encoding", value: "chunked" })
+    tampered.extra_headers.push(HttpHeader { name: "X-Safe", value: "yes" })
+    let encoded = encode_response(tampered)
+    assert !encoded.contains("Transfer-Encoding")
+    assert encoded.contains("X-Safe: yes\r\n")
+
+    // SSE splits bare CR lines and strips NUL / control bytes
+    let sse = encode_sse_event("ev\x07name", "line1\rline2\r\nline3\x00end", "id\x1f1")
+    assert sse.contains("id: id1\n")
+    assert sse.contains("event: evname\n")
+    assert sse.contains("data: line1\ndata: line2\ndata: line3end\n\n")
+
+    // get_header matches mixed-case header names stored in req.headers
+    let req = HttpRequest { headers: [HttpHeader { name: "X-Custom-Token", value: "abc" }] }
+    assert get_header(req, "x-custom-token") == "abc"
+    assert get_header(req, "X-CUSTOM-TOKEN") == "abc"
+}
+
+test "red-team http security: Host/Origin/Referer/CSRF/SSRF boundaries and client wire/response guards" {
+    let cfg = ServerConfig { bind_host: "0.0.0.0", port: 8080u16 }
+    // Wildcard bind hosts rejected even when configured as bind_host
+    assert !is_allowed_host("0.0.0.0:8080", 8080u16, "0.0.0.0", "")
+    assert !is_allowed_host("[::]:8080", 8080u16, "[::]", "")
+    assert !is_allowed_host("::", 8080u16, "::", "")
+    // Leading-zero port, port 0, and forbidden authority bytes rejected
+    assert !is_allowed_host("127.0.0.1:08080", 8080u16, "127.0.0.1", "")
+    assert !is_allowed_host("127.0.0.1:0", 0u16, "127.0.0.1", "")
+    assert !is_allowed_host("127.0.0.1\\evil", 8080u16, "127.0.0.1", "")
+    assert !is_allowed_host("127.0.0.1?x=1", 8080u16, "127.0.0.1", "")
+
+    // Origin must not contain path; Referer may contain path; scheme default port enforced
+    let orig_path = HttpRequest { method: "POST", host: "127.0.0.1:8080", origin: "http://127.0.0.1:8080/evil" }
+    assert !is_trusted_origin_or_referer(orig_path, cfg)
+    let ref_ok = HttpRequest { method: "POST", host: "127.0.0.1:8080", referer: "http://127.0.0.1:8080/page?a=1" }
+    assert is_trusted_origin_or_referer(ref_ok, cfg)
+    let https_default_mismatch = HttpRequest { method: "POST", host: "127.0.0.1:8080", origin: "https://127.0.0.1" }
+    assert !is_trusted_origin_or_referer(https_default_mismatch, cfg)
+    let cfg80 = ServerConfig { bind_host: "127.0.0.1", port: 80u16 }
+    let http80_ok = HttpRequest { method: "POST", host: "127.0.0.1", origin: "http://127.0.0.1" }
+    assert is_trusted_origin_or_referer(http80_ok, cfg80)
+
+    // Sec-Fetch-Site strict allowlist (only same-origin or none) and non-standard mutating methods
+    let fs_bad = HttpRequest { method: "POST", host: "127.0.0.1:8080", fetch_site: "spoofed", origin: "http://127.0.0.1:8080" }
+    assert !is_trusted_origin_or_referer(fs_bad, cfg)
+    let fs_same_site = HttpRequest { method: "POST", host: "127.0.0.1:8080", fetch_site: "same-site", origin: "http://127.0.0.1:8080" }
+    assert !is_trusted_origin_or_referer(fs_same_site, cfg)
+    let fs_ok = HttpRequest { method: "MKCOL", host: "127.0.0.1:8080", fetch_site: "same-origin", origin: "http://127.0.0.1:8080" }
+    assert is_mutating_method("MKCOL") && is_trusted_origin_or_referer(fs_ok, cfg)
+
+    // SSRF blocks RFC 5737/2544/3068/6890 doc/bench/6to4 ranges, fragments, non-ASCII, and leading-zero ports
+    for blocked in [
+        "http://192.0.0.1/",
+        "http://192.0.2.1/",
+        "http://192.88.99.1/",
+        "http://198.18.0.1/",
+        "http://198.51.100.1/",
+        "http://203.0.113.1/",
+        "http://93.184.216.34:080/",
+        "http://93.184.216.34:0/",
+        "http://93.184.216.34/#frag",
+        "http://93.184.216.34/\u{00e9}",
+    ] {
+        assert validate_client_url(blocked, true) is .Err(_)
+    }
+    let q_only = validate_client_url("http://93.184.216.34?a=1", false)
+    assert q_only is .Ok(pu) && pu.path == "/?a=1"
+
+    // Client wire builder rejects injected path, host_header, and forbidden Host/framing headers
+    let good_url = validate_client_url("http://93.184.216.34/ok", false)
+    assert good_url is .Ok(_)
+    if good_url is .Ok(p_ok) {
+        let bad_path = p_ok.clone()
+        bad_path.path = "/ok\r\nX-Inject: 1"
+        assert build_client_get_wire(bad_path, ClientOptions {}) is .Err(_)
+        let bad_host = p_ok.clone()
+        bad_host.host_header = "evil.com\r\nX: 1"
+        assert build_client_get_wire(bad_host, ClientOptions {}) is .Err(_)
+        assert build_client_get_wire(p_ok, ClientOptions { headers: [HttpHeader { name: "Host", value: "evil.com" }] }) is .Err(_)
+        assert build_client_get_wire(p_ok, ClientOptions { headers: [HttpHeader { name: "Transfer-Encoding", value: "chunked" }] }) is .Err(_)
+    }
+
+    // parse_client_response validates HTTP/1.x version, 3-digit 100..=599 status, and rejects CTLs
+    assert parse_client_response("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok") is .Ok(cr) && cr.status == 200u16
+    assert parse_client_response("HTTP/2 200 OK\r\n\r\n") is .Err(_)
+    assert parse_client_response("HTTP/1.1 99 Low\r\n\r\n") is .Err(_)
+    assert parse_client_response("HTTP/1.1 600 High\r\n\r\n") is .Err(_)
+    assert parse_client_response("HTTP/1.1 200 OK\x00bad\r\n\r\n") is .Err(_)
+}
+
+test "red-team http Poll server: idle_conn_cap eviction and clean peer EOF without spurious 400" {
+    provide { std.sys.Host } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port, idle_conn_cap: 1u64, max_keepalive_requests: 5u64 }
+        let addr = std.sys.SocketAddr.V4 { ip: parse_bind_ipv4("127.0.0.1"), port: port }
+
+        // 1. Clean peer EOF on serve_once receives 0 bytes (no spurious 400 error!)
+        let eof_client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move eof_client)
+        std.sys.Net.shutdown_write(eof_client)?
+        assert serve_once(listener, cfg, test_demo_handler)
+        let eof_buf = std.bytes.Bytes.with_capacity(128u64)
+        loop {
+            let n = std.sys.Net.recv_upto(eof_client, mut eof_buf, 128u64)?
+            if n == 0u64 { break }
+        }
+        assert eof_buf.len() == 0u64
+
+        // 2. Poll server parks/evicts idle connections under idle_conn_cap=1 and forces Connection: close at max_requests
+        let idle1 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move idle1)
+        let idle2 = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move idle2)
+        let real_client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move real_client)
+        std.sys.Net.send(real_client, std.bytes.of_str("GET /ok?v=1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n").view_of())?
+        std.sys.Net.shutdown_write(real_client)?
+
+        let served = provide { std.sys.Poll.Live } { serve_loop(listener, cfg, 1u64, test_demo_handler) }
+        assert served == 1u64
+
+        // Final request at max_requests receives forced Connection: close
+        let ok_buf = std.bytes.Bytes.with_capacity(512u64)
+        loop {
+            let n = std.sys.Net.recv_upto(real_client, mut ok_buf, 512u64)?
+            if n == 0u64 { break }
+        }
+        let wire = std.text.from_utf8_lossy(ok_buf.view_of())
+        assert wire.starts_with("HTTP/1.1 200 OK\r\n") && wire.contains("Connection: close\r\n")
+    }
+}

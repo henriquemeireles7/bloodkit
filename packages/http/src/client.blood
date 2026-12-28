@@ -27,6 +27,24 @@ priv fn validate_client_method(method: str) -> Result<str, str> {
     .Ok(m)
 }
 
+priv fn is_valid_wire_path(path: str) -> bool {
+    let bs: [u8] = path
+    if bs.len == 0u64 || bs[0u64] != '/' { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == '#' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_forbidden_client_header(name: str) -> bool {
+    if is_forbidden_framing_header(name) { return true }
+    let bs: [u8] = name
+    bs.len == 4u64 && eq_ci_range(bs, 0u64, 4u64, "host")
+}
+
 pub fn build_client_request_wire(
     method: str,
     parsed: ParsedClientUrl,
@@ -34,6 +52,13 @@ pub fn build_client_request_wire(
     opts: ClientOptions,
 ) -> Result<str, str> {
     let clean_method = validate_client_method(method)?
+    if !is_valid_wire_path(parsed.path) {
+        return .Err("rejected invalid or CRLF-injected client request path")
+    }
+    let hb: [u8] = parsed.host_header
+    if hb.len == 0u64 || has_forbidden_authority_byte(hb, 0u64, hb.len) {
+        return .Err("rejected invalid or CRLF-injected client Host header")
+    }
     let out = std.bytes.Bytes.with_capacity(body.len() + 320u64)
     out.push_str(clean_method)
     out.push_byte(' ')
@@ -44,8 +69,7 @@ pub fn build_client_request_wire(
     if !header_list_has(opts.headers.view_of(), "accept-encoding") {
         out.push_str("Accept-Encoding: br, gzip, deflate\r\n")
     }
-    let has_cl = header_list_has(opts.headers.view_of(), "content-length")
-    if !has_cl && (!body.is_empty() || is_mutating_method(clean_method)) {
+    if !body.is_empty() || is_mutating_method(clean_method) {
         out.push_str("Content-Length: ")
         out.push_u64(body.len())
         out.push_str("\r\n")
@@ -53,6 +77,9 @@ pub fn build_client_request_wire(
     for h in opts.headers {
         if !is_valid_header_name(h.name) || !is_valid_header_value(h.value) {
             return .Err("rejected invalid or CRLF-injected client header")
+        }
+        if is_forbidden_client_header(h.name) {
+            return .Err("rejected forbidden Host or framing client header")
         }
         out.push_str(h.name)
         out.push_str(": ")
@@ -158,12 +185,17 @@ priv fn parse_response_headers_block(
 ) -> Result<(u16, str, Vec<HttpHeader>), str> {
     let line0_end = find_byte_range(bs, 0u64, sep, '\n')
     let (s0, e0) = trim_ws_range(bs, 0u64, line0_end)
-    if s0 >= e0 { return .Err("empty HTTP response") }
+    if s0 >= e0 || range_has_ctl(bs, s0, e0) { return .Err("empty or invalid HTTP response") }
     let sp1 = find_byte_range(bs, s0, e0, ' ')
     if sp1 >= e0 { return .Err("malformed status line") }
+    if !slice_eq_lit(bs, s0, sp1, "HTTP/1.1") && !slice_eq_lit(bs, s0, sp1, "HTTP/1.0") {
+        return .Err("unsupported HTTP response version")
+    }
     let (as_, ae) = trim_ws_range(bs, sp1 + 1u64, e0)
     let sp2 = find_byte_range(bs, as_, ae, ' ')
+    if sp2 - as_ != 3u64 { return .Err("invalid status code") }
     let .Some(code_u16) = parse_u16_range(bs, as_, sp2) else { return .Err("invalid status code") }
+    if code_u16 < 100u16 || code_u16 > 599u16 { return .Err("status code out of range") }
     let status_text = if sp2 < ae {
         let (ts, te) = trim_ws_range(bs, sp2 + 1u64, ae)
         head_str[ts..te].clone()

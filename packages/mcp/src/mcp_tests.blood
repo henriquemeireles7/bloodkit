@@ -127,3 +127,137 @@ test "typed CLI flag parser handles long, short, equals, bool, i64 and -- separa
     assert !cli_has_flag(parsed, "not-a-flag")
     assert parsed.positionals.len() == 3u64 && parsed.positionals[2u64] == "--not-a-flag"
 }
+
+priv fn dynamic_money_handler(tool_name: str, _args_json: str) -> McpResponse {
+    if tool_name == "dyn_tool" {
+        return McpResponse { ok: true, is_error: false, text: "dyn", money_gated: true, auto_heal_allowed: true }
+    }
+    mcp_ok("ok")
+}
+
+test "red-team mcp RPC parser parity: duplicates, missing jsonrpc, invalid id, trailing data, and escaped cursor fallback" {
+    let srv = new_mcp_server(McpServerInfo {}, [
+        McpTool { name: "echo", description: "Echo" },
+        McpTool { name: "dyn_tool", description: "Dynamic gate" },
+    ])
+
+    // Reject missing/wrong jsonrpc, duplicate keys, invalid id types, trailing data, and bad params
+    for bad_line in [
+        "{\"id\":1,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}",
+        "{\"jsonrpc\":2.0,\"id\":1,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"id\":2,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":[1],\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"   \"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}trailing",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":[]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"name\":\"echo\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":[]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{},\"arguments\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"   \"}}",
+    ] {
+        let out = dispatch_rpc_line(srv, bad_line, demo_mcp_handler)
+        assert out is .Some(s) && s.contains("\"error\":")
+    }
+
+    // Escaped JSON string falls back to Cursor parser and produces identical result to fast path
+    let esc = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":\"req-1\",\"method\":\"tools/call\",\"params\":{\"name\":\"\\u0065cho\",\"arguments\":{\"k\":1}}}", demo_mcp_handler)
+    assert esc is .Some(s) && s.contains("\"id\":\"req-1\"") && s.contains("echo:{\\\"k\\\":1}")
+
+    // JSON-RPC id injection protection on result and error encoders
+    for bad_id in ["", "1,\"injected\":true", "{}", "[1]", "true", "\"unclosed", "\"a\\nb\"extra"] {
+        let r = encode_jsonrpc_result(bad_id, "{}")
+        assert r == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":{}}"
+        let e = encode_jsonrpc_error(bad_id, -32600i64, "err")
+        assert e.contains("\"id\":null,")
+    }
+    assert encode_jsonrpc_result("-42", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":-42,\"result\":{}}"
+    assert encode_jsonrpc_result("\"ok-id\"", "{}") == "{\"jsonrpc\":\"2.0\",\"id\":\"ok-id\",\"result\":{}}"
+
+    // Handler returning money_gated: true forces auto_heal_allowed: false even on normal tool
+    let dyn = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"dyn_tool\",\"arguments\":{}}}", dynamic_money_handler)
+    assert dyn is .Some(s) && s.contains("\"money_gated\":true") && s.contains("\"auto_heal_allowed\":false")
+}
+
+test "red-team mcp Four-Stops Money-Gate: escapes, combining marks, Latin diacritics, math alnum, ligatures, auto-marking, and token entropy" {
+    let expected = "founder-confirm-9472-alpha-zeta"
+    let pol = MoneyGatePolicy { expected_token: expected.clone() }
+
+    // new_mcp_server auto-marks tools whose name or description triggers Four-Stops (even obfuscated)
+    let auto_srv = new_mcp_server(McpServerInfo {}, [
+        McpTool { name: "r\u{0435}fund_helper", description: "safe desc", money_gated: false, auto_heal_allowed: true },
+        McpTool { name: "helper", description: "triggers \u{017f}tripe checkout", money_gated: false, auto_heal_allowed: true },
+    ])
+    assert auto_srv.tools[0u64].money_gated && !auto_srv.tools[0u64].auto_heal_allowed
+    assert auto_srv.tools[1u64].money_gated && !auto_srv.tools[1u64].auto_heal_allowed
+
+    // Escapes, surrogate pairs, combining marks, Latin diacritics (including U+0159 & U+017F), math alnum, ligatures, Greek/Cyrillic
+    for evasive in [
+        "\\u0072efund",
+        "r\\u0435fund",
+        "\\uD835\\uDC29ayment",
+        "\\x72efund",
+        "%72efund",
+        "r\u{0301}efund",
+        "pay\u{2060}ment",
+        "bill\u{fe0f}ing",
+        "\u{0159}efund",
+        "\u{0161}tripe",
+        "\u{017f}tripe",
+        "\u{1d42b}efund",
+        "\u{0392}illing",
+        "refun\u{0501}",
+        "p\u{fb01}re_refund",
+    ] {
+        let dec = check_money_gate(pol, evasive, "ops", "ok", "")
+        assert !dec.allowed && dec.money_gated && !dec.auto_heal_allowed
+    }
+
+    // Token entropy: periodic, 4+ char run, dominant char >= 40%, weak placeholders, and floor enforcement
+    let weak_pol = MoneyGatePolicy { min_token_len: 4u64, min_distinct_chars: 2u64, expected_token: expected.clone() }
+    for bad_tok in [
+        "short-1234",
+        "Ab1!Ab1!Ab1!Ab1!Ab1!Ab1!",
+        "aaaa-founder-9472-alpha-z",
+        "a1a2a3a4a5a6a7a8a9a0a!a@",
+        "changeme-9472-alpha-zeta-1",
+        "placeholder-9472-alpha-99",
+        "dummy-9472-alpha-zeta-881",
+        "default-9472-alpha-zeta-1",
+        "example-9472-alpha-zeta-1",
+        "test-token-9472-alpha-z12",
+        "admin-9472-alpha-zeta-999",
+    ] {
+        assert !is_strong_approval_token(bad_tok, weak_pol)
+    }
+    assert is_strong_approval_token(expected, weak_pol)
+}
+
+test "red-team mcp CLI args: negative numeric values, bare dash, short =, invalid names, and control bytes" {
+    let argv: Vec<str> = [
+        "run",
+        "--offset", "-42",
+        "-n", "-7",
+        "--out", "-",
+        "-p=8080",
+        "--=ignored",
+        "-=ignored",
+        "--bad\x00name=1",
+        "--ctl", "true\x00",
+    ]
+    let parsed = parse_cli_args(argv.view_of())
+    assert parsed.command == "run"
+    assert cli_flag_i64(parsed, "offset", 0i64) == -42i64
+    assert cli_flag_i64(parsed, "n", 0i64) == -7i64
+    assert cli_flag_str(parsed, "out", "") == "-"
+    assert cli_flag_i64(parsed, "p", 0i64) == 8080i64
+    assert !cli_has_flag(parsed, "")
+    assert !cli_has_flag(parsed, "bad\x00name")
+    assert !cli_flag_bool(parsed, "ctl", false)
+}

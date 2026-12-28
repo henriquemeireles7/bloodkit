@@ -108,13 +108,13 @@ priv fn try_parse_head_incremental(
         let hdr_str = std.text.from_utf8_lossy(buf[0u64..pos])
         let head = parse_head_block(hdr_str, hdr_str.len(), max_body)
         if head.err is .Some(pe) { return .Err(parse_error_to_response(pe)) }
-        if (head.method == "GET" || head.method == "HEAD") && head.content_length > 0u64 {
-            return .Err(error_response(400u16, "Rejected body on GET/HEAD request"))
+        if (head.method == "GET" || head.method == "HEAD" || head.method == "TRACE") && head.content_length > 0u64 {
+            return .Err(error_response(400u16, "Rejected body on GET/HEAD/TRACE request"))
         }
         return .Ok(.Some((pos + 4u64, move head)))
     }
     scanned_to = buf.len
-    if buf.len > max_hdr {
+    if buf.len > sat_add_u64(max_hdr, 3u64) {
         return .Err(error_response(431u16, "Request headers too large"))
     }
     .Ok(.None)
@@ -263,7 +263,7 @@ priv fn dispatch_completed_request(
     tick_now: i64,
     handler: (HttpRequest) -> HttpResponse,
 ) -> (Option<ConnState>, bool) needs { std.sys.Net, std.sys.Poll } {
-    let body_end = c.hdr_end + c.head.content_length
+    let body_end = sat_add_u64(c.hdr_end, c.head.content_length)
     let body = if c.head.content_length > 0u64 {
         std.text.from_utf8_lossy(c.buf.view_range(c.hdr_end, body_end))
     } else {
@@ -277,7 +277,8 @@ priv fn dispatch_completed_request(
         .Some(denied) => denied
         .None => handler(req)
     }
-    let allow_ka = req.keep_alive && !res.is_sse && (c.served_on_conn + 1u64 < max_ka) && res.status < 400u16
+    let force_close = max_requests > 0u64 && served + 1u64 >= max_requests
+    let allow_ka = !force_close && req.keep_alive && !res.is_sse && (c.served_on_conn + 1u64 < max_ka) && res.status < 400u16
     res.keep_alive = allow_ka
     served += 1u64
     c.served_on_conn += 1u64
@@ -380,7 +381,7 @@ priv fn step_conn_read(
 ) -> Option<ConnState> needs { std.sys.Net, std.sys.Poll } {
     let max_hdr = cfg_max_hdr(cfg)
     let max_body = cfg_max_body(cfg)
-    let max_total = max_hdr + 4u64 + max_body
+    let max_total = sat_add_u64(sat_add_u64(max_hdr, 4u64), max_body)
     let read_budget = cfg_read_budget_ms(cfg)
     let steps: u64 = 0u64
     loop {
@@ -391,7 +392,7 @@ priv fn step_conn_read(
                 .Ok(.None) => ()
             }
         }
-        if c.have_head && c.buf.len() >= c.hdr_end + c.head.content_length {
+        if c.have_head && c.buf.len() >= sat_add_u64(c.hdr_end, c.head.content_length) {
             let (next_c, can_continue) = dispatch_completed_request(mut p, cfg, move c, start_registered, mut served, max_requests, tick_now, handler)
             let .Some(kept) = move next_c else { return .None }
             c = move kept
@@ -520,8 +521,9 @@ priv fn sweep_conns(
     }
 }
 
-priv fn close_all_conns(conns: [ConnState]) needs { std.sys.Net } {
+priv fn close_all_conns(mut p: std.sys.Poller, conns: [ConnState]) needs { std.sys.Net, std.sys.Poll } {
     for item in conns {
+        try { std.sys.Poll.deregister(mut p, item.raw)? } catch { std.sys.IoError { .. } => () }
         std.sys.Net.close_quiet(std.os.from_raw(item.raw))
     }
 }
@@ -652,11 +654,14 @@ priv fn serve_poll_loop_inner(
         if max_requests > 0u64 && served >= max_requests && !has_pending_writes(conns.view_of()) { break }
         let active = has_active_deadlines(conns.view_of())
         let wait_ns = if active { compute_poll_wait_ns(conns.view_of(), now_ms(), idle_ms) } else { default_wait_ns }
-        let _n = try { std.sys.Poll.wait(mut p, mut evs, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
+        evs.clear()
+        let n_evs = try { std.sys.Poll.wait(mut p, mut evs, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
         let tick_now = now_ms()
-        let (alive, next_served) = dispatch_poll_events(mut p, mut conns, listener, cfg, evs.view_of(), mut served, max_requests, tick_now, handler)
-        served = next_served
-        if !alive { break }
+        if n_evs > 0u64 {
+            let (alive, next_served) = dispatch_poll_events(mut p, mut conns, listener, cfg, evs.view_of(), mut served, max_requests, tick_now, handler)
+            served = next_served
+            if !alive { break }
+        }
         if !conns.is_empty() {
             if has_active_deadlines(conns.view_of()) || conns.len() > cap || tick_now - last_sweep_ms >= 250i64 {
                 last_sweep_ms = tick_now
@@ -664,6 +669,6 @@ priv fn serve_poll_loop_inner(
             }
         }
     }
-    close_all_conns(conns.view_of())
+    close_all_conns(mut p, conns.view_of())
     served
 }

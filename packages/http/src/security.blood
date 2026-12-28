@@ -66,6 +66,11 @@ priv fn parse_u16_range(bs: [u8], s: u64, e: u64) -> Option<u16> {
     if acc <= 65535u64 { .Some(acc.to_u16()) } else { .None }
 }
 
+priv fn parse_port_strict_range(bs: [u8], s: u64, e: u64) -> Option<u16> {
+    if s >= e || bs[s] == '0' { return .None }
+    parse_u16_range(bs, s, e)
+}
+
 priv fn bearer_matches(auth_header: str, expected: str) -> bool {
     if expected.is_empty() { return false }
     let ab: [u8] = auth_header
@@ -85,13 +90,13 @@ priv fn host_matches_name_or_port(
     has_port: bool,
     parsed_port: u16,
     port: u16,
-    require_port_unless_80: bool,
+    required_default_port: u16,
     allowed_bs: [u8],
     as_: u64,
     ae: u64,
 ) -> bool {
     if !has_port {
-        if require_port_unless_80 && port != 80u16 { return false }
+        if required_default_port != 0u16 && port != required_default_port { return false }
         return eq_ci_slices(bs, s, e, allowed_bs, as_, ae)
     }
     if parsed_port != port { return false }
@@ -106,13 +111,17 @@ priv fn split_authority_host_port(bs: [u8], s: u64, e: u64) -> Option<(u64, bool
         let after = close + 1u64
         if after == e { return .Some((e, false, 0u16)) }
         if bs[after] != ':' { return .None }
-        let .Some(p) = parse_u16_range(bs, after + 1u64, e) else { return .None }
+        let .Some(p) = parse_port_strict_range(bs, after + 1u64, e) else { return .None }
         return .Some((after, true, p))
     }
     let colon = find_byte_range(bs, s, e, ':')
     if colon >= e { return .Some((e, false, 0u16)) }
-    let .Some(p) = parse_u16_range(bs, colon + 1u64, e) else { return .None }
+    let .Some(p) = parse_port_strict_range(bs, colon + 1u64, e) else { return .None }
     .Some((colon, true, p))
+}
+
+priv fn is_wildcard_bind_host(bh: [u8], s: u64, e: u64) -> bool {
+    eq_ci_range(bh, s, e, "0.0.0.0") || eq_ci_range(bh, s, e, "::") || eq_ci_range(bh, s, e, "[::]")
 }
 
 priv fn authority_matches_allowed_bytes(
@@ -122,25 +131,25 @@ priv fn authority_matches_allowed_bytes(
     port: u16,
     bind_host: str,
     extra_hosts_csv: str,
-    require_port_unless_80: bool,
+    required_default_port: u16,
 ) -> bool {
     let .Some((host_end, has_port, parsed_port)) = split_authority_host_port(bs, s, e) else { return false }
     let h1: [u8] = "127.0.0.1"
-    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, h1, 0u64, h1.len) {
+    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, required_default_port, h1, 0u64, h1.len) {
         return true
     }
     let h2: [u8] = "localhost"
-    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, h2, 0u64, h2.len) {
+    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, required_default_port, h2, 0u64, h2.len) {
         return true
     }
     let h3: [u8] = "[::1]"
-    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, h3, 0u64, h3.len) {
+    if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, required_default_port, h3, 0u64, h3.len) {
         return true
     }
     let bh: [u8] = bind_host
     let (bs_, be) = trim_ws_range(bh, 0u64, bh.len)
-    if bs_ < be && !eq_ci_range(bh, bs_, be, "0.0.0.0") {
-        if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, bh, bs_, be) {
+    if bs_ < be && !is_wildcard_bind_host(bh, bs_, be) {
+        if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, required_default_port, bh, bs_, be) {
             return true
         }
     }
@@ -151,7 +160,7 @@ priv fn authority_matches_allowed_bytes(
         let comma = find_byte_range(ex, pos, ex.len, ',')
         let (is_, ie) = trim_ws_range(ex, pos, comma)
         if is_ < ie {
-            if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, require_port_unless_80, ex, is_, ie) {
+            if host_matches_name_or_port(bs, s, e, host_end, has_port, parsed_port, port, required_default_port, ex, is_, ie) {
                 return true
             }
         }
@@ -160,47 +169,64 @@ priv fn authority_matches_allowed_bytes(
     false
 }
 
+priv fn has_forbidden_authority_byte(bs: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == '@' || b == '/' || b == '\\' || b == '?' || b == '#' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// DNS-rebinding guard: rejects any Host header not matching loopback / configured hosts.
 pub fn is_allowed_host(host_header: str, port: u16, bind_host: str, extra_hosts_csv: str) -> bool {
     let bs: [u8] = host_header
     let (s, e) = trim_ws_range(bs, 0u64, bs.len)
-    if s >= e { return false }
-    let i = s
-    while i < e {
-        let b = bs[i]
-        if b == '\r' || b == '\n' || b == 0u8 || b == '@' || b == '/' { return false }
-        i += 1u64
-    }
-    authority_matches_allowed_bytes(bs, s, e, port, bind_host, extra_hosts_csv, false)
+    if s >= e || has_forbidden_authority_byte(bs, s, e) { return false }
+    authority_matches_allowed_bytes(bs, s, e, port, bind_host, extra_hosts_csv, 0u16)
 }
 
-priv fn origin_authority_matches(origin_or_ref: str, cfg: ServerConfig) -> bool {
-    let bs: [u8] = origin_or_ref
-    let (s, e) = trim_ws_range(bs, 0u64, bs.len)
-    if s >= e { return false }
-    let i = s
-    while i < e {
+priv fn find_authority_end(bs: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
         let b = bs[i]
-        if b == '\r' || b == '\n' || b == 0u8 { return false }
+        if b == '/' || b == '?' || b == '#' { return i }
         i += 1u64
     }
-    let rest_s = if e - s >= 7u64 && eq_ci_range(bs, s, s + 7u64, "http://") {
-        s + 7u64
+    end
+}
+
+priv enum AuthoritySource {
+    OriginExact,
+    RefererUrl,
+}
+
+priv fn origin_authority_matches(origin_or_ref: str, cfg: ServerConfig, source: AuthoritySource) -> bool {
+    let bs: [u8] = origin_or_ref
+    let (s, e) = trim_ws_range(bs, 0u64, bs.len)
+    if s >= e || bytes_have_crlf_or_nul(bs) { return false }
+    let (rest_s, scheme_port) = if e - s >= 7u64 && eq_ci_range(bs, s, s + 7u64, "http://") {
+        (s + 7u64, 80u16)
     } else if e - s >= 8u64 && eq_ci_range(bs, s, s + 8u64, "https://") {
-        s + 8u64
+        (s + 8u64, 443u16)
     } else {
         return false
     }
     if rest_s >= e { return false }
-    let slash = find_byte_range(bs, rest_s, e, '/')
-    let (as_, ae) = trim_ws_range(bs, rest_s, slash)
-    if as_ >= ae || find_byte_range(bs, as_, ae, '@') < ae { return false }
-    authority_matches_allowed_bytes(bs, as_, ae, cfg.port, cfg.bind_host, cfg.extra_hosts, true)
+    let auth_end = match source {
+        .RefererUrl => find_authority_end(bs, rest_s, e)
+        .OriginExact => e
+    }
+    if auth_end <= rest_s || has_forbidden_authority_byte(bs, rest_s, auth_end) { return false }
+    authority_matches_allowed_bytes(bs, rest_s, auth_end, cfg.port, cfg.bind_host, cfg.extra_hosts, scheme_port)
 }
 
 @inline
 pub fn is_mutating_method(method: str) -> bool {
-    method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+    method != "GET" && method != "HEAD" && method != "OPTIONS"
 }
 
 /// CSRF guard for mutating HTTP verbs using Bearer token, Sec-Fetch-Site, Origin & Referer.
@@ -214,15 +240,15 @@ pub fn is_trusted_origin_or_referer(req: HttpRequest, cfg: ServerConfig) -> bool
     if !req.fetch_site.is_empty() {
         let fb: [u8] = req.fetch_site
         let (fs, fe) = trim_ws_range(fb, 0u64, fb.len)
-        if eq_ci_range(fb, fs, fe, "cross-site") || eq_ci_range(fb, fs, fe, "same-site") {
+        if !eq_ci_range(fb, fs, fe, "same-origin") && !eq_ci_range(fb, fs, fe, "none") {
             return false
         }
     }
     if !req.origin.is_empty() {
-        return origin_authority_matches(req.origin, cfg)
+        return origin_authority_matches(req.origin, cfg, .OriginExact)
     }
     if !req.referer.is_empty() {
-        return origin_authority_matches(req.referer, cfg)
+        return origin_authority_matches(req.referer, cfg, .RefererUrl)
     }
     if is_mutating_method(req.method) && cfg.require_origin_for_mutations {
         return false
@@ -350,17 +376,25 @@ pub fn is_ipv4_loopback(ip: std.sys.Ipv4Addr) -> bool {
     ((ip.addr >> 24u32) & 0xffu32) == 127u32
 }
 
+priv fn is_ipv4_special_doc_or_bench(a: u32, b: u32, c: u32) -> bool {
+    if a == 192u32 && b == 0u32 && (c == 0u32 || c == 2u32) { return true }
+    if a == 192u32 && b == 88u32 && c == 99u32 { return true }
+    if a == 198u32 && (b == 18u32 || b == 19u32) { return true }
+    if a == 198u32 && b == 51u32 && c == 100u32 { return true }
+    a == 203u32 && b == 0u32 && c == 113u32
+}
+
 @inline
 pub fn is_ipv4_private_or_reserved(ip: std.sys.Ipv4Addr) -> bool {
     let a = (ip.addr >> 24u32) & 0xffu32
     let b = (ip.addr >> 16u32) & 0xffu32
-    if a == 0u32 || a == 10u32 || a == 127u32 { return true }
+    let c = (ip.addr >> 8u32) & 0xffu32
+    if a == 0u32 || a == 10u32 || a == 127u32 || a >= 224u32 { return true }
     if a == 169u32 && b == 254u32 { return true }
     if a == 172u32 && b >= 16u32 && b <= 31u32 { return true }
     if a == 192u32 && b == 168u32 { return true }
     if a == 100u32 && b >= 64u32 && b <= 127u32 { return true }
-    if a >= 224u32 { return true }
-    false
+    is_ipv4_special_doc_or_bench(a, b, c)
 }
 
 priv fn ends_ci_range(bs: [u8], s: u64, e: u64, suffix_lower: str) -> bool {
@@ -441,7 +475,8 @@ priv fn parse_url_scheme_and_bounds(url: str) -> Result<(str, u16, u64, u64), st
     let i: u64 = 0u64
     while i < n {
         let b = bs[i]
-        if b <= 32u8 || b == '\\' { return .Err("URL contains whitespace, backslash, NUL, or CRLF") }
+        if b <= 32u8 || b >= 127u8 || b == '\\' { return .Err("URL contains whitespace, control byte, backslash, NUL, or CRLF") }
+        if b == '#' { return .Err("URL fragment '#' is not allowed in client requests") }
         i += 1u64
     }
     let (scheme, default_port, auth_s) = if slice_eq_lit(bs, 0u64, 7u64, "http://") {
@@ -451,11 +486,8 @@ priv fn parse_url_scheme_and_bounds(url: str) -> Result<(str, u16, u64, u64), st
     } else {
         return .Err("only http:// or https:// URLs are allowed")
     }
-    let slash_pos = find_byte_range(bs, auth_s, n, '/')
-    if slash_pos < n && find_byte_range(bs, slash_pos, n, '#') < n {
-        return .Err("invalid request path in URL")
-    }
-    .Ok((scheme, default_port, auth_s, slash_pos))
+    let auth_end = find_authority_end(bs, auth_s, n)
+    .Ok((scheme, default_port, auth_s, auth_end))
 }
 
 priv fn finish_parsed_client_url(
@@ -463,14 +495,20 @@ priv fn finish_parsed_client_url(
     bs: [u8],
     scheme: str,
     default_port: u16,
-    slash_pos: u64,
+    auth_end: u64,
     hs: u64,
     he: u64,
     port: u16,
     ip: std.sys.Ipv4Addr,
 ) -> ParsedClientUrl {
     let host_lower = lower_slice_to_str(bs, hs, he)
-    let path = if slash_pos < bs.len { url[slash_pos..bs.len].clone() } else { "/" }
+    let path = if auth_end >= bs.len {
+        "/"
+    } else if bs[auth_end] == '?' {
+        "/${url[auth_end..bs.len]}"
+    } else {
+        url[auth_end..bs.len].clone()
+    }
     let host_header = format_host_header(host_lower, port, default_port)
     ParsedClientUrl {
         scheme: scheme.clone(),
@@ -590,8 +628,7 @@ priv fn parse_url_authority_bytes(bs: [u8], s: u64, e: u64, default_port: u16) -
     if colon == s || colon + 1u64 >= e {
         return .Err("invalid host:port in URL")
     }
-    let .Some(p) = parse_u16_range(bs, colon + 1u64, e) else { return .Err("invalid port number") }
-    if p == 0u16 { return .Err("port out of range") }
+    let .Some(p) = parse_port_strict_range(bs, colon + 1u64, e) else { return .Err("invalid port number") }
     .Ok((s, colon, p))
 }
 
