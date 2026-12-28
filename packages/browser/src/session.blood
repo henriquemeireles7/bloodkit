@@ -4,6 +4,16 @@ namespace bloodkit.browser
 // Phase 1A: Live CDP Session Driver over Real Loopback RFC 6455 WebSocket
 // ---------------------------------------------------------------------------
 
+/// How a launched browser reaches the network.
+/// `.Fenced` (default): the browser has no network path of its own; every request is
+/// served by `bloodkit.http`'s fenced client (DNS answer + redirect hop checks).
+/// `.Direct`: the browser connects itself; only the first URL is checked. Trusted pages only.
+@derive(Copy, Eq, Show)
+pub enum BrowserNetwork {
+    Fenced,
+    Direct,
+}
+
 @derive(Eq, Show)
 pub struct BrowserLaunchOpts {
     pub binary_path: str = ""
@@ -14,6 +24,7 @@ pub struct BrowserLaunchOpts {
     pub no_sandbox: bool = true
     pub allow_loopback: bool = false
     pub timeout_ms: i64 = 15_000i64
+    pub network: BrowserNetwork = .Fenced
 }
 
 pub linear struct CdpSession {
@@ -32,6 +43,9 @@ pub linear struct CdpSession {
     priv owns_profile_dir: bool
     pub is_blood_browser: bool
     pub alive: bool
+    pub network: BrowserNetwork
+    priv paused: Vec<str>
+    pub fence: FenceStats
 }
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } {
@@ -294,12 +308,13 @@ priv fn ws_read_text_message(
     ""
 }
 
-priv fn cdp_send_and_wait(
+/// Sends one CDP command without waiting for its reply; returns the command id.
+priv fn cdp_send_only(
     mut sess: CdpSession,
     session_id: str,
     method: str,
     params_json: str,
-) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
     if !sess.alive {
         fail browser_err("session_closed", "CDP session is no longer alive")
     }
@@ -308,14 +323,48 @@ priv fn cdp_send_and_wait(
     let cmd = cdp_build_session_command(id, session_id, method, params_json)
     let cmd_bs: [u8] = cmd
     let framed = ws_encode_client_frame(cmd_bs)?
+    send_all_fd(sess.ws_fd, framed.view_of(), now_ms() + sess.timeout_ms)?
+    id
+}
+
+priv fn cdp_message_id(txt: str) -> Option<u64> {
+    try {
+        let c = std.json.Cursor.new(txt)
+        c.opt_u64("id")?
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Reads the next CDP message (reply or event) before `deadline_ms`.
+priv fn cdp_read_message(
+    mut sess: CdpSession,
+    deadline_ms: i64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    ws_read_text_message(mut sess, deadline_ms)?
+}
+
+/// In `.Fenced` mode, keeps paused-request events seen while waiting for a reply,
+/// so the fence can serve them; every other event is dropped.
+priv fn keep_paused_event(mut sess: CdpSession, txt: str) {
+    if sess.network is .Fenced && sess.paused.len() < 512u64 && txt.contains("\"Fetch.requestPaused\"") {
+        sess.paused.push(txt.clone())
+    }
+}
+
+priv fn cdp_send_and_wait(
+    mut sess: CdpSession,
+    session_id: str,
+    method: str,
+    params_json: str,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let id = cdp_send_only(mut sess, session_id, method, params_json)?
     let deadline = now_ms() + sess.timeout_ms
-    send_all_fd(sess.ws_fd, framed.view_of(), deadline)?
     loop {
         let txt = ws_read_text_message(mut sess, deadline)?
-        let parsed_id = try {
-            let c = std.json.Cursor.new(txt)
-            c.opt_u64("id")?
-        } catch { std.json.Bad { .. } => .None }
+        let parsed_id = cdp_message_id(txt)
+        if parsed_id is .None {
+            keep_paused_event(mut sess, txt)
+            continue
+        }
         if parsed_id is .Some(rid) && rid == id {
             let err_msg = try {
                 let c = std.json.Cursor.new(txt)
@@ -371,8 +420,13 @@ priv fn attach_fresh_page_target(
             "{\"targetId\":\"${json_escape_str(prev_tid)}\"}",
         )
     }
+    sess.paused.clear()
     let _p = try cdp_send_and_wait(mut sess, sess.session_id, "Page.enable", "{}")
     let _r = try cdp_send_and_wait(mut sess, sess.session_id, "Runtime.enable", "{}")
+    if sess.network is .Fenced {
+        // Fail closed: a fenced page that cannot intercept requests is never used.
+        let _f = cdp_send_and_wait(mut sess, sess.session_id, "Fetch.enable", FENCE_FETCH_PATTERNS)?
+    }
 }
 
 /// Launches a local Chromium (or `blood-browser`) process, connects over loopback WebSocket CDP,
@@ -384,6 +438,9 @@ pub fn CdpSession.connect(
     let (prof_dir, owns_dir) = prepare_profile_dir(opts)?
     let timeout_ms = if opts.timeout_ms <= 0i64 { 15_000i64 } else { opts.timeout_ms }
     let args = browser_launch_args(bin, prof_dir, opts.headless, opts.no_sandbox, opts.allow_loopback)
+    if opts.network is .Fenced {
+        for a in fenced_network_chromium_args() { args.push(a.clone()) }
+    }
     let cmd = std.sys.Command {
         program: bin.clone(),
         args: args,
@@ -432,6 +489,9 @@ pub fn CdpSession.connect(
         owns_profile_dir: owns_dir,
         is_blood_browser: is_blood_browser_binary(bin),
         alive: true,
+        network: opts.network,
+        paused: [],
+        fence: FenceStats {},
     }
     let att = try attach_fresh_page_target(mut sess)
     if att is .Err(e) {
@@ -498,12 +558,17 @@ pub fn CdpSession.eval_str(
 }
 
 /// Navigates to `url` after enforcing `is_safe_navigation_url`, then waits for `document.readyState === 'complete'`.
+/// In `.Fenced` mode every request (each redirect hop, subresource and later navigation) is
+/// served by the fenced HTTP client, and the final URL is re-checked.
 pub fn CdpSession.goto(
     mut sess: CdpSession,
     url: str,
-) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
     if !is_safe_navigation_url(url, sess.allow_loopback) {
         fail browser_err("ssrf_blocked", "navigation URL blocked by SSRF guard: ${url}")
+    }
+    if sess.network is .Fenced {
+        return goto_fenced(mut sess, url)?
     }
     let nav_res = sess.cdp_call("Page.navigate", "{\"url\":\"${json_escape_str(url)}\"}")?
     let err_txt = extract_json_str(nav_res, "errorText")

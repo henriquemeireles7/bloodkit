@@ -1,0 +1,123 @@
+namespace bloodkit.browser
+
+// cl-1e31: live Chromium in `.Fenced` mode must refuse unsafe redirect hops and DNS answers,
+// still render scripts and late XHR, and never open a connection of its own.
+
+priv fn fence_fixture_body(path: str, port: u16, probe_port: u16) -> (u16, str, str) {
+    let html = "text/html; charset=utf-8"
+    if path == "/app" {
+        return (200u16, html, "<!doctype html><html><head><title>shell</title></head><body><div id=\"out\">shell</div><script src=\"/app.js\"></script></body></html>")
+    }
+    if path == "/app.js" {
+        return (200u16, "application/javascript", "document.getElementById('out').textContent='hydrated-by-script';window.addEventListener('load',function(){fetch('/data.json').then(function(r){return r.json()}).then(function(j){document.title=j.t})});")
+    }
+    if path == "/data.json" { return (200u16, "application/json", "{\"t\":\"late-xhr-ok\"}") }
+    if path == "/secret" { return (200u16, html, "<html><body>TOPSECRET-INTERNAL</body></html>") }
+    if path == "/redir-mapped" { return (302u16, "http://[::ffff:127.0.0.1]:${port}/secret", "") }
+    // Chromium canonicalises 0x0a000005 to 10.0.0.5 (private), which loopback allowance does not cover.
+    if path == "/redir-hex" { return (302u16, "http://0x0a000005:${port}/secret", "") }
+    if path == "/redir-rebind" { return (302u16, "http://rebind.example.org:${port}/secret", "") }
+    if path == "/probe" {
+        return (200u16, html, "<!doctype html><html><body><img src=\"http://127.0.0.1:${probe_port}/img.png\"><script>try{new WebSocket('ws://127.0.0.1:${probe_port}/ws')}catch(e){}</script>probe</body></html>")
+    }
+    (404u16, "text/plain", "not found")
+}
+
+priv fn request_path(req_txt: str) -> str {
+    if !req_txt.starts_with("GET ") { return "" }
+    let rest = req_txt[4u64..req_txt.len()]
+    let end = rest.find(" ") ?? rest.len()
+    rest[0u64..end].clone()
+}
+
+priv fn serve_fence_fixture(listener: std.os.Fd, port: u16, probe_port: u16) needs { std.sys.Net } {
+    loop {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let path = request_path(std.text.from_utf8_lossy(req_buf.view_of()))
+        let (status, ctype_or_loc, body) = fence_fixture_body(path, port, probe_port)
+        let head = if status == 302u16 {
+            "HTTP/1.1 302 Found\r\nLocation: ${ctype_or_loc}\r\nContent-Length: 0\r\n"
+        } else {
+            "HTTP/1.1 ${status} OK\r\nContent-Type: ${ctype_or_loc}\r\nContent-Length: ${body.len()}\r\n"
+        }
+        let resp = "${head}Connection: close\r\n\r\n${body}"
+        let resp_bs: [u8] = resp
+        let _ = try std.sys.Net.send(conn, resp_bs)
+        std.sys.Net.close_quiet(move conn)
+        if path == "/shutdown" { break }
+    }
+}
+
+test "cl-1e31: fenced Chromium refuses unsafe redirect hops and DNS answers, renders scripts + late XHR, opens no own connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if discover_browser() is .None {
+            std.sys.Stdio.eprintln("[cdp-fence] skipped: no local Chromium binary installed on this host")
+            return
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move probe)
+        let probe_port = std.sys.Net.local_port(probe)?
+        let _nb = std.sys.Net.set_nonblocking(probe, true)?
+        let base = "http://127.0.0.1:${port}"
+        let td = std.r#test.TempDir.with_prefix("bk-cdp-fence-")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        scope {
+            let srv = fork { serve_fence_fixture(listener, port, probe_port) }
+            let run_res: Option<bool> = try {
+                provide { std.sys.Dns.Memory } {
+                    std.sys.DnsTable.set("rebind.example.org", ["10.0.0.5"])
+                    let opts = BrowserLaunchOpts {
+                        profile_base_dir: td.path(),
+                        profile_name: "fence",
+                        allow_loopback: true,
+                        timeout_ms: 15_000i64,
+                    }
+                    assert opts.network is .Fenced
+                    let sess = CdpSession.connect(opts)?
+                    defer CdpSession.close(move sess)
+
+                    // 1. Clean page: external script runs and the post-load XHR lands.
+                    let landed = sess.goto("${base}/app")?
+                    assert landed == "${base}/app"
+                    assert sess.eval_str("document.getElementById('out').textContent")? == "hydrated-by-script"
+                    assert sess.eval_str("document.title")? == "late-xhr-ok"
+                    assert sess.fence.fetched >= 3u64
+
+                    // 2. Redirect hops to disguised loopback and to a host whose DNS answer is private.
+                    for hop in ["/redir-mapped", "/redir-hex", "/redir-rebind"] {
+                        let r = try sess.goto("${base}${hop}")
+                        assert r is .Err(BrowserError { code: "ssrf_blocked", .. })
+                        assert !sess.eval_str("document.documentElement.outerHTML")?.contains("TOPSECRET")
+                    }
+                    assert sess.fence.blocked >= 3u64
+
+                    // 3. Requests Chromium would make itself (WebSocket, image) never reach the network.
+                    let _ = sess.goto("${base}/probe")?
+                    std.time.sleep(std.time.millis(300i64))
+                    let leaked = match move try std.sys.Net.accept(probe) {
+                        .Ok(c) => {
+                            std.sys.Net.close_quiet(move c)
+                            true
+                        }
+                        .Err(_) => false
+                    }
+                    assert !leaked
+                    std.sys.Stdio.eprintln("[cdp-fence] fetched=${sess.fence.fetched} blocked=${sess.fence.blocked}")
+                }
+                true
+            }
+            signal_http_shutdown(port)
+            let _ = std.tasks.Task.join(move srv)
+            assert run_res is .Some(true)
+        }
+    }
+}

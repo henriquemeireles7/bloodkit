@@ -72,7 +72,7 @@ pub fn BrowserPool.capture_png(
     width: u32,
     height: u32,
     full_page: bool,
-) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
     if !is_safe_navigation_url(url, pool.opts.allow_loopback) {
         fail browser_err("ssrf_blocked", "navigation URL blocked by SSRF guard: ${url}")
     }
@@ -96,7 +96,7 @@ pub fn BrowserPool.eval_on_url(
     mut pool: BrowserPool,
     url: str,
     expr: str,
-) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
     if !is_safe_navigation_url(url, pool.opts.allow_loopback) {
         fail browser_err("ssrf_blocked", "navigation URL blocked by SSRF guard: ${url}")
     }
@@ -120,7 +120,7 @@ pub fn BrowserPool.aria_on_url(
     mut pool: BrowserPool,
     url: str,
     interactive_only: bool,
-) -> AriaTreeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+) -> AriaTreeResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
     if !is_safe_navigation_url(url, pool.opts.allow_loopback) {
         fail browser_err("ssrf_blocked", "navigation URL blocked by SSRF guard: ${url}")
     }

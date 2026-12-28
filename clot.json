@@ -100,7 +100,7 @@
         "packages/extract/"
       ],
       "timeout_s": 600,
-      "min_tests": 65
+      "min_tests": 66
     },
     {
       "id": "test-crawl",
@@ -148,7 +148,7 @@
         "bandage",
         "clot-check"
       ],
-      "min_tests": 147
+      "min_tests": 150
     }
   ],
   "merge_queue": {

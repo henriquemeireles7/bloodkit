@@ -1,0 +1,255 @@
+namespace bloodkit.browser
+
+// cl-1e31: fenced Chromium network. In `.Fenced` mode Chromium has no network path of its
+// own (unresolvable proxy, every host NOTFOUND). Each request pauses in the CDP Fetch domain
+// and is served by `bloodkit.http.http_request_safe`, which re-checks the URL and every DNS
+// answer. Redirects are handed back to Chromium one hop at a time, so each hop is fenced too.
+
+pub const FENCE_FETCH_PATTERNS: str = "{\"patterns\":[{\"urlPattern\":\"*\",\"requestStage\":\"Request\"}]}"
+const FENCE_MAX_FETCHES_PER_NAV: u64 = 128u64
+const FENCE_MAX_BODY_BYTES: u64 = 8_388_608u64
+const FENCE_FETCH_TIMEOUT_MS: i64 = 5_000i64
+
+/// Per-session fence counters (tests and telemetry).
+@derive(Eq, Show)
+pub struct FenceStats {
+    pub fetched: u64 = 0u64
+    pub blocked: u64 = 0u64
+    pub last_block: str = ""
+}
+
+/// Chromium flags that remove its own network path: every connection is sent to a proxy
+/// that cannot resolve, loopback included. Fetch-fulfilled requests never touch it.
+pub fn fenced_network_chromium_args() -> Vec<str> {
+    [
+        "--proxy-server=http://bk-fenced-blackhole.invalid:9",
+        "--proxy-bypass-list=<-loopback>",
+        "--host-resolver-rules=MAP * ~NOTFOUND",
+        "--dns-prefetch-disable",
+    ]
+}
+
+priv struct PausedRequest {
+    request_id: str = ""
+    url: str = ""
+    method: str = ""
+    resource_type: str = ""
+}
+
+priv fn parse_paused_event(txt: str) -> Option<PausedRequest> {
+    try {
+        let c = std.json.Cursor.new(txt)
+        let p = c.field("params")?
+        let r = p.field("request")?
+        .Some(PausedRequest {
+            request_id: p.str_or("requestId", "")?,
+            url: r.str_or("url", "")?,
+            method: r.str_or("method", "")?,
+            resource_type: p.str_or("resourceType", "")?,
+        })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Text resources the fence fetches. Binary types (images, fonts, media) are refused:
+/// the fenced client decodes bodies as UTF-8 text.
+priv fn is_fenced_text_resource(rt: str) -> bool {
+    rt == "Document" || rt == "Script" || rt == "Stylesheet" || rt == "XHR" || rt == "Fetch" || rt == "Manifest" || rt == "TextTrack"
+}
+
+priv fn is_text_mime(mime: str) -> bool {
+    mime.starts_with("text/") || mime.contains("javascript") || mime.contains("json") || mime.contains("xml")
+}
+
+/// The body was decoded to UTF-8, so text types are re-labelled `charset=utf-8`.
+priv fn fenced_content_type(raw: str) -> str {
+    let cut = raw.find(";") ?? raw.len()
+    let mime = std.text.ascii_lower_str(raw[0u64..cut].trim())
+    if is_text_mime(mime) { "${mime}; charset=utf-8" } else { raw.trim() }
+}
+
+priv fn push_header_json(mut out: std.bytes.Bytes, name: str, value: str) {
+    if out.len() > 1u64 { out.push_byte(',') }
+    out.push_str("{\"name\":\"${json_escape_str(name)}\",\"value\":\"${json_escape_str(value)}\"}")
+}
+
+/// Only safe headers pass: content type, redirect target and CORS. Content-Encoding and
+/// Content-Length are dropped because the body is already decoded.
+priv fn fenced_headers_json(resp: bloodkit.http.ClientResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_byte('[')
+    for h in resp.headers {
+        let low = std.text.ascii_lower_str(h.name)
+        if low == "content-type" {
+            push_header_json(mut out, "Content-Type", fenced_content_type(h.value))
+        } else if low == "location" || low.starts_with("access-control-") {
+            push_header_json(mut out, h.name, h.value)
+        }
+    }
+    out.push_byte(']')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn fail_paused(
+    mut sess: CdpSession,
+    req: PausedRequest,
+    reason: str,
+    why: str,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    if reason == "BlockedByClient" {
+        sess.fence.blocked += 1u64
+        sess.fence.last_block = "${why}: ${req.url}"
+    }
+    let params = "{\"requestId\":\"${json_escape_str(req.request_id)}\",\"errorReason\":\"${reason}\"}"
+    let _id = cdp_send_only(mut sess, sess.session_id, "Fetch.failRequest", params)?
+}
+
+priv fn fulfill_paused(
+    mut sess: CdpSession,
+    req: PausedRequest,
+    resp: bloodkit.http.ClientResponse,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let body_bs: [u8] = resp.body
+    let b64 = std.enc.base64_str(body_bs, .Standard)
+    let hdrs = fenced_headers_json(resp)
+    let params = "{\"requestId\":\"${json_escape_str(req.request_id)}\",\"responseCode\":${resp.status},\"responseHeaders\":${hdrs},\"body\":\"${b64}\"}"
+    sess.fence.fetched += 1u64
+    let _id = cdp_send_only(mut sess, sess.session_id, "Fetch.fulfillRequest", params)?
+}
+
+/// Serves one paused request through the fenced client, or refuses it.
+priv fn serve_paused(
+    mut sess: CdpSession,
+    req: PausedRequest,
+    budget: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    if req.request_id.is_empty() { return }
+    if !is_safe_navigation_url(req.url, sess.allow_loopback) {
+        return fail_paused(mut sess, req, "BlockedByClient", "unsafe URL")?
+    }
+    if req.method != "GET" || !is_fenced_text_resource(req.resource_type) {
+        return fail_paused(mut sess, req, "Failed", "unsupported request")?
+    }
+    if sess.fence.fetched >= budget {
+        return fail_paused(mut sess, req, "Failed", "fetch budget spent")?
+    }
+    let opts = bloodkit.http.ClientOptions {
+        allow_loopback: sess.allow_loopback,
+        timeout_ms: FENCE_FETCH_TIMEOUT_MS,
+        max_response_bytes: FENCE_MAX_BODY_BYTES,
+        follow_redirects: false,
+    }
+    match bloodkit.http.http_request_safe("GET", req.url, "", opts) {
+        .Ok(resp) => fulfill_paused(mut sess, req, resp)?
+        .Err(msg) => {
+            if msg.contains("SSRF policy") {
+                fail_paused(mut sess, req, "BlockedByClient", msg)?
+            } else {
+                fail_paused(mut sess, req, "Failed", msg)?
+            }
+        }
+    }
+}
+
+priv fn serve_paused_text(
+    mut sess: CdpSession,
+    txt: str,
+    budget: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    if parse_paused_event(txt) is .Some(req) {
+        serve_paused(mut sess, req, budget)?
+    }
+}
+
+/// Serves every paused request queued while waiting for other replies. Returns how many.
+priv fn drain_paused(
+    mut sess: CdpSession,
+    budget: u64,
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    let served: u64 = 0u64
+    while !sess.paused.is_empty() {
+        let batch = sess.paused.clone()
+        sess.paused.clear()
+        for txt in batch {
+            serve_paused_text(mut sess, txt, budget)?
+            served += 1u64
+        }
+    }
+    served
+}
+
+/// Sends `Page.navigate` and serves paused requests until its reply arrives.
+priv fn navigate_fenced(
+    mut sess: CdpSession,
+    url: str,
+    budget: u64,
+    deadline: i64,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    let nav_id = cdp_send_only(mut sess, sess.session_id, "Page.navigate", "{\"url\":\"${json_escape_str(url)}\"}")?
+    loop {
+        let txt = cdp_read_message(mut sess, deadline)?
+        let msg_id = cdp_message_id(txt)
+        if msg_id is .Some(id) && id == nav_id { return txt }
+        if msg_id is .None && txt.contains("\"Fetch.requestPaused\"") {
+            serve_paused_text(mut sess, txt, budget)?
+        }
+    }
+    ""
+}
+
+priv fn fence_refusal(sess: CdpSession, fallback: str) -> BrowserError {
+    if sess.fence.last_block.is_empty() {
+        browser_err("navigate_failed", fallback)
+    } else {
+        browser_err("ssrf_blocked", "fenced navigation refused ${sess.fence.last_block}")
+    }
+}
+
+/// Late requests (post-load XHR) are served until the page is quiet for 3 polls.
+priv fn settle_fenced(
+    mut sess: CdpSession,
+    budget: u64,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    let quiet: u64 = 0u64
+    let rounds: u64 = 0u64
+    while quiet < 3u64 && rounds < 50u64 {
+        let _ping = sess.eval_str("1")?
+        if drain_paused(mut sess, budget)? == 0u64 { quiet += 1u64 } else { quiet = 0u64 }
+        rounds += 1u64
+        if quiet < 3u64 { std.time.sleep(std.time.millis(5i64)) }
+    }
+}
+
+/// Fenced `goto`: Chromium never connects itself; every hop and subresource goes through
+/// the fenced client, then the final document URL is re-checked.
+priv fn goto_fenced(
+    mut sess: CdpSession,
+    url: str,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    sess.fence.last_block = ""
+    let budget = sess.fence.fetched + FENCE_MAX_FETCHES_PER_NAV
+    let deadline = now_ms() + sess.timeout_ms
+    let nav_res = navigate_fenced(mut sess, url, budget, deadline)?
+    if nav_res.contains("\"error\"") {
+        fail fence_refusal(sess, "Page.navigate CDP error")
+    }
+    let err_txt = extract_json_str(nav_res, "errorText")
+    if !err_txt.is_empty() {
+        fail fence_refusal(sess, "Page.navigate error: ${err_txt}")
+    }
+    while now_ms() < deadline {
+        let _ = drain_paused(mut sess, budget)?
+        if sess.eval_str("document.readyState")? == "complete" {
+            settle_fenced(mut sess, budget)?
+            let href = sess.eval_str("window.location.href")?
+            if !sess.fence.last_block.is_empty() && href.starts_with("chrome-error:") {
+                fail fence_refusal(sess, "")
+            }
+            if !is_safe_navigation_url(href, sess.allow_loopback) {
+                fail browser_err("ssrf_blocked", "fenced navigation ended on an unsafe URL: ${href}")
+            }
+            return href
+        }
+        std.time.sleep(std.time.millis(5i64))
+    }
+    fail browser_err("navigate_timeout", "timed out waiting for document.readyState == complete")
+}

@@ -174,6 +174,7 @@ priv fn make_browser_launch_opts(opts: ScrapeOptions) -> bloodkit.browser.Browse
         no_sandbox: true,
         allow_loopback: opts.allow_loopback,
         timeout_ms: if opts.timeout_ms <= 0i64 { 15_000i64 } else { opts.timeout_ms },
+        network: .Fenced,
     }
 }
 
@@ -181,7 +182,7 @@ priv fn render_with_pool(
     mut pool: bloodkit.browser.BrowserPool,
     url: str,
     take_screenshot: bool,
-) -> Result<(str, u64), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } {
+) -> Result<(str, u64), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let html_res = try pool.eval_on_url(url, "document.documentElement.outerHTML")
     let .Ok(html) = html_res else {
         return .Err("browser JS render failed")
