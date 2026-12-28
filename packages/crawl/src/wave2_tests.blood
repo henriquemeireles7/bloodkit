@@ -1,0 +1,248 @@
+namespace bloodkit.crawl
+
+// ---------------------------------------------------------------------------
+// Wave 2 Clean-Room Tests: MPL-2.0 PSL, BSD WHATWG Charsets, Hard Public-Only
+// TLS Safety Fence, Two-Tier bloodkit.browser JS Fallback, Loopback HTTP API & MCP
+// ---------------------------------------------------------------------------
+
+test "wave2: MPL-2.0 PSL multi-level suffixes, same_site, punycode IDN & URL canonicalization" {
+    let psl = clot.lib.domain.Psl.new()
+
+    // Multi-level ICANN suffixes
+    assert public_suffix(psl, "https://docs.example.co.uk/guide") == "co.uk"
+    assert registrable_domain(psl, "https://a.b.example.co.uk:8443/path") == "example.co.uk"
+    assert same_site_urls(psl, "https://docs.example.co.uk/a", "https://blog.example.co.uk/b")
+    assert !same_site_urls(psl, "https://example.co.uk/a", "https://other.co.uk/b")
+
+    // Private PSL suffix (github.io): distinct subdomains are distinct sites
+    assert public_suffix(psl, "https://alice.github.io/site") == "github.io"
+    assert registrable_domain(psl, "https://alice.github.io/site") == "alice.github.io"
+    assert !same_site_urls(psl, "https://alice.github.io/", "https://bob.github.io/")
+    assert same_site_urls(psl, "https://docs.alice.github.io/", "https://alice.github.io/page")
+
+    // Punycode IDN normalization
+    let idn_ascii = clot.lib.domain.to_ascii("bücher.example.org")
+    assert idn_ascii == "xn--bcher-kva.example.org"
+    assert clot.lib.domain.to_unicode(idn_ascii) == "bücher.example.org"
+
+    // URL canonicalization: default ports, fragments, tracking params, case
+    assert canonicalize_crawl_url("HTTPS://DOCS.Example.ORG:443/guide?utm_source=x&page=2&fbclid=123#sec") == "https://docs.example.org/guide?page=2"
+    assert canonicalize_crawl_url("http://example.org:80") == "http://example.org/"
+    assert canonicalize_crawl_url("http://example.org:8080/a?gclid=9") == "http://example.org:8080/a"
+    assert canonicalize_crawl_url("javascript:alert(1)") == ""
+}
+
+test "wave2: BSD WHATWG charsets (windows-1252, iso-8859-1, utf-16le BOM, meta charset & precedence)" {
+    let w1252_bytes: Vec<u8> = ['P', 'r', 'i', 'c', 'e', ' ', 0x80u8, '9', ' ', 'c', 'a', 'f', 0xE9u8]
+    let (cs1, dec1) = decode_html_bytes("text/html; charset=ISO-8859-1", w1252_bytes.view_of())
+    assert cs1 == "windows-1252"
+    assert dec1 == "Price €9 café"
+
+    let meta_raw: Vec<u8> = []
+    for b in std.bytes.of_str("<html><head><meta charset=\"windows-1252\"></head><body>").view_of() { meta_raw.push(b) }
+    meta_raw.push(0x80u8)
+    for b in std.bytes.of_str("</body></html>").view_of() { meta_raw.push(b) }
+    let (cs2, dec2) = decode_html_bytes("text/html", meta_raw.view_of())
+    assert cs2 == "windows-1252"
+    assert dec2.contains("€")
+
+    let conflict_html = "<html><head><meta charset=\"koi8-r\"></head><body>Hi</body></html>"
+    let conflict_bs: [u8] = conflict_html
+    let (cs3, _) = decode_html_bytes("text/html; charset=utf-8", conflict_bs)
+    assert cs3 == "utf-8"
+
+    let utf16_bom: Vec<u8> = [0xFFu8, 0xFEu8, 'H', 0u8, 'i', 0u8]
+    let (cs4, dec4) = decode_html_bytes("text/html; charset=windows-1252", utf16_bom.view_of())
+    assert cs4 == "utf-16le"
+    assert dec4 == "Hi"
+}
+
+test "wave2 security: hard public-only TLS safety fence blocks auth, payment, private hosts & sensitive queries" {
+    let empty_hdrs: Vec<bloodkit.http.HttpHeader> = []
+
+    // Allowed public docs URLs
+    let ok_rep = check_public_only_tls_fence("https://docs.example.org/guide/getting-started", empty_hdrs.view_of(), false, false)
+    assert ok_rep.allowed && ok_rep.decision == .AllowPublicPureTls && !ok_rep.requires_verified_tls
+    assert is_safe_for_pure_blood_tls("https://docs.example.org/pricing", empty_hdrs.view_of(), false)
+
+    // Blocked: auth headers, cookies, URL userinfo
+    let auth_hdrs: Vec<bloodkit.http.HttpHeader> = [bloodkit.http.HttpHeader { name: "Authorization", value: "Bearer secret" }]
+    let r_hdr = check_public_only_tls_fence("https://docs.example.org/guide", auth_hdrs.view_of(), false, false)
+    assert !r_hdr.allowed && r_hdr.decision == .BlockAuthOrSession && r_hdr.requires_verified_tls
+    assert check_public_only_tls_fence("https://docs.example.org/guide", empty_hdrs.view_of(), true, false).decision == .BlockAuthOrSession
+    assert check_public_only_tls_fence("https://user:pass@docs.example.org/guide", empty_hdrs.view_of(), false, false).decision == .BlockAuthOrSession
+
+    // Blocked: auth/account/admin surfaces
+    assert check_public_only_tls_fence("https://example.org/login", empty_hdrs.view_of(), false, false).decision == .BlockAuthOrSession
+    assert check_public_only_tls_fence("https://example.org/sign-in", empty_hdrs.view_of(), false, false).decision == .BlockAuthOrSession
+    assert check_public_only_tls_fence("https://auth.example.org/oauth/start", empty_hdrs.view_of(), false, false).decision == .BlockAuthOrSession
+    assert check_public_only_tls_fence("https://example.org/admin/users", empty_hdrs.view_of(), false, false).decision == .BlockAuthOrSession
+    assert check_public_only_tls_fence("https://example.org/account/settings", empty_hdrs.view_of(), false, false).decision == .BlockAuthOrSession
+
+    // Blocked: payment/billing/financial surfaces
+    let r_pay = check_public_only_tls_fence("https://shop.example.org/checkout", empty_hdrs.view_of(), false, false)
+    assert !r_pay.allowed && r_pay.decision == .BlockPaymentOrBilling && r_pay.requires_verified_tls
+    assert check_public_only_tls_fence("https://example.org/billing/invoices", empty_hdrs.view_of(), false, false).decision == .BlockPaymentOrBilling
+    assert check_public_only_tls_fence("https://api.stripe.com/v1/charges", empty_hdrs.view_of(), false, false).decision == .BlockPaymentOrBilling
+    assert check_public_only_tls_fence_for_method("POST", "https://example.org/pricing", empty_hdrs.view_of(), false, false).decision == .BlockPaymentOrBilling
+
+    // Blocked: sensitive query params
+    let r_q = check_public_only_tls_fence("https://docs.example.org/doc?token=abc123", empty_hdrs.view_of(), false, false)
+    assert !r_q.allowed && r_q.decision == .BlockSensitiveQuery && r_q.requires_verified_tls
+    assert check_public_only_tls_fence("https://docs.example.org/doc?api_key=xyz", empty_hdrs.view_of(), false, false).decision == .BlockSensitiveQuery
+    assert check_public_only_tls_fence("https://docs.example.org/doc?cvv=123", empty_hdrs.view_of(), false, false).decision == .BlockSensitiveQuery
+
+    // Blocked: private IPs, metadata, loopback unless explicitly allowed for plaintext HTTP
+    assert check_public_only_tls_fence("http://10.0.0.1/status", empty_hdrs.view_of(), false, true).decision == .BlockPrivateOrUnsafeHost
+    assert check_public_only_tls_fence("http://169.254.169.254/latest/meta-data/", empty_hdrs.view_of(), false, true).decision == .BlockPrivateOrUnsafeHost
+    assert check_public_only_tls_fence("http://127.0.0.1:8080/docs", empty_hdrs.view_of(), false, false).decision == .BlockPrivateOrUnsafeHost
+    assert check_public_only_tls_fence("https://127.0.0.1:8443/docs", empty_hdrs.view_of(), false, true).decision == .BlockPrivateOrUnsafeHost
+    assert check_public_only_tls_fence("http://127.0.0.1:8080/docs", empty_hdrs.view_of(), false, true).allowed
+
+    // Live scrape_page enforces hard public-only TLS fence before touching network
+    provide { std.sys.Host } {
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        let r_s1 = scrape_page(mut db, "https://api.stripe.com/v1/charges", ScrapeOptions {})
+        assert !r_s1.ok && r_s1.error.contains("tls_fence_blocked")
+        let r_s2 = scrape_page(mut db, "https://example.org/login", ScrapeOptions {})
+        assert !r_s2.ok && r_s2.error.contains("tls_fence_blocked")
+        let r_s3 = scrape_page(mut db, "https://docs.example.org/guide?token=abc", ScrapeOptions {})
+        assert !r_s3.ok && r_s3.error.contains("tls_fence_blocked")
+    }
+}
+
+priv fn wave2_loopback_handler(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    if req.path == "/spa" {
+        return bloodkit.http.html_response(
+            200u16,
+            "<html><head><title>App</title></head><body><div id=\"root\"></div><script src=\"/app.js\"></script><script src=\"/vendor.js\"></script></body></html>",
+        )
+    }
+    if req.path == "/docs" {
+        return bloodkit.http.html_response(
+            200u16,
+            "<html><head><title>Docs</title></head><body><h1>Wave 2 Docs</h1><p>Verified clean-room loopback crawl page.</p></body></html>",
+        )
+    }
+    bloodkit.http.error_response(404u16, "not found")
+}
+
+test "wave2: two-tier bloodkit.browser JS fallback, loopback HTTP API & crawl.tls_fence_check MCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1. Canvas/WebGL & enable-JavaScript escalation detection via bloodkit.browser
+        let canvas_html = "<html><body><h1>Chart</h1><canvas id=\"c\"></canvas><p>Static text around a WebGL canvas element.</p></body></html>"
+        let (c_dec, c_esc) = classify_js_escalation(canvas_html, clot.lib.html.html_to_markdown(canvas_html))
+        assert c_dec.needs_js && c_esc == .CanvasOrWebGlRequired
+
+        let gate_html = "<html><body><p>Please enable JavaScript to continue.</p></body></html>"
+        let (_, g_esc) = classify_js_escalation(gate_html, clot.lib.html.html_to_markdown(gate_html))
+        assert g_esc == .HeavySpaDetected
+
+        // 2. Hard TLS fence blocks auth/payment/SSRF BEFORE browser launch
+        let empty_hdrs: Vec<bloodkit.http.HttpHeader> = []
+        let fb_default = JsFallbackConfig { enabled: true }
+        let b_pay = run_two_tier_js_fallback("https://api.stripe.com/v1/charges", false, empty_hdrs.view_of(), false, fb_default)
+        assert !b_pay.attempted && !b_pay.succeeded && b_pay.error.contains("TLS safety fence")
+        let b_ssrf = run_two_tier_js_fallback("http://169.254.169.254/latest/meta-data/", true, empty_hdrs.view_of(), false, fb_default)
+        assert !b_ssrf.attempted && !b_ssrf.succeeded
+
+        // 3. Live loopback SPA page upgraded via two-tier Tier-1 bareweb + cached in SQLite + HTTP API
+        let td = std.r#test.TempDir.with_prefix("bk-crawl-w2-")?
+        defer { let _ = try td.close() }
+        let fake_bw = std.path.join(td.path(), "mock-bareweb.sh")
+        let script = "#!/bin/sh\necho '# Rendered SPA'\necho ''\necho 'Hydrated live content from Tier-1 bareweb.'\n"
+        let bw_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fake_bw), .CreateNew, 0x1c0u32)?
+        let bw_bytes = std.bytes.of_str(script)
+        let bw_wr = try std.sys.Fs.write_all(bw_fd, bw_bytes.view_of())
+        std.sys.Fs.close(move bw_fd)?
+        assert bw_wr is .Ok(_)
+
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let srv_cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port, max_keepalive_requests: 1u64 }
+        let base = "http://127.0.0.1:${port}"
+
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        scope {
+            let srv = fork {
+                let _ = provide { std.sys.Poll.Live } {
+                    bloodkit.http.serve_loop(listener, srv_cfg, 2u64, wave2_loopback_handler)
+                }
+            }
+
+            // 3a. Live two-tier scrape of /spa upgrades Markdown via Tier-1 bareweb and caches it
+            let fb_live = JsFallbackConfig {
+                enabled: true,
+                profile: .Compat,
+                format: .Markdown,
+                profile_dir: td.path(),
+                timeout_secs: 10u32,
+                bareweb_bin_override: fake_bw,
+            }
+            let rendered = scrape_page_two_tier(mut db, "${base}/spa", ScrapeOptions { allow_loopback: true }, fb_live)
+            assert rendered.ok
+            assert rendered.fetched_via == "tier1_bareweb"
+            assert rendered.markdown.contains("# Rendered SPA")
+            assert rendered.markdown.contains("Hydrated live content")
+
+            // Cached hit in SQLite returns hydrated Markdown without extra network call
+            let hit = scrape_page(mut db, "${base}/spa", ScrapeOptions { allow_loopback: true })
+            assert hit.ok && hit.cached && hit.markdown.contains("Hydrated live content")
+
+            // 3b. Loopback HTTP API handler: /healthz, DNS-rebinding 403, CSRF 403, /v1/tls-fence/check, /v1/scrape
+            let api_cfg = CrawlServiceConfig {
+                server: bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: 8787u16 },
+                cache_path: ":memory:",
+                allow_loopback: true,
+            }
+            let r_h = handle_crawl_http_request(
+                bloodkit.http.HttpRequest { method: "GET", path: "/healthz", host: "127.0.0.1:8787" },
+                api_cfg,
+            )
+            assert r_h.status == 200u16 && r_h.body.contains("public_only_enforced")
+
+            let r_reb = handle_crawl_http_request(
+                bloodkit.http.HttpRequest { method: "GET", path: "/healthz", host: "evil.com:8787" },
+                api_cfg,
+            )
+            assert r_reb.status == 403u16
+
+            let r_csrf = handle_crawl_http_request(
+                bloodkit.http.HttpRequest { method: "POST", path: "/v1/scrape", host: "127.0.0.1:8787", origin: "https://evil.com", body: "{}" },
+                api_cfg,
+            )
+            assert r_csrf.status == 403u16
+
+            let r_fc = handle_crawl_http_request(
+                bloodkit.http.HttpRequest { method: "POST", path: "/v1/tls-fence/check", host: "127.0.0.1:8787", body: "{\"url\":\"https://api.stripe.com/v1/charges\"}" },
+                api_cfg,
+            )
+            assert r_fc.status == 200u16 && r_fc.body.contains("block_payment_or_billing")
+
+            let r_sc = handle_crawl_http_request(
+                bloodkit.http.HttpRequest { method: "POST", path: "/v1/scrape", host: "127.0.0.1:8787", body: "{\"url\":\"${base}/docs\"}" },
+                api_cfg,
+            )
+            assert r_sc.status == 200u16 && r_sc.body.contains("Wave 2 Docs")
+
+            // 3c. MCP crawl.tls_fence_check tool dispatch
+            let mcp_fc = dispatch_crawl_tool(mut db, "crawl.tls_fence_check", "{\"url\":\"https://example.org/checkout\"}")
+            assert mcp_fc is .Ok(js) && js.contains("block_payment_or_billing")
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+
+        // 4. Live browse_two_tier path (no override): escalates or completes cleanly without panicking
+        let two_out = run_two_tier_js_fallback(
+            "https://docs.example.org/guide",
+            false,
+            empty_hdrs.view_of(),
+            false,
+            JsFallbackConfig { enabled: true, profile_dir: td.path() },
+        )
+        assert two_out.attempted && !two_out.tier_used.is_empty()
+    }
+}

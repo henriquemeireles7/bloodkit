@@ -1,0 +1,260 @@
+namespace bloodkit.crawl
+
+// ---------------------------------------------------------------------------
+// Bundled MPL-2.0 Public Suffix List & BSD WHATWG Charset Integration
+// Delegates to Layer 0 zero-I/O `clot.lib.domain` and `clot.lib.charset`.
+// ---------------------------------------------------------------------------
+
+/// Extracts the normalized ASCII host from an HTTP(S) URL or bare host string.
+pub fn extract_url_host(url: str) -> str {
+    let trimmed = std.text.trim(url)
+    if trimmed.is_empty() { return "" }
+    let sep_opt: Option<u64> = try std.text.find(trimmed, "://")
+    let rest = if sep_opt is .Some(sep) {
+        trimmed[(sep + 3u64)..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    let rb: [u8] = rest
+    let auth_end = std.bytes.find_byte3(rb, 0u64, rb.len(), 47u8, 63u8, 35u8)
+    let auth = rest[0u64..auth_end].clone()
+    let at_opt: Option<u64> = try std.text.rfind(auth, "@")
+    let after_at = if at_opt is .Some(at_idx) {
+        auth[(at_idx + 1u64)..auth.len()].clone()
+    } else {
+        auth
+    }
+    if after_at.is_empty() { return "" }
+    if after_at.starts_with("[") {
+        let close = std.text.find(after_at, "]") ?? return ""
+        return std.text.ascii_lower_str(after_at[0u64..(close + 1u64)].clone())
+    }
+    let col_opt: Option<u64> = try std.text.find(after_at, ":")
+    let host_only = if col_opt is .Some(colon) {
+        after_at[0u64..colon].clone()
+    } else {
+        after_at
+    }
+    clot.lib.domain.to_ascii(host_only)
+}
+
+/// Returns the registrable domain (eTLD+1) of `url` using the bundled MPL-2.0 PSL.
+pub fn registrable_domain(psl: clot.lib.domain.Psl, url: str) -> str {
+    let host = extract_url_host(url)
+    if host.is_empty() { return "" }
+    psl.registrable(host)
+}
+
+/// Returns the public suffix of `url` using the bundled MPL-2.0 PSL.
+pub fn public_suffix(psl: clot.lib.domain.Psl, url: str) -> str {
+    let host = extract_url_host(url)
+    if host.is_empty() { return "" }
+    psl.public_suffix(host)
+}
+
+priv fn is_bare_ip_or_local(host: str) -> bool {
+    if host == "localhost" || host == "[::1]" || host.starts_with("[") { return true }
+    bloodkit.http.parse_ipv4_strict(host) is .Some(_)
+}
+
+/// Returns true when two URLs belong to the same site (same PSL registrable domain,
+/// or identical loopback/IPv4 literal host for local test servers).
+pub fn same_site_urls(psl: clot.lib.domain.Psl, url_a: str, url_b: str) -> bool {
+    let ha = extract_url_host(url_a)
+    let hb = extract_url_host(url_b)
+    if ha.is_empty() || hb.is_empty() { return false }
+    if is_bare_ip_or_local(ha) || is_bare_ip_or_local(hb) {
+        return ha == hb
+    }
+    psl.same_site(ha, hb)
+}
+
+priv fn is_tracking_param(key: str) -> bool {
+    let k = std.text.ascii_lower_str(key)
+    if k.starts_with("utm_") { return true }
+    k == "fbclid" || k == "gclid" || k == "mc_cid" || k == "mc_eid" || k == "igshid"
+}
+
+priv fn strip_tracking_query(query: str) -> str {
+    if query.is_empty() { return "" }
+    let kept: Vec<str> = []
+    for pair in std.text.split(query, "&") {
+        if pair.is_empty() { continue }
+        let eq = std.text.find(pair, "=") ?? pair.len()
+        let key = pair[0u64..eq].clone()
+        if !is_tracking_param(key) {
+            kept.push(pair.clone())
+        }
+    }
+    if kept.is_empty() { "" } else { std.text.join(kept, "&") }
+}
+
+priv fn split_host_and_port(auth: str) -> Option<(str, str)> {
+    if auth.is_empty() || auth.contains("@") { return .None }
+    if auth.starts_with("[") {
+        let close = std.text.find(auth, "]") ?? return .None
+        let host = std.text.ascii_lower_str(auth[0u64..(close + 1u64)].clone())
+        let port = if close + 1u64 < auth.len() && auth[(close + 1u64)..(close + 2u64)] == ":" {
+            auth[(close + 2u64)..auth.len()].clone()
+        } else {
+            ""
+        }
+        return .Some((host, port))
+    }
+    let col_opt: Option<u64> = try std.text.find(auth, ":")
+    if col_opt is .Some(colon) {
+        let raw_host = auth[0u64..colon].clone()
+        let port = auth[(colon + 1u64)..auth.len()].clone()
+        let norm = clot.lib.domain.to_ascii(raw_host)
+        if norm.is_empty() { return .None }
+        return .Some((norm, port))
+    }
+    let norm = clot.lib.domain.to_ascii(auth)
+    if norm.is_empty() { return .None }
+    .Some((norm, ""))
+}
+
+priv fn split_path_and_query_tail(tail: str) -> (str, str) {
+    let tb: [u8] = tail
+    let hash = std.bytes.find_byte(tb, 0u64, tb.len(), 35u8)
+    let no_frag = tail[0u64..hash].clone()
+    let nb: [u8] = no_frag
+    let q_idx = std.bytes.find_byte(nb, 0u64, nb.len(), 63u8)
+    let raw_path = no_frag[0u64..q_idx].clone()
+    let path = if raw_path.is_empty() { "/" } else { raw_path }
+    let raw_query = if q_idx < nb.len() { no_frag[(q_idx + 1u64)..nb.len()].clone() } else { "" }
+    (path, raw_query)
+}
+
+/// Canonicalizes a crawl URL: normalizes scheme and punycode ASCII host, strips default
+/// `:80`/`:443` ports, strips `#fragment`, and removes common tracking query parameters.
+pub fn canonicalize_crawl_url(url: str) -> str {
+    let trimmed = std.text.trim(url)
+    if trimmed.is_empty() || has_ctl_or_space(trimmed) { return "" }
+    let sep = std.text.find(trimmed, "://") ?? return ""
+    let scheme = std.text.ascii_lower_str(trimmed[0u64..sep].clone())
+    if scheme != "http" && scheme != "https" { return "" }
+    let rest = trimmed[(sep + 3u64)..trimmed.len()].clone()
+    let rb: [u8] = rest
+    let auth_end = std.bytes.find_byte3(rb, 0u64, rb.len(), 47u8, 63u8, 35u8)
+    let auth = rest[0u64..auth_end].clone()
+    let .Some((host, port)) = split_host_and_port(auth) else { return "" }
+    let keep_port = !port.is_empty()
+        && !(scheme == "http" && port == "80")
+        && !(scheme == "https" && port == "443")
+    let (path, raw_query) = split_path_and_query_tail(rest[auth_end..rest.len()].clone())
+    let clean_query = strip_tracking_query(raw_query)
+    let out = std.text.Builder.with_capacity(trimmed.len() + 8u64)
+    out.push_str(scheme)
+    out.push_str("://")
+    out.push_str(host)
+    if keep_port {
+        out.push_byte(':')
+        out.push_str(port)
+    }
+    out.push_str(path)
+    if !clean_query.is_empty() {
+        out.push_byte('?')
+        out.push_str(clean_query)
+    }
+    out.finish()
+}
+
+/// Extracts and canonicalizes the `charset=...` parameter from an HTTP `Content-Type` header.
+pub fn extract_charset_from_content_type(ct: str) -> str {
+    let lower = std.text.ascii_lower_str(ct)
+    for part in std.text.split(lower, ";") {
+        let p = std.text.trim(part)
+        if p.starts_with("charset=") {
+            let raw = std.text.trim(p[8u64..p.len()].clone())
+            let unquoted = strip_quotes(raw)
+            return clot.lib.charset.canonical(unquoted)
+        }
+    }
+    ""
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.len() >= 2u64 {
+        if (t.starts_with("\"") && t.ends_with("\"")) || (t.starts_with("'") && t.ends_with("'")) {
+            return std.text.trim(t[1u64..(t.len() - 1u64)].clone())
+        }
+    }
+    t
+}
+
+priv fn extract_charset_token_after(head: str, idx: u64) -> str {
+    let bs: [u8] = head
+    let i = idx
+    while i < bs.len && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\r' || bs[i] == '\n') { i += 1u64 }
+    if i >= bs.len || bs[i] != '=' { return "" }
+    i += 1u64
+    while i < bs.len && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+    if i >= bs.len { return "" }
+    let quote: u8 = if bs[i] == '"' || bs[i] == '\'' {
+        let q = bs[i]
+        i += 1u64
+        q
+    } else {
+        0u8
+    }
+    let start = i
+    while i < bs.len {
+        let c = bs[i]
+        if quote != 0u8 {
+            if c == quote || c == ';' { break }
+        } else {
+            if c <= 32u8 || c == ';' || c == '>' || c == '/' || c == '"' || c == '\'' { break }
+        }
+        i += 1u64
+    }
+    if i <= start { return "" }
+    clot.lib.charset.canonical(head[start..i].clone())
+}
+
+/// Scans the first 1024 bytes of raw HTML for `<meta charset=...>` or
+/// `<meta http-equiv="content-type" content="...; charset=...">`.
+pub fn extract_charset_from_html_meta(raw: [u8]) -> str {
+    let limit = std.num.min(raw.len, 1024u64)
+    if limit == 0u64 { return "" }
+    let head = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[0u64..limit]))
+    let at: u64 = 0u64
+    while at < head.len() {
+        let meta_pos = std.text.find_from(head, "<meta", at) ?? break
+        let gt = std.text.find_from(head, ">", meta_pos) ?? head.len()
+        let tag = head[meta_pos..gt].clone()
+        let cs_opt: Option<u64> = try std.text.find(tag, "charset")
+        if cs_opt is .Some(cs_pos) {
+            let cs = extract_charset_token_after(tag, cs_pos + 7u64)
+            if !cs.is_empty() { return cs }
+        }
+        if gt >= head.len() { break }
+        at = gt + 1u64
+    }
+    ""
+}
+
+/// Decodes raw HTML bytes using WHATWG precedence: BOM -> Content-Type -> `<meta charset>` -> UTF-8.
+/// Returns `(canonical_charset, decoded_utf8)`.
+pub fn decode_html_bytes(content_type: str, raw: [u8]) -> (str, str) {
+    let bom = clot.lib.charset.bom_charset(raw)
+    if !bom.is_empty() {
+        if clot.lib.charset.decode(bom, raw) is .Some(decoded) {
+            return (bom, decoded)
+        }
+    }
+    let ct_cs = extract_charset_from_content_type(content_type)
+    if !ct_cs.is_empty() {
+        if clot.lib.charset.decode(ct_cs, raw) is .Some(decoded) {
+            return (ct_cs, decoded)
+        }
+    }
+    let meta_cs = extract_charset_from_html_meta(raw)
+    if !meta_cs.is_empty() {
+        if clot.lib.charset.decode(meta_cs, raw) is .Some(decoded) {
+            return (meta_cs, decoded)
+        }
+    }
+    ("utf-8", std.text.from_utf8_lossy(raw))
+}

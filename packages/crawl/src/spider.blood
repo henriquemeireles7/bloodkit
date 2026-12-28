@@ -38,11 +38,6 @@ priv fn normalize_crawl_url(url: str) -> str {
     "${origin}${pq}"
 }
 
-priv fn same_origin(a: str, b: str) -> bool {
-    let oa = url_origin(a)
-    !oa.is_empty() && oa == url_origin(b)
-}
-
 priv fn empty_robots_policy() -> clot.lib.html.RobotsPolicy {
     clot.lib.html.RobotsPolicy { disallow: [], allow: [], sitemaps: [], crawl_delay_ms: 0u64 }
 }
@@ -203,13 +198,14 @@ priv fn enqueue_discovered_links(
     mut seen: Map<str, u8>,
     links: [str],
     root_url: str,
+    psl: clot.lib.domain.Psl,
     same_domain_only: bool,
     next_depth: u64,
 ) {
     for raw in links {
         let norm = normalize_crawl_url(raw)
         if norm.is_empty() { continue }
-        if same_domain_only && !same_origin(root_url, norm) { continue }
+        if same_domain_only && !same_site_urls(psl, root_url, norm) { continue }
         if seen.lookup_str(norm) is .None {
             seen.insert(norm.clone(), 1u8)
             queue.push(QueueEntry { url: norm, depth: next_depth })
@@ -248,6 +244,7 @@ pub fn crawl_site(
         timeout_ms: 15_000i64,
         user_agent: opts.user_agent.clone(),
     }
+    let psl = clot.lib.domain.Psl.new()
     let pool = bloodkit.browser.BrowserPool.new(make_browser_launch_opts(scrape_opts))
     defer bloodkit.browser.BrowserPool.close(move pool)
 
@@ -260,7 +257,7 @@ pub fn crawl_site(
     while head < queue.len() && out.visited < max_pages {
         let cur = queue[head].clone()
         head += 1u64
-        if opts.same_domain_only && !same_origin(norm_root, cur.url) { continue }
+        if opts.same_domain_only && !same_site_urls(psl, norm_root, cur.url) { continue }
         if !clot.lib.html.robots_allows(policy, url_path_and_query(cur.url)) {
             out.skipped_robots += 1u64
             continue
@@ -276,7 +273,7 @@ pub fn crawl_site(
         if res.fetched_via == "browser" { out.js_escalations += 1u64 }
         if !res.ok { out.errors += 1u64 }
         if res.ok && cur.depth < opts.max_depth {
-            enqueue_discovered_links(mut queue, mut seen, res.links.view_of(), norm_root, opts.same_domain_only, cur.depth + 1u64)
+            enqueue_discovered_links(mut queue, mut seen, res.links.view_of(), norm_root, psl, opts.same_domain_only, cur.depth + 1u64)
         }
         out.pages.push(res)
     }

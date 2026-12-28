@@ -85,6 +85,11 @@ pub fn register_crawl_mcp_tools() -> Vec<bloodkit.mcp.McpTool> {
             description: "Polite BFS crawl of a site honoring robots.txt, rate limiting, SQLite cache, and smart JS fallback.",
             input_schema_json: "{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\"},\"max_pages\":{\"type\":\"integer\"},\"max_depth\":{\"type\":\"integer\"},\"same_domain_only\":{\"type\":\"boolean\"},\"auto_js_fallback\":{\"type\":\"boolean\"},\"allow_loopback\":{\"type\":\"boolean\"}}}",
         },
+        bloodkit.mcp.McpTool {
+            name: "crawl.tls_fence_check",
+            description: "Evaluate whether a URL passes the hard public-only TLS safety fence before pure-Blood crawling.",
+            input_schema_json: "{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"has_cookies\":{\"type\":\"boolean\"},\"allow_loopback\":{\"type\":\"boolean\"}}}",
+        },
     ]
 }
 
@@ -139,7 +144,18 @@ priv fn dispatch_site_tool(
     .Ok(crawl_result_to_json(res))
 }
 
-/// Dispatches a `crawl.scrape`, `crawl.map`, or `crawl.site` MCP tool call and returns a JSON payload.
+priv fn dispatch_tls_fence_tool(c: std.json.Cursor) -> Result<str, str> {
+    let url = try { c.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+    if url.trim().is_empty() { return .Err("crawl.tls_fence_check requires non-empty 'url'") }
+    let method = try { c.str_or("method", "GET")? } catch { std.json.Bad { .. } => "GET" }
+    let has_cookies = try { c.bool_or("has_cookies", false)? } catch { std.json.Bad { .. } => false }
+    let allow_lb = try { c.bool_or("allow_loopback", false)? } catch { std.json.Bad { .. } => false }
+    let empty_hdrs: Vec<bloodkit.http.HttpHeader> = []
+    let rep = check_public_only_tls_fence_for_method(method, url.trim(), empty_hdrs.view_of(), has_cookies, allow_lb)
+    .Ok(encode_tls_fence_json(rep))
+}
+
+/// Dispatches a `crawl.scrape`, `crawl.map`, `crawl.site`, or `crawl.tls_fence_check` MCP tool call.
 pub fn dispatch_crawl_tool(
     mut db: bsqlite.Database,
     tool_name: str,
@@ -152,6 +168,7 @@ pub fn dispatch_crawl_tool(
     if tool_name == "crawl.scrape" { return dispatch_scrape_tool(mut db, cur) }
     if tool_name == "crawl.map" { return dispatch_map_tool(cur) }
     if tool_name == "crawl.site" { return dispatch_site_tool(mut db, cur) }
+    if tool_name == "crawl.tls_fence_check" { return dispatch_tls_fence_tool(cur) }
     .Err("unknown crawl tool: ${tool_name}")
 }
 
@@ -192,7 +209,7 @@ pub fn handle_crawl_mcp_line(
     if req.tool_name.trim().is_empty() {
         return .Some(bloodkit.mcp.encode_jsonrpc_error(req.id_raw, -32602i64, "tools/call requires params.name"))
     }
-    let known = req.tool_name == "crawl.scrape" || req.tool_name == "crawl.map" || req.tool_name == "crawl.site"
+    let known = req.tool_name == "crawl.scrape" || req.tool_name == "crawl.map" || req.tool_name == "crawl.site" || req.tool_name == "crawl.tls_fence_check"
     if !known {
         return .Some(bloodkit.mcp.encode_jsonrpc_error(req.id_raw, -32602i64, "Unknown tool: ${req.tool_name}"))
     }

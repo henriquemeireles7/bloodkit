@@ -191,7 +191,7 @@ test "e2e local server: scrape, SQLite TTL cache, ETag 304 refresh, map_site, cr
 
                 // 7. MCP tool registry + JSON-RPC 2.0 dispatch
                 let tools = register_crawl_mcp_tools()
-                assert tools.len() == 3u64
+                assert tools.len() == 4u64
                 let mcp_srv = bloodkit.mcp.new_mcp_server(bloodkit.mcp.McpServerInfo { name: "bloodkit-crawl", version: "0.1.0" }, tools)
                 let list_resp = handle_crawl_mcp_line(mcp_srv, mut db, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
                 assert list_resp is .Some(ls) && ls.contains("crawl.scrape") && ls.contains("crawl.map") && ls.contains("crawl.site")

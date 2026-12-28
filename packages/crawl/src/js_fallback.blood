@@ -1,0 +1,225 @@
+namespace bloodkit.crawl
+
+// ---------------------------------------------------------------------------
+// Two-Tier JS Fallback Wiring (`bloodkit.browser`: Tier-1 bareweb -> Tier-2 Chromium)
+// Enforces the hard public-only TLS safety fence & SSRF guard before any browser launch.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct JsFallbackDecision {
+    pub needs_js: bool = false
+    pub reason: str = ""
+    pub text_bytes: u64 = 0u64
+    pub script_count: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct JsFallbackConfig {
+    pub enabled: bool = true
+    pub profile: bloodkit.browser.BrowserProfile = .Compat
+    pub format: bloodkit.browser.DumpFormat = .Markdown
+    pub profile_dir: str = "/tmp/bloodkit-crawl-profile"
+    pub timeout_secs: u32 = 15u32
+    pub bareweb_bin_override: str = ""
+}
+
+@derive(Eq, Show)
+pub struct JsFallbackOutcome {
+    pub attempted: bool = false
+    pub succeeded: bool = false
+    pub tier_used: str = ""
+    pub escalation: bloodkit.browser.EscalationReason = .None
+    pub rendered_markdown: str = ""
+    pub error: str = ""
+}
+
+priv fn browser_tier_label(tier: bloodkit.browser.BrowserTier) -> str {
+    match tier {
+        .Tier1Bareweb => "tier1_bareweb"
+        .Tier2Chromium => "tier2_chromium"
+    }
+}
+
+priv fn escalation_reason_text(esc: bloodkit.browser.EscalationReason) -> str {
+    match esc {
+        .None => ""
+        .Tier1Unavailable => "tier1 bareweb unavailable; escalated to tier2 chromium"
+        .AuthOrSessionRequired => "auth or persistent session required; escalated to tier2 chromium"
+        .HeavySpaDetected => "heavy SPA or JS challenge detected via bloodkit.browser"
+        .CanvasOrWebGlRequired => "canvas/WebGL surface detected; escalated to tier2 chromium"
+        .Tier1Failed => "tier1 bareweb execution failed; escalated to tier2 chromium"
+        .ExplicitTier2 => "explicit tier2 chromium requested"
+    }
+}
+
+/// Classifies whether an extracted HTML document needs JS rendering via `clot.lib.html`
+/// combined with `bloodkit.browser.detect_spa_or_escalation`.
+pub fn classify_js_escalation(
+    html: str,
+    ext: clot.lib.html.HtmlExtract,
+) -> (JsFallbackDecision, bloodkit.browser.EscalationReason) {
+    let esc = bloodkit.browser.detect_spa_or_escalation(html, 0i32)
+    if !(esc is .None) {
+        let dec = JsFallbackDecision {
+            needs_js: true,
+            reason: escalation_reason_text(esc),
+            text_bytes: ext.text_bytes,
+            script_count: ext.script_count,
+        }
+        return (dec, esc)
+    }
+    if ext.is_thin_js_shell || (ext.text_bytes == 0u64 && ext.script_count > 0u64) {
+        let dec = JsFallbackDecision {
+            needs_js: true,
+            reason: "thin JS/SPA shell detected (low visible text with SPA root or scripts)",
+            text_bytes: ext.text_bytes,
+            script_count: ext.script_count,
+        }
+        return (dec, .HeavySpaDetected)
+    }
+    (
+        JsFallbackDecision {
+            needs_js: false,
+            reason: "",
+            text_bytes: ext.text_bytes,
+            script_count: ext.script_count,
+        },
+        .None,
+    )
+}
+
+priv fn run_override_bareweb(
+    bin_path: str,
+    url: str,
+    allow_loopback_http: bool,
+    fb_cfg: JsFallbackConfig,
+) -> JsFallbackOutcome needs { std.sys.Env, std.sys.Process } {
+    let bw_cfg = bloodkit.browser.BarewebConfig {
+        profile: fb_cfg.profile.clone(),
+        timeout_secs: fb_cfg.timeout_secs,
+        allow_loopback: allow_loopback_http,
+    }
+    match try bloodkit.browser.run_bareweb_dump(bin_path, url, fb_cfg.format, bw_cfg) {
+        .Ok(run) => {
+            if run.ok && run.escalation is .None {
+                return JsFallbackOutcome {
+                    attempted: true,
+                    succeeded: true,
+                    tier_used: "tier1_bareweb",
+                    escalation: .None,
+                    rendered_markdown: run.stdout,
+                    error: "",
+                }
+            }
+            JsFallbackOutcome {
+                attempted: true,
+                succeeded: false,
+                tier_used: "tier2_chromium",
+                escalation: run.escalation,
+                rendered_markdown: run.stdout,
+                error: run.stderr,
+            }
+        }
+        .Err(be) => JsFallbackOutcome {
+            attempted: true,
+            succeeded: false,
+            tier_used: "tier2_chromium",
+            escalation: .Tier1Failed,
+            rendered_markdown: "",
+            error: be.message,
+        }
+    }
+}
+
+/// Runs `bloodkit.browser`'s two-tier engine (`bareweb` -> Chromium escalation) for a URL
+/// ONLY AFTER passing both `check_public_only_tls_fence` and `bloodkit.browser.is_safe_navigation_url`.
+pub fn run_two_tier_js_fallback(
+    url: str,
+    allow_loopback_http: bool,
+    headers: [bloodkit.http.HttpHeader],
+    has_cookies: bool,
+    fb_cfg: JsFallbackConfig,
+) -> JsFallbackOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let fence = check_public_only_tls_fence(url, headers, has_cookies, allow_loopback_http)
+    if !fence.allowed {
+        return JsFallbackOutcome {
+            attempted: false,
+            succeeded: false,
+            tier_used: "",
+            escalation: .None,
+            rendered_markdown: "",
+            error: "blocked by public-only TLS safety fence: ${fence.reason}",
+        }
+    }
+    if !bloodkit.browser.is_safe_navigation_url(url, allow_loopback_http) {
+        return JsFallbackOutcome {
+            attempted: false,
+            succeeded: false,
+            tier_used: "",
+            escalation: .None,
+            rendered_markdown: "",
+            error: "blocked by bloodkit.browser SSRF guard",
+        }
+    }
+    let override_bin = std.text.trim(fb_cfg.bareweb_bin_override)
+    if !override_bin.is_empty() {
+        return run_override_bareweb(override_bin, url, allow_loopback_http, fb_cfg)
+    }
+    let req = bloodkit.browser.BrowseRequest {
+        url: url.clone(),
+        format: fb_cfg.format.clone(),
+        profile: fb_cfg.profile.clone(),
+        allow_loopback: allow_loopback_http,
+        timeout_secs: fb_cfg.timeout_secs,
+    }
+    match try bloodkit.browser.browse_two_tier(req, fb_cfg.profile_dir) {
+        .Ok(two) => JsFallbackOutcome {
+            attempted: true,
+            succeeded: two.ok,
+            tier_used: browser_tier_label(two.tier_used),
+            escalation: two.escalation,
+            rendered_markdown: two.content,
+            error: two.stderr,
+        }
+        .Err(be) => JsFallbackOutcome {
+            attempted: true,
+            succeeded: false,
+            tier_used: "tier2_chromium",
+            escalation: .Tier1Failed,
+            rendered_markdown: "",
+            error: be.message,
+        }
+    }
+}
+
+/// Scrapes a URL using `scrape_page` (with `auto_js_fallback: false` on the HTTP leg) and
+/// runs `bloodkit.browser`'s two-tier engine (`bareweb` -> Chromium) when JS rendering is needed,
+/// persisting rendered Markdown back into `crawl_cache` while enforcing the public-only TLS fence.
+pub fn scrape_page_two_tier(
+    mut db: bsqlite.Database,
+    url: str,
+    opts: ScrapeOptions,
+    fb_cfg: JsFallbackConfig,
+) -> ScrapeResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let http_only = opts.clone()
+    http_only.render_js = false
+    http_only.auto_js_fallback = false
+    let res = scrape_page(mut db, url, http_only)
+    if !res.ok || !fb_cfg.enabled { return res }
+    let needs_render = opts.render_js
+        || (opts.auto_js_fallback && res.markdown.trim().len() < 40u64)
+        || !(bloodkit.browser.detect_spa_or_escalation(res.markdown, 0i32) is .None)
+    if !needs_render { return res }
+    let empty_hdrs: Vec<bloodkit.http.HttpHeader> = []
+    let outcome = run_two_tier_js_fallback(res.url, opts.allow_loopback, empty_hdrs.view_of(), false, fb_cfg)
+    if outcome.succeeded && !outcome.rendered_markdown.trim().is_empty() {
+        res.markdown = outcome.rendered_markdown.trim()
+        res.fetched_via = outcome.tier_used.clone()
+        let _ = save_crawl_cache(mut db, res.clone(), now_ms())
+        return res
+    }
+    if !outcome.error.is_empty() {
+        res.error = outcome.error
+    }
+    res
+}

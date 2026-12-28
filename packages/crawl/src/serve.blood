@@ -1,0 +1,142 @@
+namespace bloodkit.crawl
+
+// ---------------------------------------------------------------------------
+// Loopback HTTP API Server (`bloodkit.http`)
+// Serves GET /healthz, POST /v1/tls-fence/check, POST /v1/scrape, POST /v1/map, POST /v1/crawl
+// Protected by DNS-rebinding Host guard & CSRF Origin/Referer guard.
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct CrawlServiceConfig {
+    pub server: bloodkit.http.ServerConfig = bloodkit.http.ServerConfig {
+        bind_host: "127.0.0.1",
+        port: 8787u16,
+    }
+    pub cache_path: str = ":memory:"
+    pub allow_loopback: bool = false
+    pub max_pages_cap: u64 = 50u64
+    pub max_depth_cap: u64 = 4u64
+}
+
+priv fn api_str_field(raw: str, key: str, def_val: str) -> str {
+    let c = std.json.Cursor.new(raw)
+    try { c.str_or(key, def_val)? } catch { std.json.Bad { .. } => def_val }
+}
+
+priv fn api_bool_field(raw: str, key: str, def_val: bool) -> bool {
+    let c = std.json.Cursor.new(raw)
+    try { c.bool_or(key, def_val)? } catch { std.json.Bad { .. } => def_val }
+}
+
+priv fn api_u64_field(raw: str, key: str, def_val: u64) -> u64 {
+    let c = std.json.Cursor.new(raw)
+    let v = try { c.i64_or(key, def_val.to_i64())? } catch { std.json.Bad { .. } => def_val.to_i64() }
+    if v < 0i64 { def_val } else { v.to_u64() }
+}
+
+priv fn api_handle_fence_check(body: str, cfg: CrawlServiceConfig) -> bloodkit.http.HttpResponse {
+    let url = api_str_field(body, "url", "").trim()
+    if url.is_empty() { return bloodkit.http.error_response(400u16, "missing url") }
+    let method = api_str_field(body, "method", "GET")
+    let has_cookies = api_bool_field(body, "has_cookies", false)
+    let allow_lb = api_bool_field(body, "allow_loopback", cfg.allow_loopback)
+    let empty_hdrs: Vec<bloodkit.http.HttpHeader> = []
+    let rep = check_public_only_tls_fence_for_method(method, url, empty_hdrs.view_of(), has_cookies, allow_lb)
+    bloodkit.http.json_response(200u16, encode_tls_fence_json(rep))
+}
+
+priv fn api_handle_scrape(
+    mut db: bsqlite.Database,
+    url: str,
+    body: str,
+    cfg: CrawlServiceConfig,
+) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let opts = ScrapeOptions {
+        allow_loopback: cfg.allow_loopback,
+        render_js: api_bool_field(body, "render_js", false),
+        auto_js_fallback: api_bool_field(body, "auto_js_fallback", true),
+    }
+    let res = scrape_page(mut db, url, opts)
+    let status = if res.ok { 200u16 } else if res.error.contains("blocked") { 403u16 } else { 502u16 }
+    bloodkit.http.json_response(status, scrape_result_to_json(res))
+}
+
+priv fn api_handle_map(
+    body: str,
+    cfg: CrawlServiceConfig,
+) -> bloodkit.http.HttpResponse needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let url = api_str_field(body, "url", "").trim()
+    if url.is_empty() { return bloodkit.http.error_response(400u16, "missing url") }
+    let max_urls = std.num.min(api_u64_field(body, "max_urls", 100u64), 500u64)
+    let res = map_site(url, MapOptions {
+        allow_loopback: cfg.allow_loopback,
+        max_urls: if max_urls == 0u64 { 100u64 } else { max_urls },
+    })
+    bloodkit.http.json_response(200u16, map_result_to_json(res))
+}
+
+priv fn api_handle_crawl(
+    mut db: bsqlite.Database,
+    url: str,
+    body: str,
+    cfg: CrawlServiceConfig,
+) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let cap_pages = if cfg.max_pages_cap == 0u64 { 50u64 } else { cfg.max_pages_cap }
+    let cap_depth = if cfg.max_depth_cap == 0u64 { 4u64 } else { cfg.max_depth_cap }
+    let req_pages = api_u64_field(body, "max_pages", 10u64)
+    let req_depth = api_u64_field(body, "max_depth", 2u64)
+    let opts = CrawlOptions {
+        allow_loopback: cfg.allow_loopback,
+        max_pages: std.num.min(if req_pages == 0u64 { 10u64 } else { req_pages }, cap_pages),
+        max_depth: std.num.min(req_depth, cap_depth),
+        same_domain_only: api_bool_field(body, "same_domain_only", true),
+        auto_js_fallback: api_bool_field(body, "auto_js_fallback", true),
+    }
+    let res = crawl_site(mut db, url, opts)
+    bloodkit.http.json_response(200u16, crawl_result_to_json(res))
+}
+
+priv fn api_handle_db_route(
+    path: str,
+    body: str,
+    cfg: CrawlServiceConfig,
+) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let url = api_str_field(body, "url", "").trim()
+    if url.is_empty() { return bloodkit.http.error_response(400u16, "missing url") }
+    let db = match move try bloodkit.sqlite.open_wal_db(cfg.cache_path) {
+        .Ok(d) => move d
+        .Err(_) => return bloodkit.http.error_response(500u16, "failed opening SQLite cache")
+    }
+    defer bsqlite.Database.close(move db)
+    if path == "/v1/scrape" {
+        return api_handle_scrape(mut db, url, body, cfg)
+    }
+    api_handle_crawl(mut db, url, body, cfg)
+}
+
+/// Loopback HTTP API handler for `GET /healthz`, `POST /v1/tls-fence/check`,
+/// `POST /v1/scrape`, `POST /v1/map`, and `POST /v1/crawl` with DNS-rebinding & CSRF guards.
+pub fn handle_crawl_http_request(
+    req: bloodkit.http.HttpRequest,
+    cfg: CrawlServiceConfig,
+) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if bloodkit.http.check_request_security(req, cfg.server) is .Some(denied) {
+        return denied
+    }
+    if req.method == "GET" && req.path == "/healthz" {
+        return bloodkit.http.json_response(
+            200u16,
+            "{\"ok\":true,\"service\":\"bloodkit.crawl\",\"version\":\"0.1.0\",\"tls_fence\":\"public_only_enforced\"}",
+        )
+    }
+    if req.method == "POST" && req.path == "/v1/tls-fence/check" {
+        return api_handle_fence_check(req.body, cfg)
+    }
+    if req.method == "POST" && (req.path == "/v1/scrape" || req.path == "/v1/crawl") {
+        return api_handle_db_route(req.path, req.body, cfg)
+    }
+    if req.method == "POST" && req.path == "/v1/map" {
+        return api_handle_map(req.body, cfg)
+    }
+    bloodkit.http.error_response(404u16, "Not found: ${req.method} ${req.path}")
+}

@@ -100,10 +100,15 @@ priv fn validate_crawl_url_safe(url: str, allow_loopback: bool) -> Result<bool, 
     if !bloodkit.browser.is_safe_navigation_url(url, allow_loopback) {
         return .Err("ssrf_blocked: URL rejected by browser navigation guard")
     }
-    match bloodkit.http.parse_client_url_parts(url, allow_loopback) {
-        .Ok(_) => .Ok(true)
-        .Err(e) => .Err("ssrf_blocked: ${e}")
+    if bloodkit.http.parse_client_url_parts(url, allow_loopback) is .Err(e) {
+        return .Err("ssrf_blocked: ${e}")
     }
+    let empty_hdrs: Vec<bloodkit.http.HttpHeader> = []
+    let fence = check_public_only_tls_fence(url, empty_hdrs.view_of(), false, allow_loopback)
+    if !fence.allowed {
+        return .Err("tls_fence_blocked: ${fence.reason}")
+    }
+    .Ok(true)
 }
 
 priv fn strip_fragment(url: str) -> str {
@@ -223,10 +228,11 @@ priv fn is_html_content_type(ct: str) -> bool {
 
 priv fn extract_http_body(url: str, resp: bloodkit.http.ClientResponse) -> clot.lib.html.HtmlExtract {
     let ct = bloodkit.http.response_header(resp, "content-type")
-    if is_html_content_type(ct) {
-        return clot.lib.html.html_to_markdown(resp.body)
-    }
     let body_bs: [u8] = resp.body
+    if is_html_content_type(ct) {
+        let (_, decoded) = decode_html_bytes(ct, body_bs)
+        return clot.lib.html.html_to_markdown(decoded)
+    }
     match bloodkit.extract.extract_bytes(body_bs, url, ct) {
         .Ok(doc) => clot.lib.html.HtmlExtract {
             title: doc.title,
