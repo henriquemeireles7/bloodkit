@@ -251,6 +251,22 @@ priv fn try_start_write_raw(
     out
 }
 
+priv struct PollLoopSummary {
+    has_writing: bool = false
+    has_active: bool = false
+    has_ready_buf: bool = false
+    wait_ns: u64 = 0u64
+}
+
+priv fn pop_conn_at(mut conns: Vec<ConnState>, idx: u64) -> Option<ConnState> {
+    let n = conns.len()
+    if idx >= n { return .None }
+    let last_opt: Option<ConnState> = try { .Some(conns.pop()?) } catch { std.NotFound { .. } => .None }
+    let .Some(last) = move last_opt else { return .None }
+    if idx == n - 1u64 { return .Some(move last) }
+    .Some(std.mem.replace(mut conns[idx], move last))
+}
+
 priv fn conn_index(list: [ConnState], raw: i32) -> Option<u64> {
     let i: u64 = 0u64
     while i < list.len {
@@ -276,50 +292,38 @@ priv fn find_oldest_idle_index(list: [ConnState]) -> Option<u64> {
     if found { .Some(best_idx) } else { .None }
 }
 
-priv fn has_pending_writes(list: [ConnState]) -> bool {
-    for c in list {
-        if c.phase == .Writing { return true }
-    }
-    false
-}
-
-priv fn has_active_deadlines(list: [ConnState]) -> bool {
-    for c in list {
-        if c.phase == .Reading || c.phase == .Writing { return true }
-    }
-    false
-}
-
-priv fn has_ready_buffered_conns(list: [ConnState]) -> bool {
-    for c in list {
-        if c.has_ready_buffered && c.phase != .Writing { return true }
-    }
-    false
-}
-
-priv fn conn_deadline_ms(c: ConnState) -> i64 {
+priv fn conn_deadline_rem_ms(c: ConnState, now: i64) -> Option<i64> {
     match c.phase {
-        .Reading => c.read_deadline_ms
-        .Writing => c.write_deadline_ms
-        .Idle => 0i64
+        .Writing => .Some(c.write_deadline_ms - now)
+        .Reading => if c.read_deadline_ms > 0i64 { .Some(c.read_deadline_ms - now) } else { .None }
+        .Idle => .None
     }
 }
 
-priv fn compute_poll_wait_ns(list: [ConnState], now: i64, idle_ms: i64) -> u64 {
-    if has_ready_buffered_conns(list) { return 0u64 }
+priv fn compute_summary_wait_ns(has_ready_buf: bool, has_active: bool, min_ms: i64, default_wait_ns: u64) -> u64 {
+    if has_ready_buf { return 0u64 }
+    if !has_active { return default_wait_ns }
+    if min_ms <= 1i64 { return 1_000_000u64 }
+    std.num.min(min_ms, ACTIVE_POLL_CAP_MS).to_u64() * 1_000_000u64
+}
+
+priv fn summarize_poll_loop(list: [ConnState], now: i64, idle_ms: i64, default_wait_ns: u64) -> PollLoopSummary {
     let min_ms = std.num.max(1i64, std.num.min(idle_ms, 1000i64))
-    let active = false
+    let has_writing = false
+    let has_active = false
+    let has_ready_buf = false
     for c in list {
-        let dl = conn_deadline_ms(c)
-        if dl > 0i64 {
-            active = true
-            let rem = dl - now
-            if rem <= 1i64 { return 1_000_000u64 }
-            if rem < min_ms { min_ms = rem }
-        }
+        if c.phase == .Writing { has_writing = true; has_active = true }
+        else if c.phase == .Reading { has_active = true }
+        if c.phase != .Writing && c.has_ready_buffered { has_ready_buf = true }
+        if conn_deadline_rem_ms(c, now) is .Some(rem) && rem < min_ms { min_ms = rem }
     }
-    if active && min_ms > ACTIVE_POLL_CAP_MS { min_ms = ACTIVE_POLL_CAP_MS }
-    min_ms.to_u64() * 1_000_000u64
+    PollLoopSummary {
+        has_writing: has_writing,
+        has_active: has_active,
+        has_ready_buf: has_ready_buf,
+        wait_ns: compute_summary_wait_ns(has_ready_buf, has_active, min_ms, default_wait_ns),
+    }
 }
 
 priv fn classify_expired_conn(c: ConnState, now: i64, idle_ms: i64) -> i32 {
@@ -336,15 +340,12 @@ priv fn sweep_expired_conns(
     now: i64,
     idle_ms: i64,
 ) needs { std.sys.Net, std.sys.Poll } {
-    let i: u64 = 0u64
-    while i < conns.len() {
+    let i = conns.len()
+    while i > 0u64 {
+        i -= 1u64
         let act = classify_expired_conn(conns[i], now, idle_ms)
-        if act == 0i32 {
-            i += 1u64
-            continue
-        }
-        let removed: Option<ConnState> = try { .Some(conns.remove(i)?) } catch { std.NotFound { .. } => .None }
-        if removed is .Some(c) {
+        if act == 0i32 { continue }
+        if pop_conn_at(mut conns, i) is .Some(c) {
             if act == 2i32 {
                 try_send_error_close(mut p, c.raw, c.registered, error_response(408u16, "Request read timed out"))
             } else {
@@ -365,8 +366,7 @@ priv fn evict_excess_idle_conns(
     }
     while idle_count > cap {
         let .Some(idx) = find_oldest_idle_index(conns.view_of()) else { break }
-        let removed: Option<ConnState> = try { .Some(conns.remove(idx)?) } catch { std.NotFound { .. } => .None }
-        if removed is .Some(c) {
+        if pop_conn_at(mut conns, idx) is .Some(c) {
             close_conn_raw(mut p, c.raw, c.registered)
         }
         idle_count -= 1u64

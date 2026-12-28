@@ -238,7 +238,7 @@ priv fn step_conn_read(
             if !c.buf.is_empty() && steps < MAX_READ_STEPS_PER_TICK { continue }
         }
         if steps >= MAX_READ_STEPS_PER_TICK {
-            hit_step_limit = !c.buf.is_empty()
+            hit_step_limit = !c.buf.is_empty() && (!c.have_head || c.buf.len() >= sat_add_u64(c.hdr_end, c.head.content_length))
             break
         }
         let rc = try_read_more_bytes(mut p, mut c, max_read)
@@ -256,8 +256,7 @@ priv fn admit_conn_slot(
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
     if conns.len() < max_conns { return true }
     let .Some(evict_idx) = find_oldest_idle_index(conns.view_of()) else { return false }
-    let removed: Option<ConnState> = try { .Some(conns.remove(evict_idx)?) } catch { std.NotFound { .. } => .None }
-    if removed is .Some(old) {
+    if pop_conn_at(mut conns, evict_idx) is .Some(old) {
         close_conn_raw(mut p, old.raw, old.registered)
     }
     true
@@ -316,8 +315,7 @@ priv fn handle_client_event(
 ) -> u64 needs { std.sys.Net, std.sys.Poll } {
     let raw = (ev.token.raw - 1u64).to_i32()
     let .Some(idx) = conn_index(conns.view_of(), raw) else { return served }
-    let removed: Option<ConnState> = try { .Some(conns.remove(idx)?) } catch { std.NotFound { .. } => .None }
-    let .Some(c) = move removed else { return served }
+    let .Some(c) = pop_conn_at(mut conns, idx) else { return served }
     if ev.error && !ev.readable && !ev.writable {
         close_conn_raw(mut p, c.raw, c.registered)
         return served
@@ -385,29 +383,18 @@ priv fn pump_buffered_conns(
     tick_now: i64,
     handler: (HttpRequest) -> HttpResponse,
 ) -> u64 needs { std.sys.Net, std.sys.Poll } {
-    let remaining = conns.len()
-    let i: u64 = 0u64
-    while i < remaining && i < conns.len() {
+    let i = conns.len()
+    while i > 0u64 {
+        i -= 1u64
         if max_requests > 0u64 && served >= max_requests { break }
-        if !conns[i].has_ready_buffered || conns[i].phase == .Writing {
-            i += 1u64
-            continue
-        }
-        let removed: Option<ConnState> = try { .Some(conns.remove(i)?) } catch { std.NotFound { .. } => .None }
-        remaining -= 1u64
-        if removed is .Some(c) {
+        if !conns[i].has_ready_buffered || conns[i].phase == .Writing { continue }
+        if pop_conn_at(mut conns, i) is .Some(c) {
             if step_conn_read(mut p, cfg, move c, mut served, max_requests, tick_now, handler) is .Some(kept) {
                 conns.push(move kept)
             }
         }
     }
     served
-}
-
-priv fn next_poll_wait_ns(conns: [ConnState], idle_ms: i64, default_wait_ns: u64) -> u64 needs { std.sys.Clock } {
-    if has_ready_buffered_conns(conns) { return 0u64 }
-    if has_active_deadlines(conns) { return compute_poll_wait_ns(conns, now_ms(), idle_ms) }
-    default_wait_ns
 }
 
 priv fn maybe_sweep_conns(
@@ -417,9 +404,10 @@ priv fn maybe_sweep_conns(
     mut last_sweep_ms: i64,
     idle_ms: i64,
     cap: u64,
+    has_active: bool,
 ) needs { std.sys.Net, std.sys.Poll } {
     if conns.is_empty() { return }
-    if has_active_deadlines(conns.view_of()) || conns.len() > cap || tick_now - last_sweep_ms >= 250i64 {
+    if has_active || conns.len() > cap || tick_now - last_sweep_ms >= 250i64 {
         last_sweep_ms = tick_now
         sweep_conns(mut p, mut conns, tick_now, idle_ms, cap)
     }
@@ -449,20 +437,21 @@ priv fn serve_poll_loop_inner(
     let default_wait_ns = std.num.max(1i64, std.num.min(idle_ms, 1000i64)).to_u64() * 1_000_000u64
     let last_sweep_ms = now_ms()
     loop {
-        if max_requests > 0u64 && served >= max_requests && !has_pending_writes(conns.view_of()) { break }
-        let wait_ns = next_poll_wait_ns(conns.view_of(), idle_ms, default_wait_ns)
+        let sum = summarize_poll_loop(conns.view_of(), now_ms(), idle_ms, default_wait_ns)
+        if max_requests > 0u64 && served >= max_requests && !sum.has_writing { break }
         evs.clear()
-        let n_evs = try { std.sys.Poll.wait(mut p, mut evs, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
+        let n_evs = try { std.sys.Poll.wait(mut p, mut evs, .Some(sum.wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
         let tick_now = now_ms()
         if n_evs > 0u64 {
             let (alive, next_served) = dispatch_poll_events(mut p, mut conns, listener, cfg, evs.view_of(), mut served, max_requests, tick_now, handler)
             served = next_served
             if !alive { break }
         }
-        if has_ready_buffered_conns(conns.view_of()) && (max_requests == 0u64 || served < max_requests) {
+        let post = summarize_poll_loop(conns.view_of(), tick_now, idle_ms, default_wait_ns)
+        if post.has_ready_buf && (max_requests == 0u64 || served < max_requests) {
             served = pump_buffered_conns(mut p, mut conns, cfg, mut served, max_requests, tick_now, handler)
         }
-        maybe_sweep_conns(mut p, mut conns, tick_now, mut last_sweep_ms, idle_ms, cap)
+        maybe_sweep_conns(mut p, mut conns, tick_now, mut last_sweep_ms, idle_ms, cap, post.has_active || post.has_ready_buf)
     }
     close_all_conns(mut p, conns.view_of())
     served

@@ -52,6 +52,43 @@ const REDACT_TRIGGER_LUT: [u8; 256] = [
     0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 ]
 
+// 2nd-byte bitmask LUT sharing the exact same 6 trigger bits as REDACT_TRIGGER_LUT.
+// A secret class bit can match at `pos` only if `(REDACT_TRIGGER_LUT[bs[pos]] & REDACT_SECOND_LUT[bs[pos+1]]) != 0`.
+const REDACT_SECOND_LUT: [u8; 256] = [
+    // 0..15
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 16..31
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 32..47 (32=' '[32], 45='-'[1|2|32=35])
+    32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 35u8, 0u8, 0u8,
+    // 48..63 (48..57 = '0'..'9'[32])
+    32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79 (65='A'[4], 69='E'[1|4=5], 73='I'[1|16=17], 75='K'[16])
+    0u8, 4u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 17u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8,
+    // 80..95 (80='P'[1], 83='S'[16])
+    1u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111 (97='a'[4|16=20], 101='e'[1|4=5], 104='h'[16], 105='i'[1|16=17], 107='k'[16], 108='l'[16], 111='o'[16])
+    0u8, 20u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 16u8, 17u8, 0u8, 16u8, 16u8, 0u8, 0u8, 16u8,
+    // 112..127 (112='p'[1], 121='y'[8])
+    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 128..143
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 144..159
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 160..175
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 176..191
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 192..207
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 208..223
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 224..239
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 240..255
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
 @inline
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
@@ -520,9 +557,15 @@ priv fn match_flagged_secret(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64,
     (pos, pos, "")
 }
 
-priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, has_at: bool) -> (u64, u64, str) {
+@inline
+priv fn trigger_flags_at(bs: [u8], pos: u64, b: u8) -> u8 {
+    let f0 = REDACT_TRIGGER_LUT[b.to_u64()]
+    if f0 == 0u8 || pos + 1u64 >= bs.len { return 0u8 }
+    f0 & REDACT_SECOND_LUT[bs[pos + 1u64].to_u64()]
+}
+
+priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, has_at: bool, flags: u8) -> (u64, u64, str) {
     let b = bs[pos]
-    let flags = REDACT_TRIGGER_LUT[b.to_u64()]
     if flags != 0u8 {
         let (s, e, repl) = match_flagged_secret(mut memo, bs, pos, floor, b, flags)
         if e > s { return (s, e, repl) }
@@ -542,10 +585,10 @@ priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, has_
 }
 
 // Exact cheap gate: `false` only where `match_secret_at` is a guaranteed non-match
-// (no trigger byte, and no URL-cred ':' / unskipped email-local start when '@' exists).
+// (no 2-byte trigger hit, and no URL-cred ':' / unskipped email-local start when '@' exists).
 @inline
-priv fn may_match_at(memo: ScanMemo, b: u8, pos: u64, has_at: bool) -> bool {
-    if REDACT_TRIGGER_LUT[b.to_u64()] != 0u8 { return true }
+priv fn may_match_at(memo: ScanMemo, flags: u8, b: u8, pos: u64, has_at: bool) -> bool {
+    if flags != 0u8 { return true }
     has_at && (b == ':' || (pos >= memo.email_skip && is_email_local_char(b)))
 }
 
@@ -553,8 +596,10 @@ priv fn find_first_secret(mut memo: ScanMemo, bs: [u8], has_at: bool) -> (u64, u
     let n = bs.len
     let i: u64 = 0u64
     while i < n {
-        if may_match_at(memo, bs[i], i, has_at) {
-            let (s, e, repl) = match_secret_at(mut memo, bs, i, 0u64, has_at)
+        let b = bs[i]
+        let flags = trigger_flags_at(bs, i, b)
+        if may_match_at(memo, flags, b, i, has_at) {
+            let (s, e, repl) = match_secret_at(mut memo, bs, i, 0u64, has_at, flags)
             if e > s { return (s, e, repl) }
         }
         i += 1u64
@@ -592,8 +637,10 @@ pub fn redact_secrets(text: str) -> str {
     let i = first_end
     let copy_from = i
     while i < n {
-        let (start, end, repl) = if may_match_at(memo, bs[i], i, has_at) {
-            match_secret_at(mut memo, bs, i, copy_from, has_at)
+        let b = bs[i]
+        let flags = trigger_flags_at(bs, i, b)
+        let (start, end, repl) = if may_match_at(memo, flags, b, i, has_at) {
+            match_secret_at(mut memo, bs, i, copy_from, has_at, flags)
         } else {
             (i, i, "")
         }
