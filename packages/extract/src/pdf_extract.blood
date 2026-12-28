@@ -2,6 +2,8 @@ namespace bloodkit.extract
 
 const PDF_MAX_DECODE_BYTES: u64 = 33_554_432u64
 const PDF_MAX_TEXT_OUTPUT: u64 = 16_777_216u64
+const PDF_MAX_PAGES: u64 = 2000u64
+const PDF_MAX_PAREN_DEPTH: u64 = 64u64
 
 priv struct PdfMeta {
     version: str
@@ -134,8 +136,12 @@ priv fn scan_pdf_paren_string(src: [u8], open_at: u64) -> (str, u64) {
             i += 2u64
             continue
         }
-        if c == 40u8 { depth += 1u64 }
-        else if c == 41u8 { depth -= 1u64 }
+        if c == 40u8 {
+            if depth >= PDF_MAX_PAREN_DEPTH { return ("", n) }
+            depth += 1u64
+        } else if c == 41u8 {
+            depth -= 1u64
+        }
         i += 1u64
     }
     let end = if depth == 0u64 && i > start { i - 1u64 } else { n }
@@ -203,11 +209,11 @@ priv fn scan_pdf_array_op(src: [u8], at: u64, mut out: std.text.Builder) -> u64 
 }
 
 /// Fallback content-stream scanner for plain uncompressed `(text) Tj` / `[...] TJ` operators.
-priv fn scan_pdf_text_ops(src: [u8]) -> str {
+priv fn scan_pdf_text_ops_bounded(src: [u8], max_out: u64) -> str {
     let out = std.text.Builder.new()
     let n = src.len()
     let i: u64 = 0u64
-    while i < n {
+    while i < n && out.len() < max_out {
         let c = src[i]
         if c == 40u8 {
             i = scan_pdf_literal_op(src, i, mut out)
@@ -247,31 +253,58 @@ priv fn format_pdf_markdown(title: str, raw_text: str) -> str {
     "# ${title}\n\n${clean}"
 }
 
-priv fn extract_pdf_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, str> {
+priv fn is_fatal_pdf_stream_error(msg: str) -> bool {
+    let low = std.text.ascii_lower_str(msg)
+    low.contains("limit")
+        || low.contains("exceed")
+        || low.contains("bomb")
+        || low.contains("overflow")
+        || low.contains("cycle")
+        || low.contains("corrupt")
+        || low.contains("decompress")
+        || low.contains("flate")
+        || low.contains("zlib")
+        || low.contains("malformed")
+}
+
+priv fn extract_pdf_bytes_with_limit(bytes: [u8], filename: str, max_bytes: u64) -> Result<ExtractedDoc, str> {
     let doc = pdf.parse_doc(bytes) catch {
         e => return .Err("pdf parse failed: ${pdf.format_pdf_error(e)}")
     }
     let pages = pdf.collect_pages(bytes, mut doc) catch {
         e => return .Err("pdf page collection failed: ${pdf.format_pdf_error(e)}")
     }
+    if pages.len() > PDF_MAX_PAGES {
+        return .Err("pdf safety limit exceeded: page count > ${PDF_MAX_PAGES}")
+    }
     let meta = extract_pdf_meta(bytes, mut doc, pages.len())
     let warnings: Vec<str> = []
     if pages.is_empty() {
         warnings.push("pdf_has_zero_pages")
     }
-    let raw_out = std.bytes.Bytes.new()
+    let decode_cap = if max_bytes > 0u64 && max_bytes < PDF_MAX_DECODE_BYTES / 4u64 {
+        std.num.max(max_bytes * 4u64, 65_536u64)
+    } else {
+        PDF_MAX_DECODE_BYTES
+    }
+    let text_cap = std.num.min(PDF_MAX_TEXT_OUTPUT, decode_cap)
+    let raw_out = std.bytes.Bytes.with_capacity(std.num.min(bytes.len(), 65_536u64))
     let extracted_ok = true
     pdf.extract_all_text_with_limits(
         bytes,
         mut doc,
         pages.view_of(),
         mut raw_out,
-        PDF_MAX_DECODE_BYTES,
-        PDF_MAX_TEXT_OUTPUT,
+        decode_cap,
+        text_cap,
     ) catch {
         e => {
+            let err_str = pdf.format_pdf_error(e)
+            if is_fatal_pdf_stream_error(err_str) {
+                return .Err("pdf stream safety error: ${err_str}")
+            }
             extracted_ok = false
-            warnings.push("pdf_text_stream_warning: ${pdf.format_pdf_error(e)}")
+            warnings.push("pdf_text_stream_warning: ${err_str}")
         }
     }
     let text = if extracted_ok {
@@ -280,7 +313,7 @@ priv fn extract_pdf_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, st
         ""
     }
     let final_text = if text.is_empty() {
-        scan_pdf_text_ops(bytes).trim()
+        scan_pdf_text_ops_bounded(bytes, text_cap).trim()
     } else {
         text
     }

@@ -97,6 +97,25 @@ pub fn row_bool(row: bsqlite.OutRow, idx: u64) -> bool {
     row_i64(row, idx) != 0i64
 }
 
+/// Reads a single column directly from an active `bsqlite.Statement` as UTF-8 text without `OutRow` allocation.
+pub fn stmt_col_str(st: bsqlite.Statement, col: u32) -> str fails { bsqlite.Error } {
+    match st.column(col)? {
+        .Text(bs) | .Blob(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        .Null => ""
+    }
+}
+
+/// Reads a single column directly from an active `bsqlite.Statement` as `i64` without `OutRow` allocation.
+pub fn stmt_col_i64(st: bsqlite.Statement, col: u32) -> i64 fails { bsqlite.Error } {
+    match st.column(col)? {
+        .Int(n) => n
+        .Real(f) => if std.f64.is_finite(f) { f.to_i64() } else { 0i64 }
+        .Null | .Text(_) | .Blob(_) => 0i64
+    }
+}
+
 /// Safely finalizes a prepared `bsqlite.Statement` on its owning `Database`.
 pub fn finish_statement_quiet(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
     let cur = move st

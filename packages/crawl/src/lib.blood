@@ -16,6 +16,8 @@ pub struct ScrapeOptions {
     pub screenshot: bool = false
     pub cache_ttl_ms: i64 = 300_000i64
     pub timeout_ms: i64 = 15_000i64
+    pub max_response_bytes: u64 = 4_194_304u64
+    pub max_redirects: u64 = 5u64
     pub user_agent: str = "BloodKitCrawl/0.1"
     pub browser_backend: bloodkit.browser.BrowserBackend = .Auto
     pub browser_binary: str = ""
@@ -138,11 +140,19 @@ priv fn build_scrape_http_opts(opts: ScrapeOptions, if_none_match: str) -> blood
     if !if_none_match.trim().is_empty() {
         headers.push(bloodkit.http.HttpHeader { name: "If-None-Match", value: if_none_match.trim() })
     }
+    let resp_cap = if opts.max_response_bytes == 0u64 {
+        4_194_304u64
+    } else if opts.max_response_bytes > 16_777_216u64 {
+        16_777_216u64
+    } else {
+        opts.max_response_bytes
+    }
+    let redir_cap = if opts.max_redirects > 10u64 { 10u64 } else { opts.max_redirects }
     bloodkit.http.ClientOptions {
         allow_loopback: opts.allow_loopback,
         timeout_ms: if opts.timeout_ms <= 0i64 { 15_000i64 } else { opts.timeout_ms },
-        max_response_bytes: 4_194_304u64,
-        max_redirects: 5u64,
+        max_response_bytes: resp_cap,
+        max_redirects: redir_cap,
         headers: headers,
     }
 }
@@ -195,15 +205,21 @@ priv fn try_cache_hit(
     url: str,
     opts: ScrapeOptions,
     t0: i64,
-) -> (Option<ScrapeResult>, Option<CachedPage>) needs { std.sys.Fs, std.sys.Clock } {
-    let cached_opt = lookup_crawl_cache(mut db, url)
-    let .Some(cached) = cached_opt else { return (.None, .None) }
+) -> (Option<ScrapeResult>, Option<CachedPage>, bool) needs { std.sys.Fs, std.sys.Clock } {
+    let cached_opt = match lookup_crawl_cache_status(mut db, url) {
+        .Ok(opt) => opt
+        .Err(_) => {
+            let _ = init_crawl_cache(mut db)
+            return (.None, .None, true)
+        }
+    }
+    let .Some(cached) = cached_opt else { return (.None, .None, false) }
     let age_ms = t0 - cached.cached_at_ms
     let usable_mode = !opts.screenshot && (!opts.render_js || cached.fetched_via == "browser")
     if opts.cache_ttl_ms > 0i64 && usable_mode && age_ms >= 0i64 && age_ms <= opts.cache_ttl_ms {
-        return (.Some(cached_page_to_result(cached, 0u16, "cache", now_ms() - t0)), .None)
+        return (.Some(cached_page_to_result(cached, 0u16, "cache", now_ms() - t0)), .None, false)
     }
-    (.None, .Some(cached))
+    (.None, .Some(cached), false)
 }
 
 priv fn finish_304_revalidation(
@@ -258,8 +274,7 @@ priv fn scrape_page_with_pool(
     if validate_crawl_url_safe(url, opts.allow_loopback) is .Err(err_msg) {
         return scrape_err(url, 0u16, err_msg, t0)
     }
-    let _ = init_crawl_cache(mut db)
-    let (hit_opt, stale_opt) = try_cache_hit(mut db, url, opts, t0)
+    let (hit_opt, stale_opt, _) = try_cache_hit(mut db, url, opts, t0)
     if hit_opt is .Some(hit) { return hit }
 
     let stale_etag = match stale_opt {

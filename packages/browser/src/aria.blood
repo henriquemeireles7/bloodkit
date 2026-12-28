@@ -90,10 +90,9 @@ priv fn format_ref_id(n: u64) -> str {
 /// Formats accessibility nodes into compact agent-friendly lines with `[ref=eN]` lookup table.
 pub fn format_aria_tree(nodes: Vec<AriaNode>, interactive_only: bool) -> AriaTreeResult {
     let n = nodes.len()
-    let lines: Vec<str> = Vec.with_capacity(n)
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(n)
     let refs: Vec<AriaRef> = Vec.with_capacity(n)
-    let text_buf = std.bytes.Bytes.with_capacity(n * 48u64)
-    let line_buf = std.bytes.Bytes.with_capacity(96u64)
+    let text_buf = std.bytes.Bytes.with_capacity(n * 56u64)
     let next_ref: u64 = 1u64
     for node in nodes {
         if interactive_only && !node.interactive {
@@ -112,25 +111,29 @@ pub fn format_aria_tree(nodes: Vec<AriaNode>, interactive_only: bool) -> AriaTre
         } else {
             0u64
         }
-        line_buf.clear()
-        write_aria_line_into(mut line_buf, node, ref_num)
-        if !lines.is_empty() { text_buf.push_byte('\n') }
-        text_buf.push_bytes(line_buf.view_of())
-        lines.push(std.text.from_utf8_lossy(line_buf.view_of()))
+        if !spans.is_empty() { text_buf.push_byte('\n') }
+        let start = text_buf.len()
+        write_aria_line_into(mut text_buf, node, ref_num)
+        spans.push((start, text_buf.len()))
+    }
+    let full_text = std.bytes.Bytes.into_str_lossy(move text_buf)
+    let lines: Vec<str> = Vec.with_capacity(spans.len())
+    for sp in spans {
+        lines.push(full_text[sp.0..sp.1].clone())
     }
     AriaTreeResult {
-        text: std.bytes.Bytes.into_str_lossy(move text_buf),
+        text: full_text,
         lines: lines,
         refs: refs,
     }
 }
 
-/// Parses `"@e1"` or `"e1"` into canonical `"e1"`, rejecting malformed references.
+/// Parses `"@e1"` or `"e1"` into canonical `"e1"`, rejecting malformed or overflowing references.
 pub fn parse_aria_ref(raw: str) -> str fails { BrowserError } {
     let bs: [u8] = raw
     let (s, e) = trim_ascii_range(bs)
     let start = if s < e && bs[s] == '@' { s + 1u64 } else { s }
-    if e - start < 2u64 || bs[start] != 'e' {
+    if e - start < 2u64 || e - start > 12u64 || bs[start] != 'e' {
         fail browser_err("invalid_aria_ref", "ARIA ref must match e<positive-int> or @e<positive-int>")
     }
     let acc: u64 = 0u64

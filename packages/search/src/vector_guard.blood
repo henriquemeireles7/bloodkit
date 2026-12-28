@@ -1,0 +1,183 @@
+namespace bloodkit.search
+
+// ---------------------------------------------------------------------------
+// Protected-Prefix Canonicalization, Vector Validation & Precomputed-Norm SIMD Cosine
+// ---------------------------------------------------------------------------
+
+pub const MAX_VECTOR_DIMS: u64 = 8192u64
+const SIMD_FOLD_BYTES: u64 = 1024u64
+const SUBNORMAL_FLOOR: f64 = 1e-20
+
+priv fn has_ctrl_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn canonicalize_doc_id(raw: str) -> str {
+    let trimmed = raw.trim()
+    let bs: [u8] = trimmed
+    let segs: Vec<str> = []
+    let n = bs.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bs[i] == 47u8 || bs[i] == 92u8) { i += 1u64 }
+        let start = i
+        while i < n && bs[i] != 47u8 && bs[i] != 92u8 { i += 1u64 }
+        if i > start {
+            let seg = std.text.ascii_lower_str(trimmed[start..i].clone())
+            if seg == "." { continue }
+            if seg == ".." {
+                if !segs.is_empty() { let _ = try segs.pop() }
+                continue
+            }
+            segs.push(seg)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for k in 0u64..segs.len() {
+        if k > 0u64 { out.push_byte(47u8) }
+        out.push_str(segs[k])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn prefix_ends_with_sep(raw: str) -> bool {
+    let t = raw.trim()
+    let bs: [u8] = t
+    !bs.is_empty() && (bs[bs.len() - 1u64] == 47u8 || bs[bs.len() - 1u64] == 92u8)
+}
+
+/// Returns true if `id` contains NUL/control bytes or matches any non-empty protected prefix
+/// after normalizing case, backslashes, repeated/leading slashes, `.` and `..` segments.
+pub fn is_protected_doc_id(id: str, protected_prefixes: [str]) -> bool {
+    if has_ctrl_or_nul(id) { return true }
+    let norm_id = canonicalize_doc_id(id)
+    for prefix in protected_prefixes {
+        if prefix.trim().is_empty() { continue }
+        let norm_p = canonicalize_doc_id(prefix)
+        if norm_p.is_empty() { continue }
+        if prefix_ends_with_sep(prefix) {
+            if norm_id == norm_p || norm_id.starts_with("${norm_p}/") {
+                return true
+            }
+        } else if norm_id.starts_with(norm_p) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_search_vector(vec_f32_le: [u8], expected_dims: u64) -> Result<u64, str> {
+    let n = vec_f32_le.len()
+    if n == 0u64 || (n & 3u64) != 0u64 {
+        return .Err("invalid f32 little-endian vector alignment or empty")
+    }
+    let dims = n >> 2u64
+    if dims > MAX_VECTOR_DIMS || expected_dims > MAX_VECTOR_DIMS {
+        return .Err("vector dimensions exceed safety limit of ${MAX_VECTOR_DIMS}")
+    }
+    if !clot.lib.search.validate_f32_le(vec_f32_le, expected_dims) {
+        return .Err("invalid f32 little-endian vector (NaN, Inf, zero norm, or dim mismatch)")
+    }
+    .Ok(dims)
+}
+
+@inline
+priv fn read_f32_le(raw: [u8], off: u64) -> f32 {
+    let b0 = raw[off].to_u32()
+    let b1 = raw[off + 1u64].to_u32() << 8u32
+    let b2 = raw[off + 2u64].to_u32() << 16u32
+    let b3 = raw[off + 3u64].to_u32() << 24u32
+    std.f32.from_bits(b0 | b1 | b2 | b3)
+}
+
+priv fn precompute_vec_norm(a: [u8]) -> f64 {
+    let n = a.len()
+    let aa: f64 = 0.0
+    let i: u64 = 0u64
+    let simd_end = n - (n & 15u64)
+    while i < simd_end {
+        let block_end = if i + SIMD_FOLD_BYTES < simd_end { i + SIMD_FOLD_BYTES } else { simd_end }
+        let vaa = std.simd.f32x4.splat(0.0f32)
+        let j = i
+        while j < block_end {
+            let va = std.simd.f32x4.load(a, j)
+            vaa = std.simd.f32x4.fma(va, va, vaa)
+            j += 16u64
+        }
+        aa += std.simd.f32x4.reduce_add(vaa).to_f64()
+        i = block_end
+    }
+    while i < n {
+        let fa = read_f32_le(a, i).to_f64()
+        aa += fa * fa
+        i += 4u64
+    }
+    if !std.f64.is_finite(aa) || aa < SUBNORMAL_FLOOR { 0.0 } else { std.f64.sqrt(aa) }
+}
+
+priv fn simd_dot_bb_block(a: [u8], b: [u8], start: u64, end: u64) -> (f64, f64) {
+    let vdot0 = std.simd.f32x4.splat(0.0f32)
+    let vbb0 = std.simd.f32x4.splat(0.0f32)
+    let vdot1 = std.simd.f32x4.splat(0.0f32)
+    let vbb1 = std.simd.f32x4.splat(0.0f32)
+    let i = start
+    while i + 32u64 <= end {
+        let va0 = std.simd.f32x4.load(a, i)
+        let vb0 = std.simd.f32x4.load(b, i)
+        let va1 = std.simd.f32x4.load(a, i + 16u64)
+        let vb1 = std.simd.f32x4.load(b, i + 16u64)
+        vdot0 = std.simd.f32x4.fma(va0, vb0, vdot0)
+        vbb0 = std.simd.f32x4.fma(vb0, vb0, vbb0)
+        vdot1 = std.simd.f32x4.fma(va1, vb1, vdot1)
+        vbb1 = std.simd.f32x4.fma(vb1, vb1, vbb1)
+        i += 32u64
+    }
+    while i < end {
+        let va = std.simd.f32x4.load(a, i)
+        let vb = std.simd.f32x4.load(b, i)
+        vdot0 = std.simd.f32x4.fma(va, vb, vdot0)
+        vbb0 = std.simd.f32x4.fma(vb, vb, vbb0)
+        i += 16u64
+    }
+    (
+        std.simd.f32x4.reduce_add(vdot0 + vdot1).to_f64(),
+        std.simd.f32x4.reduce_add(vbb0 + vbb1).to_f64(),
+    )
+}
+
+priv fn cosine_with_qnorm(a: [u8], b: [u8], q_norm: f64) -> f64 {
+    if q_norm <= 0.0 {
+        return clot.lib.search.cosine_f32_le(a, b)
+    }
+    let n = a.len()
+    let dot: f64 = 0.0
+    let bb: f64 = 0.0
+    let i: u64 = 0u64
+    let simd_end = n - (n & 15u64)
+    while i < simd_end {
+        let block_end = if i + SIMD_FOLD_BYTES < simd_end { i + SIMD_FOLD_BYTES } else { simd_end }
+        let (bd, b_norm) = simd_dot_bb_block(a, b, i, block_end)
+        dot += bd
+        bb += b_norm
+        i = block_end
+    }
+    while i < n {
+        let fa = read_f32_le(a, i).to_f64()
+        let fb = read_f32_le(b, i).to_f64()
+        dot += fa * fb
+        bb += fb * fb
+        i += 4u64
+    }
+    if !std.f64.is_finite(dot) || !std.f64.is_finite(bb) || bb < SUBNORMAL_FLOOR {
+        return clot.lib.search.cosine_f32_le(a, b)
+    }
+    let denom = q_norm * std.f64.sqrt(bb)
+    if !std.f64.is_finite(denom) || denom <= 0.0 {
+        return clot.lib.search.cosine_f32_le(a, b)
+    }
+    std.f64.clamp(dot / denom, -1.0, 1.0)
+}

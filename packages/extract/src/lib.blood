@@ -118,28 +118,35 @@ priv fn filename_stem(filename: str) -> str {
     base
 }
 
+priv fn trim_ascii_slice_bounds(b: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && (b[s] == 32u8 || b[s] == 9u8 || b[s] == 13u8) { s += 1u64 }
+    while e > s && (b[e - 1u64] == 32u8 || b[e - 1u64] == 9u8 || b[e - 1u64] == 13u8) { e -= 1u64 }
+    (s, e)
+}
+
 priv fn normalize_markdown_whitespace(raw: str) -> str {
     let b: [u8] = raw
-    let out = std.text.Builder.with_capacity(b.len())
+    let out = std.bytes.Bytes.with_capacity(b.len())
     let blank_run: u64 = 0u64
     let n = b.len()
     let i: u64 = 0u64
     while i < n {
         let end = std.bytes.find_byte(b, i, n, 10u8)
-        let line_end = if end > i && b[end - 1u64] == 13u8 { end - 1u64 } else { end }
-        let line = raw[i..line_end].trim()
-        if line.is_empty() {
+        let (ls, le) = trim_ascii_slice_bounds(b, i, end)
+        if ls >= le {
             blank_run += 1u64
         } else {
             if out.len() > 0u64 {
                 if blank_run > 0u64 { out.push_str("\n\n") } else { out.push_byte(10u8) }
             }
-            out.push_str(line)
+            out.push_bytes(b[ls..le])
             blank_run = 0u64
         }
         i = if end < n { end + 1u64 } else { n }
     }
-    out.finish()
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 // ---------- Kind Detection ----------
@@ -241,9 +248,17 @@ pub fn detect_kind(bytes: [u8], filename: str, mime_hint: str) -> str {
 // ---------- Markdown Table Rendering (Shared by CSV & XLSX) ----------
 
 priv fn push_md_cell(mut out: std.text.Builder, cell: str) {
-    let trimmed = cell.trim()
-    let b: [u8] = trimmed
-    for c in b {
+    let b: [u8] = cell
+    let (s, e) = trim_ascii_slice_bounds(b, 0u64, b.len())
+    if s >= e { return }
+    let special = std.bytes.find_byte3(b, s, e, 124u8, 10u8, 13u8)
+    if special >= e {
+        out.push_str(cell[s..e])
+        return
+    }
+    let i = s
+    while i < e {
+        let c = b[i]
         if c == 124u8 {
             out.push_str("\\|")
         } else if c == 10u8 || c == 13u8 {
@@ -251,6 +266,7 @@ priv fn push_md_cell(mut out: std.text.Builder, cell: str) {
         } else {
             out.push_byte(c)
         }
+        i += 1u64
     }
 }
 
@@ -322,14 +338,19 @@ priv fn extract_html_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, s
     })
 }
 
-priv fn extract_xlsx_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, str> {
+priv fn extract_xlsx_bytes(bytes: [u8], filename: str, max_bytes: u64) -> Result<ExtractedDoc, str> {
+    let _ = validate_xlsx_zip_safety(bytes, max_bytes)?
     let book = clot.lib.xlsx.open(bytes) catch {
         _ => return .Err("xlsx parse failed: invalid workbook archive")
     }
     let names = book.sheet_names()
-    let out = std.text.Builder.with_capacity(512u64)
+    if names.len() > XLSX_MAX_SHEETS {
+        return .Err("xlsx safety limit exceeded: too many worksheets")
+    }
+    let out = std.text.Builder.with_capacity(1024u64)
     let total_rows: u64 = 0u64
     let max_cols: u64 = 0u64
+    let out_cap = std.num.min(XLSX_MAX_UNCOMPRESSED_BYTES, if max_bytes > 0u64 { std.num.max(max_bytes * 8u64, 65_536u64) } else { XLSX_MAX_UNCOMPRESSED_BYTES })
     for i in 0u64..names.len() {
         let sheet = book.sheet_at(i) catch {
             _ => return .Err("xlsx parse failed: unreadable sheet ${i}")
@@ -339,8 +360,14 @@ priv fn extract_xlsx_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, s
         out.push_str(sheet.name)
         out.push_str("\n\n")
         let rows = sheet.to_rows()
+        if rows.len() > XLSX_MAX_TOTAL_ROWS || total_rows + rows.len() > XLSX_MAX_TOTAL_ROWS {
+            return .Err("xlsx safety limit exceeded: too many rows")
+        }
         total_rows += rows.len()
         let cols = render_markdown_table(mut out, rows.view_of())
+        if out.len() > out_cap {
+            return .Err("xlsx safety limit exceeded: extracted markdown output too large")
+        }
         if cols > max_cols { max_cols = cols }
     }
     let w = std.json.Writer.with_capacity(256u64)
@@ -398,12 +425,13 @@ priv fn is_url_str(s: str) -> bool {
     s.starts_with("http://") || s.starts_with("https://")
 }
 
-priv fn collect_xml_token_links(tok: xml.Token, buf: [u8], mut links: Vec<str>) {
+priv fn collect_xml_token_links(tok: xml.Token, buf: [u8], mut links: Vec<str>, mut seen: Set<str>) {
     let attrs = tok.attrs(buf)
     while attrs.next(buf) is .Some(attr) {
         if attr.named(buf, "href") || attr.named(buf, "url") || attr.named(buf, "src") {
             let val = attr.value(buf).trim()
-            if is_url_str(val) && !links.contains(val) {
+            if is_url_str(val) && !seen.contains(val) {
+                seen.insert(val.clone())
                 links.push(val)
             }
         }
@@ -426,20 +454,17 @@ priv struct XmlAccum {
     out: std.text.Builder
     stack: Vec<str>
     links: Vec<str>
+    seen_links: Set<str>
     root_tag: str
     title: str
     element_count: u64
-}
-
-priv fn xml_top_tag(stack: [str]) -> str {
-    if stack.is_empty() { "" } else { stack[stack.len() - 1u64].clone() }
 }
 
 priv fn record_xml_tag(mut st: XmlAccum, token: xml.Token, buf: [u8], push_stack: bool) {
     let name = std.text.from_utf8_lossy(token.local(buf))
     if st.root_tag.is_empty() { st.root_tag = name.clone() }
     st.element_count += 1u64
-    collect_xml_token_links(token, buf, mut st.links)
+    collect_xml_token_links(token, buf, mut st.links, mut st.seen_links)
     if push_stack { st.stack.push(name) }
 }
 
@@ -452,7 +477,7 @@ priv fn apply_xml_token(mut st: XmlAccum, token: xml.Token, buf: [u8]) {
         }
         xml.TokenKind.Text => {
             let decoded = xml.decode(token.content(buf))
-            let cur_tag = xml_top_tag(st.stack.view_of())
+            let cur_tag = if st.stack.is_empty() { "" } else { st.stack[st.stack.len() - 1u64] }
             if st.title.is_empty() && std.text.ascii_lower_str(cur_tag) == "title" {
                 st.title = decoded.trim()
             }
@@ -460,7 +485,8 @@ priv fn apply_xml_token(mut st: XmlAccum, token: xml.Token, buf: [u8]) {
         }
         xml.TokenKind.Cdata => {
             let raw = std.text.from_utf8_lossy(token.content(buf))
-            push_xml_text_line(mut st.out, raw, xml_top_tag(st.stack.view_of()))
+            let cur_tag = if st.stack.is_empty() { "" } else { st.stack[st.stack.len() - 1u64] }
+            push_xml_text_line(mut st.out, raw, cur_tag)
         }
         xml.TokenKind.Comment | xml.TokenKind.Pi | xml.TokenKind.Declaration => {}
     }
@@ -476,6 +502,7 @@ priv fn extract_xml_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, st
         out: std.text.Builder.with_capacity(bytes.len()),
         stack: [],
         links: [],
+        seen_links: Set.new(),
         root_tag: "",
         title: "",
         element_count: 0u64,
@@ -613,8 +640,8 @@ pub fn extract_bytes_with_limit(bytes: [u8], filename: str, mime_hint: str, max_
     let kind = detect_kind(bytes, filename, mime_hint)
     match kind {
         "html" => extract_html_bytes(bytes, filename)
-        "pdf" => extract_pdf_bytes(bytes, filename)
-        "xlsx" => extract_xlsx_bytes(bytes, filename)
+        "pdf" => extract_pdf_bytes_with_limit(bytes, filename, cap)
+        "xlsx" => extract_xlsx_bytes(bytes, filename, cap)
         "csv" => extract_csv_bytes(bytes, filename)
         "xml" => extract_xml_bytes(bytes, filename)
         "toml" => extract_toml_bytes(bytes, filename)
@@ -630,10 +657,20 @@ pub fn extract_bytes(bytes: [u8], filename: str, mime_hint: str) -> Result<Extra
     extract_bytes_with_limit(bytes, filename, mime_hint, DEFAULT_MAX_BYTES)
 }
 
+priv fn has_path_control_or_backslash(b: [u8]) -> bool {
+    for c in b {
+        if c < 32u8 || c == 127u8 || c == 92u8 { return true }
+    }
+    false
+}
+
 priv fn validate_extract_path(path: str) -> Result<str, str> {
     let b: [u8] = path
     if b.is_empty() {
         return .Err("path must not be empty")
+    }
+    if has_path_control_or_backslash(b) {
+        return .Err("path contains NUL, control bytes, or backslash")
     }
     if clot.lib.pathguard.is_sensitive_secret_path(path) {
         return .Err("refusing to extract sensitive secret path")
@@ -648,16 +685,33 @@ priv fn validate_extract_path(path: str) -> Result<str, str> {
     .Ok(norm)
 }
 
+priv fn check_no_symlink_in_path(clean: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let b: [u8] = clean
+    let n = b.len()
+    let i: u64 = if n > 0u64 && b[0u64] == 47u8 { 1u64 } else { 0u64 }
+    while i < n {
+        let slash = std.bytes.find_byte(b, i, n, 47u8)
+        let prefix = clean[0u64..slash].clone()
+        if !prefix.is_empty() && prefix != "/" {
+            if (try std.sys.Fs.lstat(prefix)) is .Ok(meta) {
+                if meta.kind is .Symlink {
+                    return .Err("symlinks are not permitted in extract_file path")
+                }
+            }
+        }
+        i = if slash < n { slash + 1u64 } else { n }
+    }
+    .Ok(true)
+}
+
 /// Safely reads and extracts a local file, rejecting traversal, NUL/control bytes,
-/// sensitive credential paths, symlinks, non-regular files, and oversized inputs.
+/// sensitive credential paths, target or ancestor symlinks, non-regular files, and oversized inputs.
 pub fn extract_file(path: str, max_bytes: u64) -> Result<ExtractedDoc, str> needs { std.sys.Fs } {
     let clean = match validate_extract_path(path) {
         .Ok(p) => p
         .Err(e) => return .Err(e)
     }
-    if (try std.sys.Fs.read_link(clean)).is_ok() {
-        return .Err("symlinks are not permitted for extract_file")
-    }
+    let _ = check_no_symlink_in_path(clean)?
     let st = std.sys.Fs.stat(clean) catch {
         _ => return .Err("failed to stat file: ${clean}")
     }

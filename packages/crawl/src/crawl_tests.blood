@@ -40,6 +40,25 @@ priv fn test_site_response(req_txt: str, port: u16) -> (str, bool) {
         let body = "<!doctype html><html><head><title>SPA Shell</title></head><body><div id=\"root\"></div><script>document.getElementById('root').innerHTML='<h1>Hydrated SPA</h1><p>Loaded dynamically by Chromium</p>';</script></body></html>"
         return (make_http_resp("200 OK", "text/html; charset=utf-8", "", body), false)
     }
+    if req_txt.starts_with("GET /loop-a ") {
+        return ("HTTP/1.1 302 Found\r\nLocation: /loop-b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", false)
+    }
+    if req_txt.starts_with("GET /loop-b ") {
+        return ("HTTP/1.1 302 Found\r\nLocation: /loop-a\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", false)
+    }
+    if req_txt.starts_with("GET /oversized ") {
+        let b = std.text.Builder.with_capacity(4096u64)
+        for _ in 0u64..128u64 { b.push_str("0123456789abcdef0123456789abcdef") }
+        return (make_http_resp("200 OK", "text/html; charset=utf-8", "", b.finish()), false)
+    }
+    if req_txt.starts_with("GET /evil-sitemap/sitemap.xml ") {
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset><url><loc>http://169.254.169.254/latest/meta-data/</loc></url><url><loc>http://169.254.169.254/evil.xml</loc></url><url><loc>file:///etc/passwd</loc></url><url><loc>javascript:alert(1)</loc></url><url><loc>https://evil.example/nested.xml</loc></url><url><loc>http://127.0.0.1:${port}/docs</loc></url></urlset>"
+        return (make_http_resp("200 OK", "application/xml; charset=utf-8", "", body), false)
+    }
+    if req_txt.starts_with("GET /robots-evil ") {
+        let body = "User-agent: *\nSitemap: http://127.0.0.1:${port}/evil-sitemap/sitemap.xml\nSitemap: http://169.254.169.254/robots-sm.xml\nSitemap: file:///etc/passwd.xml\n"
+        return (make_http_resp("200 OK", "text/plain; charset=utf-8", "", body), false)
+    }
     let home = "<!doctype html><html><head><title>BloodKit Home</title><meta name=\"description\" content=\"Fast native crawler\"><link rel=\"canonical\" href=\"http://127.0.0.1:${port}/\"></head><body><nav><a href=\"/nav-skip\">Nav Menu</a></nav><main><h1>BloodKit Home</h1><p>Native Blood Mini-Firecrawl engine with clean Markdown extraction.</p><a href=\"/docs\">Read Docs</a><a href=\"/private/secret\">Private Area</a><a href=\"/spa\">Launch SPA</a></main><footer>Copyright Footer Noise</footer></body></html>"
     (make_http_resp("200 OK", "text/html; charset=utf-8", "ETag: \"home-v1\"\r\n", home), false)
 }
@@ -228,5 +247,80 @@ test "live HTTPS smoke test: scrape https://example.com/ into clean Markdown" {
         assert res.title.contains("Example Domain")
         assert res.markdown.contains("Example Domain") || res.markdown.contains("documentation examples")
         std.sys.Stdio.eprintln("[crawl-https] https://example.com/ status=${res.status} via=${res.fetched_via} elapsed=${res.elapsed_ms}ms md_len=${res.markdown.len()}")
+    }
+}
+
+test "security hardening: redirect-loop cap, sitemap SSRF loc blocking, oversized response cap, and cache URL hygiene" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_crawl_cache(mut db) is .Ok(true)
+
+        // 1. crawl_cache rejects NUL, CRLF, control bytes, non-HTTP schemes; isolates SQLi safely
+        assert !is_valid_cache_url("http://127.0.0.1/bad\r\nX-Inject: 1")
+        assert !is_valid_cache_url("http://127.0.0.1/bad\0nul")
+        assert !is_valid_cache_url("file:///etc/passwd")
+        assert save_crawl_cache(mut db, ScrapeResult { ok: true, url: "http://127.0.0.1/bad\r\n", status: 200u16 }, 100i64).is_err()
+        assert save_crawl_cache(mut db, ScrapeResult { ok: true, url: "http://127.0.0.1/bad\0", status: 200u16 }, 100i64).is_err()
+        assert refresh_crawl_cache_ttl(mut db, "file:///etc/passwd", "\"e\"", 100i64).is_err()
+        let sqli_url = "http://127.0.0.1/x'OR'1'='1';DROP"
+        assert save_crawl_cache(mut db, ScrapeResult { ok: true, url: sqli_url.clone(), status: 200u16, title: "Safe" }, 100i64) is .Ok(true)
+        assert lookup_crawl_cache(mut db, sqli_url) is .Some(cp) && cp.title == "Safe"
+
+        scope {
+            let srv = fork { serve_crawl_fixture_loop(listener, port) }
+            // 2. Redirect loop (/loop-a -> /loop-b -> /loop-a) fails closed at max_redirects
+            let loop_res = scrape_page(mut db, "${base}/loop-a", ScrapeOptions {
+                allow_loopback: true,
+                auto_js_fallback: false,
+                max_redirects: 3u64,
+            })
+            assert !loop_res.ok && loop_res.error.contains("redirect")
+
+            // 3. Oversized response (> max_response_bytes) fails closed and is NOT cached
+            let over_res = scrape_page(mut db, "${base}/oversized", ScrapeOptions {
+                allow_loopback: true,
+                auto_js_fallback: false,
+                max_response_bytes: 512u64,
+            })
+            assert !over_res.ok && over_res.error.contains("max_response_bytes")
+            assert lookup_crawl_cache(mut db, "${base}/oversized").is_none()
+
+            // 4. Sitemap SSRF guard: attacker-injected 169.254.169.254, file://, javascript:, cross-origin .xml are ALL blocked
+            let fake_policy = clot.lib.html.RobotsPolicy {
+                disallow: [],
+                allow: [],
+                sitemaps: [
+                    "${base}/evil-sitemap/sitemap.xml",
+                    "http://169.254.169.254/evil.xml",
+                    "file:///etc/passwd.xml",
+                ],
+                crawl_delay_ms: 0u64,
+            }
+            let mapped_urls: Vec<str> = []
+            let seen: Map<str, u8> = Map.new()
+            let checked = collect_sitemap_urls(
+                fake_policy,
+                base,
+                MapOptions { allow_loopback: true, max_urls: 50u64 },
+                mut mapped_urls,
+                mut seen,
+            )
+            stop_crawl_fixture(port)
+            let _ = std.tasks.Task.join(move srv)
+            assert checked >= 1u64
+            assert mapped_urls.contains("${base}/docs")
+            for u in mapped_urls.view_of() {
+                assert !u.contains("169.254.169.254")
+                assert !u.starts_with("file:")
+                assert !u.starts_with("javascript:")
+                assert !u.contains("evil.example")
+            }
+        }
     }
 }

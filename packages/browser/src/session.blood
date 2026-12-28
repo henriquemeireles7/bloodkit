@@ -20,6 +20,7 @@ pub linear struct CdpSession {
     priv child: std.sys.IoChild
     priv ws_fd: std.os.Fd
     priv rx_buf: std.bytes.Bytes
+    priv rx_pos: u64
     priv next_id: u64
     pub port: u16
     pub ws_path: str
@@ -224,14 +225,21 @@ priv fn connect_cdp_websocket(
     move fd
 }
 
-priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
-    if n >= buf.len() {
-        buf.clear()
+priv fn advance_rx_cursor(mut sess: CdpSession, n: u64) {
+    sess.rx_pos += n
+    let len = sess.rx_buf.len()
+    if sess.rx_pos >= len {
+        sess.rx_buf.clear()
+        sess.rx_pos = 0u64
         return
     }
-    let next = std.bytes.Bytes.with_capacity(buf.len() - n)
-    next.push_bytes(buf.view_of()[n..buf.len()])
-    buf = move next
+    if sess.rx_pos >= 4096u64 && sess.rx_pos * 2u64 >= len {
+        let rem = len - sess.rx_pos
+        let next = std.bytes.Bytes.with_capacity(std.num.max(rem, 8192u64))
+        next.push_bytes(sess.rx_buf.view_of()[sess.rx_pos..len])
+        sess.rx_buf = move next
+        sess.rx_pos = 0u64
+    }
 }
 
 priv fn ws_read_one_frame(
@@ -239,10 +247,12 @@ priv fn ws_read_one_frame(
     deadline_ms: i64,
 ) -> WsFrame needs { std.sys.Net, std.sys.Clock } fails { BrowserError } {
     loop {
-        if sess.rx_buf.len() >= 2u64 {
-            match try ws_decode_server_frame(sess.rx_buf.view_of()) {
+        let avail = sess.rx_buf.len() - sess.rx_pos
+        if avail >= 2u64 {
+            let slice = sess.rx_buf.view_of()[sess.rx_pos..sess.rx_buf.len()]
+            match try ws_decode_server_frame(slice) {
                 .Ok(frame) => {
-                    consume_prefix(mut sess.rx_buf, frame.consumed)
+                    advance_rx_cursor(mut sess, frame.consumed)
                     return frame
                 }
                 .Err(e) => {
@@ -410,6 +420,7 @@ pub fn CdpSession.connect(
         child: move child,
         ws_fd: move ws_fd,
         rx_buf: move rx_buf,
+        rx_pos: 0u64,
         next_id: 1u64,
         port: info.port,
         ws_path: info.ws_path,

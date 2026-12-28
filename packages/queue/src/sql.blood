@@ -1,0 +1,301 @@
+namespace bloodkit.queue
+
+// ---------------------------------------------------------------------------
+// SQL Schema, Query Constants & Parameter Builders for bloodkit.queue
+// ---------------------------------------------------------------------------
+
+priv const SQL_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS bk_jobs (
+    id TEXT PRIMARY KEY,
+    queue TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    run_after_ms INTEGER NOT NULL DEFAULT 0,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_until_ms INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    result_json TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bk_jobs_imm
+    ON bk_jobs(queue, status, run_after_ms, priority DESC, created_at_ms ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_bk_jobs_leased
+    ON bk_jobs(queue, status, lease_until_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_jobs_idempotency
+    ON bk_jobs(queue, idempotency_key)
+    WHERE idempotency_key != '';
+"""
+
+priv const SQL_FIND_IDEM: str = "SELECT id FROM bk_jobs WHERE queue = ?1 AND idempotency_key = ?2 LIMIT 1"
+
+priv const SQL_INSERT_JOB: str = """
+INSERT INTO bk_jobs (
+    id, queue, kind, payload_json, idempotency_key, status,
+    priority, attempts, max_attempts, run_after_ms,
+    lease_owner, lease_until_ms, last_error, result_json,
+    created_at_ms, updated_at_ms
+) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?7, ?8, '', 0, '', '', ?9, ?9)
+"""
+
+priv const SQL_PICK_IMM: str = """
+SELECT id, queue, kind, payload_json, status, priority, attempts, max_attempts,
+       lease_owner, lease_until_ms, last_error, result_json, run_after_ms, created_at_ms
+FROM bk_jobs
+WHERE queue = ?1 AND status = 'queued' AND run_after_ms = 0
+ORDER BY priority DESC, created_at_ms ASC, id ASC
+LIMIT 1
+"""
+
+priv const SQL_PICK_DELAYED: str = """
+SELECT id, queue, kind, payload_json, status, priority, attempts, max_attempts,
+       lease_owner, lease_until_ms, last_error, result_json, run_after_ms, created_at_ms
+FROM bk_jobs
+WHERE queue = ?1 AND status = 'queued' AND run_after_ms > 0 AND run_after_ms <= ?2
+ORDER BY priority DESC, run_after_ms ASC, created_at_ms ASC, id ASC
+LIMIT 1
+"""
+
+priv const SQL_PICK_NEG_CLOCK: str = """
+SELECT id, queue, kind, payload_json, status, priority, attempts, max_attempts,
+       lease_owner, lease_until_ms, last_error, result_json, run_after_ms, created_at_ms
+FROM bk_jobs
+WHERE queue = ?1 AND status = 'queued' AND run_after_ms <= ?2
+ORDER BY priority DESC, run_after_ms ASC, created_at_ms ASC, id ASC
+LIMIT 1
+"""
+
+priv const SQL_PICK_EXPIRED: str = """
+SELECT id, queue, kind, payload_json, status, priority, attempts, max_attempts,
+       lease_owner, lease_until_ms, last_error, result_json, run_after_ms, created_at_ms
+FROM bk_jobs
+WHERE queue = ?1 AND status = 'leased' AND lease_until_ms <= ?2 AND attempts < max_attempts
+ORDER BY priority DESC, run_after_ms ASC, created_at_ms ASC, id ASC
+LIMIT 1
+"""
+
+priv const SQL_MARK_LEASED: str = """
+UPDATE bk_jobs
+SET status = 'leased',
+    attempts = ?1,
+    lease_owner = ?2,
+    lease_until_ms = ?3,
+    updated_at_ms = ?4
+WHERE id = ?5
+"""
+
+priv const SQL_HEARTBEAT: str = """
+UPDATE bk_jobs
+SET lease_until_ms = CASE WHEN lease_until_ms > ?1 THEN lease_until_ms ELSE ?1 END,
+    updated_at_ms = ?2
+WHERE id = ?3 AND status = 'leased' AND lease_owner = ?4 AND lease_until_ms > ?2
+"""
+
+priv const SQL_HEARTBEAT_FENCED: str = """
+UPDATE bk_jobs
+SET lease_until_ms = CASE WHEN lease_until_ms > ?1 THEN lease_until_ms ELSE ?1 END,
+    updated_at_ms = ?2
+WHERE id = ?3 AND status = 'leased' AND lease_owner = ?4 AND attempts = ?5 AND lease_until_ms > ?2
+"""
+
+priv const SQL_ACK_DONE: str = """
+UPDATE bk_jobs
+SET status = 'done',
+    result_json = ?1,
+    lease_owner = '',
+    lease_until_ms = 0,
+    updated_at_ms = ?2
+WHERE id = ?3 AND status = 'leased' AND lease_owner = ?4 AND lease_until_ms > ?2
+"""
+
+priv const SQL_ACK_DONE_FENCED: str = """
+UPDATE bk_jobs
+SET status = 'done',
+    result_json = ?1,
+    lease_owner = '',
+    lease_until_ms = 0,
+    updated_at_ms = ?2
+WHERE id = ?3 AND status = 'leased' AND lease_owner = ?4 AND attempts = ?5 AND lease_until_ms > ?2
+"""
+
+priv const SQL_LOAD_LEASED_ATTEMPTS: str = """
+SELECT attempts, max_attempts
+FROM bk_jobs
+WHERE id = ?1 AND status = 'leased' AND lease_owner = ?2 AND lease_until_ms > ?3
+LIMIT 1
+"""
+
+priv const SQL_FAIL_DEAD: str = """
+UPDATE bk_jobs
+SET status = 'dead',
+    last_error = ?1,
+    lease_owner = '',
+    lease_until_ms = 0,
+    updated_at_ms = ?2
+WHERE id = ?3 AND status = 'leased' AND lease_owner = ?4 AND lease_until_ms > ?2
+"""
+
+priv const SQL_FAIL_REQUEUE: str = """
+UPDATE bk_jobs
+SET status = 'queued',
+    last_error = ?1,
+    run_after_ms = ?2,
+    lease_owner = '',
+    lease_until_ms = 0,
+    updated_at_ms = ?3
+WHERE id = ?4 AND status = 'leased' AND lease_owner = ?5 AND lease_until_ms > ?3
+"""
+
+priv const SQL_RECLAIM_REQUEUE: str = """
+UPDATE bk_jobs
+SET status = 'queued',
+    lease_owner = '',
+    lease_until_ms = 0,
+    run_after_ms = ?1,
+    last_error = CASE WHEN last_error = '' THEN 'lease expired' ELSE last_error END,
+    updated_at_ms = ?1
+WHERE queue = ?2
+  AND status = 'leased'
+  AND lease_until_ms <= ?1
+  AND attempts < max_attempts
+"""
+
+priv const SQL_RECLAIM_DEAD: str = """
+UPDATE bk_jobs
+SET status = 'dead',
+    lease_owner = '',
+    lease_until_ms = 0,
+    last_error = CASE WHEN last_error = '' THEN 'lease expired after max attempts' ELSE last_error END,
+    updated_at_ms = ?1
+WHERE queue = ?2
+  AND status = 'leased'
+  AND lease_until_ms <= ?1
+  AND attempts >= max_attempts
+"""
+
+priv const SQL_LIST_DEAD: str = """
+SELECT id, queue, kind, payload_json, status, priority, attempts, max_attempts,
+       lease_owner, lease_until_ms, last_error, result_json
+FROM bk_jobs
+WHERE queue = ?1 AND status = 'dead'
+ORDER BY updated_at_ms DESC, id ASC
+LIMIT ?2
+"""
+
+priv const SQL_RETRY_DEAD: str = """
+UPDATE bk_jobs
+SET status = 'queued',
+    attempts = 0,
+    run_after_ms = ?1,
+    lease_owner = '',
+    lease_until_ms = 0,
+    last_error = '',
+    result_json = '',
+    updated_at_ms = ?1
+WHERE id = ?2 AND status = 'dead'
+"""
+
+priv const SQL_QUEUE_STATS: str = """
+SELECT status, COUNT(*)
+FROM bk_jobs
+WHERE queue = ?1
+GROUP BY status
+"""
+
+priv fn has_nul_byte(s: str) -> bool {
+    let bs: [u8] = s
+    std.bytes.find_byte(bs, 0u64, bs.len(), 0u8) < bs.len()
+}
+
+priv fn clamp_lease_ms(ms: i64) -> i64 {
+    if ms > MAX_LEASE_MS { MAX_LEASE_MS } else { ms }
+}
+
+priv fn validate_enqueue_spec(spec: JobSpec) -> Result<str, str> {
+    if spec.id.trim().is_empty() || has_nul_byte(spec.id) { return .Err("job id is required without NUL bytes") }
+    if spec.queue.trim().is_empty() || has_nul_byte(spec.queue) { return .Err("queue name is required without NUL bytes") }
+    if spec.kind.trim().is_empty() || has_nul_byte(spec.kind) { return .Err("job kind is required without NUL bytes") }
+    if spec.payload_json.trim().is_empty() { return .Err("payload_json must not be empty") }
+    if spec.max_attempts < 1i64 { return .Err("max_attempts must be at least 1") }
+    .Ok(spec.payload_json.clone())
+}
+
+priv fn build_insert_params(spec: JobSpec, payload: str, now_ms: i64) -> Vec<bsqlite.OwnedVal> {
+    let run_after = if spec.run_after_ms < 0i64 { 0i64 } else { spec.run_after_ms }
+    let max_att = if spec.max_attempts > MAX_ATTEMPTS_CAP { MAX_ATTEMPTS_CAP } else { spec.max_attempts }
+    [
+        bloodkit.sqlite.sql_text(spec.id),
+        bloodkit.sqlite.sql_text(spec.queue),
+        bloodkit.sqlite.sql_text(spec.kind),
+        bloodkit.sqlite.sql_text(payload),
+        bloodkit.sqlite.sql_text(spec.idempotency_key),
+        bloodkit.sqlite.sql_int(spec.priority),
+        bloodkit.sqlite.sql_int(max_att),
+        bloodkit.sqlite.sql_int(run_after),
+        bloodkit.sqlite.sql_int(now_ms),
+    ]
+}
+
+priv fn build_lease_update_params(
+    next_attempts: i64,
+    worker_id: str,
+    lease_until: i64,
+    now_ms: i64,
+    job_id: str,
+) -> Vec<bsqlite.OwnedVal> {
+    [
+        bloodkit.sqlite.sql_int(next_attempts),
+        bloodkit.sqlite.sql_text(worker_id),
+        bloodkit.sqlite.sql_int(lease_until),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(job_id),
+    ]
+}
+
+priv fn build_heartbeat_params(job_id: str, worker_id: str, extend_ms: i64, now_ms: i64) -> Vec<bsqlite.OwnedVal> {
+    [
+        bloodkit.sqlite.sql_int(now_ms + extend_ms),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(job_id),
+        bloodkit.sqlite.sql_text(worker_id),
+    ]
+}
+
+priv fn build_ack_params(job_id: str, worker_id: str, result_json: str, now_ms: i64) -> Vec<bsqlite.OwnedVal> {
+    [
+        bloodkit.sqlite.sql_text(result_json),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(job_id),
+        bloodkit.sqlite.sql_text(worker_id),
+    ]
+}
+
+priv fn build_fail_dead_params(job_id: str, worker_id: str, error_msg: str, now_ms: i64) -> Vec<bsqlite.OwnedVal> {
+    [
+        bloodkit.sqlite.sql_text(error_msg),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(job_id),
+        bloodkit.sqlite.sql_text(worker_id),
+    ]
+}
+
+priv fn build_fail_requeue_params(
+    job_id: str,
+    worker_id: str,
+    error_msg: str,
+    run_after_ms: i64,
+    now_ms: i64,
+) -> Vec<bsqlite.OwnedVal> {
+    [
+        bloodkit.sqlite.sql_text(error_msg),
+        bloodkit.sqlite.sql_int(run_after_ms),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(job_id),
+        bloodkit.sqlite.sql_text(worker_id),
+    ]
+}

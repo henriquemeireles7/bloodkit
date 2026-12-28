@@ -1,0 +1,129 @@
+namespace bloodkit.extract
+
+// ---------------------------------------------------------------------------
+// Pre-Decompression ZIP / XLSX Zip-Bomb & Traversal Guard (Zero Extra Deps)
+// ---------------------------------------------------------------------------
+
+const XLSX_MAX_ENTRIES: u64 = 512u64
+const XLSX_MAX_UNCOMPRESSED_BYTES: u64 = 16_777_216u64
+const XLSX_MAX_RATIO: u64 = 100u64
+const XLSX_RATIO_FLOOR_BYTES: u64 = 1_048_576u64
+const XLSX_MAX_SHEETS: u64 = 64u64
+const XLSX_MAX_TOTAL_ROWS: u64 = 50_000u64
+
+@inline
+priv fn read_u16_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64() | (b[off + 1u64].to_u64() << 8u64)
+}
+
+@inline
+priv fn read_u32_le(b: [u8], off: u64) -> u64 {
+    b[off].to_u64()
+        | (b[off + 1u64].to_u64() << 8u64)
+        | (b[off + 2u64].to_u64() << 16u64)
+        | (b[off + 3u64].to_u64() << 24u64)
+}
+
+priv fn is_safe_zip_entry_name(name: [u8]) -> bool {
+    let n = name.len()
+    if n == 0u64 || n > 512u64 { return false }
+    if name[0u64] == 47u8 || name[0u64] == 92u8 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let c = name[i]
+        if c == 0u8 || c == 92u8 || c < 32u8 || c == 127u8 { return false }
+        if c == 46u8 && i + 1u64 < n && name[i + 1u64] == 46u8 {
+            let before = i == 0u64 || name[i - 1u64] == 47u8
+            let after = i + 2u64 == n || name[i + 2u64] == 47u8
+            if before && after { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn find_eocd_offset(bytes: [u8]) -> Option<u64> {
+    let n = bytes.len()
+    if n < 22u64 { return .None }
+    let min_pos = if n > 65_557u64 { n - 65_557u64 } else { 0u64 }
+    let i = n - 22u64
+    loop {
+        if bytes[i] == 0x50u8 && bytes[i + 1u64] == 0x4Bu8 && bytes[i + 2u64] == 0x05u8 && bytes[i + 3u64] == 0x06u8 {
+            return .Some(i)
+        }
+        if i <= min_pos { break }
+        i -= 1u64
+    }
+    .None
+}
+
+priv fn check_entry_sizes(
+    comp: u64,
+    uncomp: u64,
+    mut total_uncomp: u64,
+    limit: u64,
+) -> Result<bool, str> {
+    if uncomp == 0xFFFF_FFFFu64 || comp == 0xFFFF_FFFFu64 {
+        return .Err("xlsx zip-bomb guard: ZIP64 oversized entry rejected")
+    }
+    if uncomp > limit || total_uncomp > limit - uncomp {
+        return .Err("xlsx zip-bomb guard: uncompressed payload exceeds safety limit")
+    }
+    if uncomp >= XLSX_RATIO_FLOOR_BYTES {
+        let denom = if comp == 0u64 { 1u64 } else { comp }
+        if uncomp / denom > XLSX_MAX_RATIO {
+            return .Err("xlsx zip-bomb guard: excessive compression ratio rejected")
+        }
+    }
+    total_uncomp += uncomp
+    .Ok(true)
+}
+
+/// Inspects the ZIP Central Directory before decompression to block zip bombs,
+/// excessive entry counts, high compression ratios, and path-traversal entry names.
+pub fn validate_xlsx_zip_safety(bytes: [u8], max_bytes: u64) -> Result<bool, str> {
+    let eocd = find_eocd_offset(bytes) ?? return .Err("xlsx parse failed: missing ZIP end-of-central-directory")
+    let entries = read_u16_le(bytes, eocd + 10u64)
+    if entries == 0u64 || entries > XLSX_MAX_ENTRIES {
+        return .Err("xlsx zip-bomb guard: entry count out of safe bounds (1..=512)")
+    }
+    let cd_size = read_u32_le(bytes, eocd + 12u64)
+    let cd_off = read_u32_le(bytes, eocd + 16u64)
+    if cd_off >= bytes.len() || cd_size > bytes.len() - cd_off {
+        return .Err("xlsx parse failed: invalid ZIP central directory bounds")
+    }
+    let scaled = if max_bytes > 0u64 && max_bytes < XLSX_MAX_UNCOMPRESSED_BYTES / 8u64 {
+        std.num.max(max_bytes * 8u64, 65_536u64)
+    } else {
+        XLSX_MAX_UNCOMPRESSED_BYTES
+    }
+    let limit = std.num.min(XLSX_MAX_UNCOMPRESSED_BYTES, scaled)
+    let pos = cd_off
+    let cd_end = cd_off + cd_size
+    let total_uncomp: u64 = 0u64
+    let seen: u64 = 0u64
+    while pos + 46u64 <= cd_end && seen < entries {
+        if bytes[pos] != 0x50u8 || bytes[pos + 1u64] != 0x4Bu8 || bytes[pos + 2u64] != 0x01u8 || bytes[pos + 3u64] != 0x02u8 {
+            return .Err("xlsx parse failed: malformed ZIP central directory entry")
+        }
+        let comp = read_u32_le(bytes, pos + 20u64)
+        let uncomp = read_u32_le(bytes, pos + 24u64)
+        let nlen = read_u16_le(bytes, pos + 28u64)
+        let xlen = read_u16_le(bytes, pos + 30u64)
+        let clen = read_u16_le(bytes, pos + 32u64)
+        let header_end = pos + 46u64
+        if nlen > cd_end - header_end || xlen + clen > cd_end - header_end - nlen {
+            return .Err("xlsx parse failed: truncated ZIP central directory metadata")
+        }
+        if !is_safe_zip_entry_name(bytes[header_end..(header_end + nlen)]) {
+            return .Err("xlsx zip-bomb guard: unsafe ZIP entry path rejected")
+        }
+        let _ = check_entry_sizes(comp, uncomp, mut total_uncomp, limit)?
+        pos = header_end + nlen + xlen + clen
+        seen += 1u64
+    }
+    if seen != entries {
+        return .Err("xlsx parse failed: central directory entry count mismatch")
+    }
+    .Ok(true)
+}

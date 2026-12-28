@@ -238,7 +238,7 @@ test "extract_bytes handles invalid PDF, malformed XML, bad paths, and plain tex
     assert unclosed_doc.warnings.contains("xml_unclosed_elements")
 
     let tj_ops: [u8] = "BT [(Blood) -20 (Kit)] TJ (Line Two) Tj ET"
-    let scanned = scan_pdf_text_ops(tj_ops)
+    let scanned = scan_pdf_text_ops_bounded(tj_ops, PDF_MAX_TEXT_OUTPUT)
     assert scanned.contains("BloodKit")
     assert scanned.contains("Line Two")
 
@@ -253,4 +253,92 @@ test "extract_bytes handles invalid PDF, malformed XML, bad paths, and plain tex
     let tmeta = std.json.Cursor.new(txt_doc.metadata_json)
     assert tmeta.field("line_count").as_u64()? == 3u64
     assert tmeta.field("word_count").as_u64()? == 4u64
+}
+
+priv fn build_zip_bomb_xlsx() -> Vec<u8> {
+    let a = zip.Archive.new()
+    add_zip_entry(mut a, "[Content_Types].xml", "<?xml version=\"1.0\"?><Types/>")
+    add_zip_entry(
+        mut a,
+        "xl/workbook.xml",
+        "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Bomb\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+    )
+    // Highly compressible 1.5 MiB payload of repeated spaces compresses to ~2 KB (ratio > 500x)
+    let big = std.bytes.Bytes.with_capacity(1_572_864u64)
+    for _ in 0u64..1_572_864u64 { big.push_byte(32u8) }
+    let _ = try a.put("xl/worksheets/sheet1.xml", big.view_of(), .Deflated)
+    a.to_bytes()
+}
+
+priv fn build_traversal_xlsx() -> Vec<u8> {
+    let a = zip.Archive.new()
+    add_zip_entry(mut a, "xl/workbook.xml", "<workbook/>")
+    add_zip_entry(mut a, "../escape.txt", "pwned")
+    a.to_bytes()
+}
+
+priv fn build_malformed_flate_pdf() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let off1 = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let off2 = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let off3 = out.len()
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n")
+    let off4 = out.len()
+    out.push_str("4 0 obj\n<< /Filter /FlateDecode /Length 8 >>\nstream\n")
+    out.push_bytes([0x78u8, 0x9cu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8])
+    out.push_str("\nendstream\nendobj\n")
+    let xref_pos = out.len()
+    out.push_str("xref\n0 5\n0000000000 65535 f \n")
+    push_xref_entry(mut out, off1)
+    push_xref_entry(mut out, off2)
+    push_xref_entry(mut out, off3)
+    push_xref_entry(mut out, off4)
+    out.push_str("trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n${xref_pos}\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "security hardening: XLSX zip-bomb & traversal, malformed PDF xref/stream bomb, and ancestor symlink traversal" {
+    // 1. Zip-bomb XLSX (1.5 MiB compressed into ~2 KB) rejected BEFORE decompression!
+    let bomb = build_zip_bomb_xlsx()
+    assert bomb.len() < 16_384u64
+    assert validate_xlsx_zip_safety(bomb.view_of(), DEFAULT_MAX_BYTES).is_err()
+    assert extract_bytes(bomb.view_of(), "bomb.xlsx", "").is_err()
+
+    // 2. ZIP entry path traversal rejected fail-closed
+    let trav_xlsx = build_traversal_xlsx()
+    assert validate_xlsx_zip_safety(trav_xlsx.view_of(), DEFAULT_MAX_BYTES).is_err()
+    assert extract_bytes(trav_xlsx.view_of(), "trav.xlsx", "").is_err()
+
+    // 3. Malformed PDF xref bomb & corrupt FlateDecode stream rejected fail-closed
+    let xref_bomb: [u8] = "%PDF-1.4\nxref\n0 999999999\ntrailer\n<< /Size 999999999 /Root 1 0 R >>\nstartxref\n9\n%%EOF\n"
+    assert extract_bytes(xref_bomb, "xref-bomb.pdf", "application/pdf").is_err()
+    let bad_flate = build_malformed_flate_pdf()
+    assert extract_bytes(bad_flate.view_of(), "corrupt-flate.pdf", "application/pdf").is_err()
+
+    // 4. extract_file rejects NUL, CRLF, backslash, direct symlink, AND parent-dir symlink traversal
+    provide { std.sys.Host } {
+        assert extract_file("bad\r\npath.txt", 4096u64).is_err()
+        assert extract_file("foo\\..\\bar.txt", 4096u64).is_err()
+
+        let tmp = std.r#test.TempDir.with_prefix("bk-extract-sym-")?
+        let root = tmp.path().clone()
+        let real_dir = std.path.join(root, "real_dir")
+        let _ = try std.sys.Fs.make_dir_all(real_dir)
+        let real_file = std.path.join(real_dir, "ok.txt")
+        let _ = try std.sys.write_text(real_file, "safe content")
+
+        let direct_link = std.path.join(root, "direct_link.txt")
+        let dir_link = std.path.join(root, "dir_link")
+        let sym1_ok = (try std.sys.Fs.symlink(real_file, direct_link)).is_ok()
+        let sym2_ok = (try std.sys.Fs.symlink(real_dir, dir_link)).is_ok()
+        let direct_res = extract_file(direct_link, 4096u64)
+        let parent_sym_res = extract_file(std.path.join(dir_link, "ok.txt"), 4096u64)
+        tmp.close()?
+        assert sym1_ok && sym2_ok
+        assert direct_res.is_err()
+        assert parent_sym_res.is_err()
+    }
 }

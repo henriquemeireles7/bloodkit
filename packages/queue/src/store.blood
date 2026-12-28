@@ -1,0 +1,503 @@
+namespace bloodkit.queue
+
+// ---------------------------------------------------------------------------
+// High-Throughput QueueStore: Pre-Compiled Cached SQLite Prepared Statements
+// ---------------------------------------------------------------------------
+
+/// Reusable linear handle wrapping `bsqlite.Database` with pre-compiled cached
+/// prepared statements for zero-reparse WAL enqueue, lease, heartbeat, ack, and fail.
+pub linear struct QueueStore {
+    priv db: bsqlite.Database
+    priv st_insert: bsqlite.Statement
+    priv st_find_idem: bsqlite.Statement
+    priv st_pick_imm: bsqlite.Statement
+    priv st_pick_delayed: bsqlite.Statement
+    priv st_pick_expired: bsqlite.Statement
+    priv st_mark_leased: bsqlite.Statement
+    priv st_heartbeat: bsqlite.Statement
+    priv st_ack_done: bsqlite.Statement
+    priv st_load_attempts: bsqlite.Statement
+    priv st_fail_dead: bsqlite.Statement
+    priv st_fail_requeue: bsqlite.Statement
+}
+
+priv fn step_reset_exec(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    bind_params(mut st, params)?
+    while st.step(mut db)? is .Row { () }
+    db.changes()
+}
+
+priv fn step_cached_cand_q(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    queue: str,
+) -> Option<CandidateJob> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, bloodkit.sqlite.sql_text(queue))?
+    let out = step_candidate_one(mut db, mut st)?
+    st.reset(mut db)?
+    out
+}
+
+priv fn step_cached_cand_q_ts(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    queue: str,
+    now_ms: i64,
+) -> Option<CandidateJob> needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    st.bind(1u32, bloodkit.sqlite.sql_text(queue))?
+    st.bind(2u32, bloodkit.sqlite.sql_int(now_ms))?
+    let out = step_candidate_one(mut db, mut st)?
+    st.reset(mut db)?
+    out
+}
+
+priv linear struct QueueReadStmts {
+    st_find_idem: bsqlite.Statement
+    st_pick_imm: bsqlite.Statement
+    st_pick_delayed: bsqlite.Statement
+    st_pick_expired: bsqlite.Statement
+    st_load_attempts: bsqlite.Statement
+}
+
+priv linear struct QueueWriteStmts {
+    st_insert: bsqlite.Statement
+    st_mark_leased: bsqlite.Statement
+    st_heartbeat: bsqlite.Statement
+    st_ack_done: bsqlite.Statement
+    st_fail_dead: bsqlite.Statement
+    st_fail_requeue: bsqlite.Statement
+}
+
+priv fn drain_stmts(move st_list: Vec<bsqlite.Statement>, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    std.Vec.drain_with(move st_list, { move s => bloodkit.sqlite.finish_statement_quiet(move s, mut db) })
+}
+
+priv fn prepare_batch(mut db: bsqlite.Database, sqls: [str]) -> Result<Vec<bsqlite.Statement>, str> needs { std.sys.Fs } {
+    let st_list: Vec<bsqlite.Statement> = Vec.new_linear<bsqlite.Statement>()
+    for sql in sqls {
+        match move try db.prepare(sql) {
+            .Ok(st) => Vec.push_linear(mut st_list, move st)
+            .Err(e) => {
+                drain_stmts(move st_list, mut db)
+                return .Err(bsqlite.error_text(e))
+            }
+        }
+    }
+    .Ok(move st_list)
+}
+
+priv fn build_read_stmts(mut db: bsqlite.Database) -> Result<QueueReadStmts, str> needs { std.sys.Fs } {
+    let sqls: Vec<str> = [SQL_FIND_IDEM, SQL_PICK_IMM, SQL_PICK_DELAYED, SQL_PICK_EXPIRED, SQL_LOAD_LEASED_ATTEMPTS]
+    let list = prepare_batch(mut db, sqls.view_of())?
+    let .Ok(s5) = move try Vec.pop_linear(mut list) else { drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s4) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s5, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s3) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s5, mut db); bloodkit.sqlite.finish_statement_quiet(move s4, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s2) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s5, mut db); bloodkit.sqlite.finish_statement_quiet(move s4, mut db); bloodkit.sqlite.finish_statement_quiet(move s3, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s1) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s5, mut db); bloodkit.sqlite.finish_statement_quiet(move s4, mut db); bloodkit.sqlite.finish_statement_quiet(move s3, mut db); bloodkit.sqlite.finish_statement_quiet(move s2, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    drain_stmts(move list, mut db)
+    .Ok(QueueReadStmts { st_find_idem: move s1, st_pick_imm: move s2, st_pick_delayed: move s3, st_pick_expired: move s4, st_load_attempts: move s5 })
+}
+
+priv fn close_read_stmts(mut db: bsqlite.Database, move r: QueueReadStmts) needs { std.sys.Fs } {
+    let QueueReadStmts { st_find_idem, st_pick_imm, st_pick_delayed, st_pick_expired, st_load_attempts } = move r
+    bloodkit.sqlite.finish_statement_quiet(move st_find_idem, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_imm, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_delayed, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_expired, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_load_attempts, mut db)
+}
+
+priv fn build_write_stmts(mut db: bsqlite.Database) -> Result<QueueWriteStmts, str> needs { std.sys.Fs } {
+    let sqls: Vec<str> = [SQL_INSERT_JOB, SQL_MARK_LEASED, SQL_HEARTBEAT, SQL_ACK_DONE, SQL_FAIL_DEAD, SQL_FAIL_REQUEUE]
+    let list = prepare_batch(mut db, sqls.view_of())?
+    let .Ok(s6) = move try Vec.pop_linear(mut list) else { drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s5) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s6, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s4) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s6, mut db); bloodkit.sqlite.finish_statement_quiet(move s5, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s3) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s6, mut db); bloodkit.sqlite.finish_statement_quiet(move s5, mut db); bloodkit.sqlite.finish_statement_quiet(move s4, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s2) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s6, mut db); bloodkit.sqlite.finish_statement_quiet(move s5, mut db); bloodkit.sqlite.finish_statement_quiet(move s4, mut db); bloodkit.sqlite.finish_statement_quiet(move s3, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s1) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s6, mut db); bloodkit.sqlite.finish_statement_quiet(move s5, mut db); bloodkit.sqlite.finish_statement_quiet(move s4, mut db); bloodkit.sqlite.finish_statement_quiet(move s3, mut db); bloodkit.sqlite.finish_statement_quiet(move s2, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    drain_stmts(move list, mut db)
+    .Ok(QueueWriteStmts { st_insert: move s1, st_mark_leased: move s2, st_heartbeat: move s3, st_ack_done: move s4, st_fail_dead: move s5, st_fail_requeue: move s6 })
+}
+
+priv fn build_queue_store(move db: bsqlite.Database) -> Result<QueueStore, str> needs { std.sys.Fs } {
+    if init_queue(mut db) is .Err(e) {
+        bsqlite.Database.close(move db)
+        return .Err(e)
+    }
+    let reads = match move build_read_stmts(mut db) {
+        .Ok(r) => move r
+        .Err(e) => { bsqlite.Database.close(move db); return .Err(e) }
+    }
+    let writes = match move build_write_stmts(mut db) {
+        .Ok(w) => move w
+        .Err(e) => {
+            close_read_stmts(mut db, move reads)
+            bsqlite.Database.close(move db)
+            return .Err(e)
+        }
+    }
+    let QueueReadStmts { st_find_idem, st_pick_imm, st_pick_delayed, st_pick_expired, st_load_attempts } = move reads
+    let QueueWriteStmts { st_insert, st_mark_leased, st_heartbeat, st_ack_done, st_fail_dead, st_fail_requeue } = move writes
+    .Ok(QueueStore {
+        db: move db,
+        st_insert: move st_insert,
+        st_find_idem: move st_find_idem,
+        st_pick_imm: move st_pick_imm,
+        st_pick_delayed: move st_pick_delayed,
+        st_pick_expired: move st_pick_expired,
+        st_mark_leased: move st_mark_leased,
+        st_heartbeat: move st_heartbeat,
+        st_ack_done: move st_ack_done,
+        st_load_attempts: move st_load_attempts,
+        st_fail_dead: move st_fail_dead,
+        st_fail_requeue: move st_fail_requeue,
+    })
+}
+
+/// Opens a file-backed WAL `QueueStore` with pre-compiled prepared statements.
+pub fn QueueStore.open(path: str) -> Result<QueueStore, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = match move try bloodkit.sqlite.open_wal_db(path) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(bsqlite.error_text(e))
+    }
+    build_queue_store(move db)
+}
+
+/// Opens an in-memory `QueueStore` with pre-compiled prepared statements.
+pub fn QueueStore.open_memory() -> Result<QueueStore, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let db = match move try bloodkit.sqlite.open_memory_db() {
+        .Ok(d) => move d
+        .Err(e) => return .Err(bsqlite.error_text(e))
+    }
+    build_queue_store(move db)
+}
+
+/// Wraps an existing `bsqlite.Database` in a `QueueStore` with pre-compiled prepared statements.
+pub fn QueueStore.from_db(move db: bsqlite.Database) -> Result<QueueStore, str> needs { std.sys.Fs } {
+    build_queue_store(move db)
+}
+
+/// Finalizes all cached statements and closes the underlying SQLite database cleanly.
+pub fn QueueStore.close(move store: QueueStore) needs { std.sys.Fs } {
+    let QueueStore {
+        db,
+        st_insert,
+        st_find_idem,
+        st_pick_imm,
+        st_pick_delayed,
+        st_pick_expired,
+        st_mark_leased,
+        st_heartbeat,
+        st_ack_done,
+        st_load_attempts,
+        st_fail_dead,
+        st_fail_requeue,
+    } = move store
+    bloodkit.sqlite.finish_statement_quiet(move st_insert, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_find_idem, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_imm, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_delayed, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_expired, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_mark_leased, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_heartbeat, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_ack_done, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_load_attempts, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_fail_dead, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_fail_requeue, mut db)
+    bsqlite.Database.close(move db)
+}
+
+priv fn store_insert_row(
+    mut store: QueueStore,
+    spec: JobSpec,
+    payload: str,
+    now_ms: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params = build_insert_params(spec, payload, now_ms)
+    let _ = step_reset_exec(mut store.db, mut store.st_insert, params.view_of())?
+    spec.id.clone()
+}
+
+priv fn store_enqueue_tx(
+    mut store: QueueStore,
+    spec: JobSpec,
+    payload: str,
+    now_ms: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if spec.idempotency_key.is_empty() {
+        return store_insert_row(mut store, spec, payload, now_ms)?
+    }
+    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        store.st_find_idem.reset(mut store.db)?
+        store.st_find_idem.bind(1u32, bloodkit.sqlite.sql_text(spec.queue))?
+        store.st_find_idem.bind(2u32, bloodkit.sqlite.sql_text(spec.idempotency_key))?
+        if store.st_find_idem.step(mut store.db)? is .Row {
+            let existing = bloodkit.sqlite.stmt_col_str(store.st_find_idem, 0u32)?
+            store.st_find_idem.reset(mut store.db)?
+            let _ = store.db.exec("COMMIT")?
+            return existing
+        }
+        store.st_find_idem.reset(mut store.db)?
+        let id = store_insert_row(mut store, spec, payload, now_ms)?
+        let _ = store.db.exec("COMMIT")?
+        id
+    }
+    match res {
+        .Ok(id) => id
+        .Err(e) => {
+            rollback_quiet(mut store.db)
+            fail e
+        }
+    }
+}
+
+/// Atomically enqueues a job using cached prepared statements.
+pub fn QueueStore.enqueue(
+    mut store: QueueStore,
+    spec: JobSpec,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    let payload = validate_enqueue_spec(spec)?
+    match try store_enqueue_tx(mut store, spec, payload, now_ms) {
+        .Ok(id) => .Ok(id)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+priv fn store_lease_tx(
+    mut store: QueueStore,
+    queue: str,
+    worker_id: str,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Option<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let best: Option<CandidateJob> = if now_ms >= 0i64 {
+            let imm = step_cached_cand_q(mut store.db, mut store.st_pick_imm, queue)?
+            let del = step_cached_cand_q_ts(mut store.db, mut store.st_pick_delayed, queue, now_ms)?
+            pick_better(move imm, move del)
+        } else {
+            query_candidate_q_ts(mut store.db, SQL_PICK_NEG_CLOCK, queue, now_ms)?
+        }
+        let exp = step_cached_cand_q_ts(mut store.db, mut store.st_pick_expired, queue, now_ms)?
+        let .Some(chosen) = move pick_better(move best, move exp) else {
+            let _ = store.db.exec("COMMIT")?
+            return .None
+        }
+        let rec = move chosen.rec
+        let next_attempts = rec.attempts + 1i64
+        let lease_until = now_ms + lease_ms
+        let upd_params = build_lease_update_params(next_attempts, worker_id, lease_until, now_ms, rec.id)
+        let _ = step_reset_exec(mut store.db, mut store.st_mark_leased, upd_params.view_of())?
+        let _ = store.db.exec("COMMIT")?
+        rec.status = "leased"
+        rec.attempts = next_attempts
+        rec.lease_owner = worker_id.clone()
+        rec.lease_until_ms = lease_until
+        Option.Some(rec)
+    }
+    match res {
+        .Ok(opt) => opt
+        .Err(e) => {
+            rollback_quiet(mut store.db)
+            fail e
+        }
+    }
+}
+
+/// Atomically leases the next runnable job using cached prepared statements and O(log N) partial indexes.
+pub fn QueueStore.lease_next(
+    mut store: QueueStore,
+    queue: str,
+    worker_id: str,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Result<Option<JobRecord>, str> needs { std.sys.Fs } {
+    if queue.trim().is_empty() || has_nul_byte(queue) { return .Err("queue name is required") }
+    if worker_id.trim().is_empty() || has_nul_byte(worker_id) { return .Err("worker_id is required") }
+    if lease_ms <= 0i64 { return .Err("lease_ms must be positive") }
+    match try store_lease_tx(mut store, queue, worker_id, clamp_lease_ms(lease_ms), now_ms) {
+        .Ok(opt) => .Ok(opt)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Extends an active, unexpired lease using cached prepared statements.
+pub fn QueueStore.heartbeat(
+    mut store: QueueStore,
+    job_id: str,
+    worker_id: str,
+    extend_ms: i64,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if job_id.trim().is_empty() || has_nul_byte(job_id) { return .Err("job_id is required") }
+    if worker_id.trim().is_empty() || has_nul_byte(worker_id) { return .Err("worker_id is required") }
+    if extend_ms <= 0i64 { return .Err("extend_ms must be positive") }
+    let params = build_heartbeat_params(job_id, worker_id, clamp_lease_ms(extend_ms), now_ms)
+    match try step_reset_exec(mut store.db, mut store.st_heartbeat, params.view_of()) {
+        .Ok(n) => .Ok(n > 0i64)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Extends an active, unexpired lease fenced by both `worker_id` and monotonic `expected_attempt`.
+pub fn QueueStore.heartbeat_fenced(
+    mut store: QueueStore,
+    job_id: str,
+    worker_id: str,
+    expected_attempt: i64,
+    extend_ms: i64,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    heartbeat_fenced(mut store.db, job_id, worker_id, expected_attempt, extend_ms, now_ms)
+}
+
+/// Marks an active, unexpired leased job `'done'` using cached prepared statements.
+pub fn QueueStore.ack_done(
+    mut store: QueueStore,
+    job_id: str,
+    worker_id: str,
+    result_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if job_id.trim().is_empty() || has_nul_byte(job_id) { return .Err("job_id is required") }
+    if worker_id.trim().is_empty() || has_nul_byte(worker_id) { return .Err("worker_id is required") }
+    let params = build_ack_params(job_id, worker_id, result_json, now_ms)
+    match try step_reset_exec(mut store.db, mut store.st_ack_done, params.view_of()) {
+        .Ok(n) => .Ok(n > 0i64)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Marks an active, unexpired leased job `'done'` fenced by both `worker_id` and monotonic `expected_attempt`.
+pub fn QueueStore.ack_done_fenced(
+    mut store: QueueStore,
+    job_id: str,
+    worker_id: str,
+    expected_attempt: i64,
+    result_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    ack_done_fenced(mut store.db, job_id, worker_id, expected_attempt, result_json, now_ms)
+}
+
+priv fn store_fail_job_tx(
+    mut store: QueueStore,
+    job_id: str,
+    worker_id: str,
+    error_msg: str,
+    base_backoff_ms: i64,
+    now_ms: i64,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    let inner: Result<Option<str>, bsqlite.Error> = try {
+        store.st_load_attempts.reset(mut store.db)?
+        store.st_load_attempts.bind(1u32, bloodkit.sqlite.sql_text(job_id))?
+        store.st_load_attempts.bind(2u32, bloodkit.sqlite.sql_text(worker_id))?
+        store.st_load_attempts.bind(3u32, bloodkit.sqlite.sql_int(now_ms))?
+        if !(store.st_load_attempts.step(mut store.db)? is .Row) {
+            store.st_load_attempts.reset(mut store.db)?
+            let _ = store.db.exec("COMMIT")?
+            return .None
+        }
+        let attempts = bloodkit.sqlite.stmt_col_i64(store.st_load_attempts, 0u32)?
+        let max_attempts = bloodkit.sqlite.stmt_col_i64(store.st_load_attempts, 1u32)?
+        store.st_load_attempts.reset(mut store.db)?
+        let next_status = if attempts >= max_attempts {
+            let dp = build_fail_dead_params(job_id, worker_id, error_msg, now_ms)
+            let _ = step_reset_exec(mut store.db, mut store.st_fail_dead, dp.view_of())?
+            "dead"
+        } else {
+            let backoff = compute_backoff_ms(base_backoff_ms, attempts)
+            let rp = build_fail_requeue_params(job_id, worker_id, error_msg, now_ms + backoff, now_ms)
+            let _ = step_reset_exec(mut store.db, mut store.st_fail_requeue, rp.view_of())?
+            "queued"
+        }
+        let _ = store.db.exec("COMMIT")?
+        .Some(next_status)
+    }
+    match inner {
+        .Ok(opt) => opt
+        .Err(e) => {
+            rollback_quiet(mut store.db)
+            fail e
+        }
+    }
+}
+
+/// Records a fenced worker failure using cached prepared statements.
+pub fn QueueStore.fail_job(
+    mut store: QueueStore,
+    job_id: str,
+    worker_id: str,
+    error_msg: str,
+    base_backoff_ms: i64,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if job_id.trim().is_empty() || has_nul_byte(job_id) { return .Err("job_id is required") }
+    if worker_id.trim().is_empty() || has_nul_byte(worker_id) { return .Err("worker_id is required") }
+    if base_backoff_ms < 0i64 { return .Err("base_backoff_ms must be non-negative") }
+    match try store_fail_job_tx(mut store, job_id, worker_id, error_msg, base_backoff_ms, now_ms) {
+        .Ok(.Some(status)) => .Ok(status)
+        .Ok(.None) => .Err("job not leased by worker")
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Records a worker failure fenced by `worker_id`, lease expiry, AND monotonic `expected_attempt`.
+pub fn QueueStore.fail_job_fenced(
+    mut store: QueueStore,
+    job_id: str,
+    worker_id: str,
+    expected_attempt: i64,
+    error_msg: str,
+    base_backoff_ms: i64,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    fail_job_fenced(mut store.db, job_id, worker_id, expected_attempt, error_msg, base_backoff_ms, now_ms)
+}
+
+/// Requeues expired leases and dead-letters exhausted ones on the store's DB.
+pub fn QueueStore.reclaim_expired(
+    mut store: QueueStore,
+    queue: str,
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    reclaim_expired(mut store.db, queue, now_ms)
+}
+
+/// Lists dead-lettered jobs in `queue`.
+pub fn QueueStore.list_dead_letters(
+    mut store: QueueStore,
+    queue: str,
+    limit: i64,
+) -> Result<Vec<JobRecord>, str> needs { std.sys.Fs } {
+    list_dead_letters(mut store.db, queue, limit)
+}
+
+/// Retries a dead-lettered job on the store's DB.
+pub fn QueueStore.retry_dead_letter(
+    mut store: QueueStore,
+    job_id: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    retry_dead_letter(mut store.db, job_id, now_ms)
+}
+
+/// Returns per-status job counts in `queue`.
+pub fn QueueStore.queue_stats(
+    mut store: QueueStore,
+    queue: str,
+) -> Result<QueueStats, str> needs { std.sys.Fs } {
+    queue_stats(mut store.db, queue)
+}

@@ -85,14 +85,33 @@ priv fn push_allowed_map_url(
     policy: clot.lib.html.RobotsPolicy,
     cand: str,
     max_urls: u64,
+    allow_loopback: bool,
 ) {
     if out.len() >= max_urls { return }
     let norm = normalize_crawl_url(cand)
     if norm.is_empty() || url_origin(norm) != root_origin { return }
+    if validate_crawl_url_safe(norm, allow_loopback) is .Err(_) { return }
     if !clot.lib.html.robots_allows(policy, url_path_and_query(norm)) { return }
     if seen.lookup_str(norm) is .None {
         seen.insert(norm.clone(), 1u8)
         out.push(norm)
+    }
+}
+
+priv fn maybe_enqueue_sitemap(
+    mut queue: Vec<str>,
+    mut seen_sm: Map<str, u8>,
+    root_origin: str,
+    raw_url: str,
+    allow_loopback: bool,
+) {
+    if queue.len() >= 16u64 { return }
+    let norm = normalize_crawl_url(raw_url)
+    if norm.is_empty() || url_origin(norm) != root_origin { return }
+    if validate_crawl_url_safe(norm, allow_loopback) is .Err(_) { return }
+    if seen_sm.lookup_str(norm) is .None {
+        seen_sm.insert(norm.clone(), 1u8)
+        queue.push(norm)
     }
 }
 
@@ -106,16 +125,9 @@ priv fn collect_sitemap_urls(
     let queue: Vec<str> = []
     let seen_sm: Map<str, u8> = Map.new()
     for sm in policy.sitemaps.view_of() {
-        if seen_sm.lookup_str(sm) is .None {
-            seen_sm.insert(sm.clone(), 1u8)
-            queue.push(sm.clone())
-        }
+        maybe_enqueue_sitemap(mut queue, mut seen_sm, root_origin, sm, opts.allow_loopback)
     }
-    let default_sm = "${root_origin}/sitemap.xml"
-    if seen_sm.lookup_str(default_sm) is .None {
-        seen_sm.insert(default_sm.clone(), 1u8)
-        queue.push(default_sm)
-    }
+    maybe_enqueue_sitemap(mut queue, mut seen_sm, root_origin, "${root_origin}/sitemap.xml", opts.allow_loopback)
     let checked: u64 = 0u64
     let idx: u64 = 0u64
     while idx < queue.len() && checked < 10u64 && urls.len() < opts.max_urls {
@@ -125,19 +137,20 @@ priv fn collect_sitemap_urls(
         checked += 1u64
         let locs = clot.lib.html.parse_sitemap_xml(xml)
         for loc in locs.view_of() {
-            if std.text.ascii_lower_str(loc.clone()).ends_with(".xml") && seen_sm.lookup_str(loc) is .None && queue.len() < 16u64 {
-                seen_sm.insert(loc.clone(), 1u8)
-                queue.push(loc.clone())
+            let trimmed = loc.trim()
+            if validate_crawl_url_safe(trimmed, opts.allow_loopback) is .Err(_) { continue }
+            if std.text.ascii_lower_str(trimmed.clone()).ends_with(".xml") {
+                maybe_enqueue_sitemap(mut queue, mut seen_sm, root_origin, trimmed, opts.allow_loopback)
                 continue
             }
-            push_allowed_map_url(mut urls, mut seen, root_origin, policy, loc.clone(), opts.max_urls)
+            push_allowed_map_url(mut urls, mut seen, root_origin, policy, trimmed, opts.max_urls, opts.allow_loopback)
         }
     }
     checked
 }
 
 /// Discovers URLs on a site from `/robots.txt`, declared/default sitemaps, and links on `root_url`,
-/// filtered by same-origin and RFC 9309 `robots_allows`, deduplicated up to `opts.max_urls`.
+/// filtered by same-origin, SSRF guard, and RFC 9309 `robots_allows`, deduplicated up to `opts.max_urls`.
 pub fn map_site(
     root_url: str,
     opts: MapOptions,
@@ -154,13 +167,13 @@ pub fn map_site(
     let urls: Vec<str> = []
     let seen: Map<str, u8> = Map.new()
     let sitemaps_checked = collect_sitemap_urls(policy, root_origin, eff_opts, mut urls, mut seen)
-    push_allowed_map_url(mut urls, mut seen, root_origin, policy, norm_root, limit)
+    push_allowed_map_url(mut urls, mut seen, root_origin, policy, norm_root, limit, opts.allow_loopback)
     if urls.len() < limit {
         if fetch_text_safe(norm_root, opts.allow_loopback, opts.timeout_ms) is .Some(body) {
             let ex = clot.lib.html.html_to_markdown(body)
             let links = resolve_dedup_links(norm_root, ex.links.view_of())
             for link in links.view_of() {
-                push_allowed_map_url(mut urls, mut seen, root_origin, policy, link.clone(), limit)
+                push_allowed_map_url(mut urls, mut seen, root_origin, policy, link.clone(), limit, opts.allow_loopback)
             }
         }
     }

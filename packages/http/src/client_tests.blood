@@ -297,3 +297,87 @@ test "live HTTPS/TLS: native Blood TLS handshake + certificate validation + DNS 
         assert res is .Ok(r) && r.status == 200u16 && r.body.contains("Example Domain")
     }
 }
+
+priv fn cross_origin_target_handler(req: HttpRequest) -> HttpResponse {
+    let auth = get_header(req, "authorization")
+    let cookie = get_header(req, "cookie")
+    let pauth = get_header(req, "proxy-authorization")
+    let trace = get_header(req, "x-trace")
+    json_response(200u16, "{\"auth\":\"${auth}\",\"cookie\":\"${cookie}\",\"pauth\":\"${pauth}\",\"trace\":\"${trace}\"}")
+}
+
+test "security hardening: CRLF client headers, cross-origin auth/cookie strip on redirect, loop cap & decompression bomb cap" {
+    // 1. Custom ClientOptions.headers CRLF / NUL / Host override injection rejected fail-closed
+    let parsed = match parse_client_url_parts("http://127.0.0.1:8080/test", true) {
+        .Ok(p) => p
+        .Err(_) => { assert false; return }
+    }
+    let crlf_val = ClientOptions { headers: [HttpHeader { name: "X-Test", value: "ok\r\nX-Evil: 1" }] }
+    assert build_client_get_wire(parsed.clone(), crlf_val).is_err()
+    let crlf_name = ClientOptions { headers: [HttpHeader { name: "X-Bad\r\nHost", value: "x" }] }
+    assert build_client_get_wire(parsed.clone(), crlf_name).is_err()
+    let nul_val = ClientOptions { headers: [HttpHeader { name: "X-Null", value: "a\0b" }] }
+    assert build_client_get_wire(parsed.clone(), nul_val).is_err()
+    let host_spoof = ClientOptions { headers: [HttpHeader { name: "Host", value: "evil.com" }] }
+    assert build_client_get_wire(parsed, host_spoof).is_err()
+
+    // 2. Decompression bomb cap: gzip & brotli streams expanding past max_response_bytes rejected!
+    let zeros = std.bytes.Bytes.zeroed(16_384u64)
+    let gz_bomb = std.compress.gzip.compress(zeros.view_of())
+    assert gz_bomb.len() < 256u64
+    assert decode_content_encoding(gz_bomb.view_of(), "gzip", 512u64).is_err()
+    assert decode_content_encoding(gz_bomb.view_of(), "gzip", 32_768u64) is .Ok(ok_gz) && ok_gz.len() == 16_384u64
+
+    // Brotli stream decoding to 2 bytes ("hi") rejected when max_bytes = 1
+    let br_hi: Vec<u8> = [0x2cu8, 0x01u8, 'x', 'y', 'z', 0x08u8, 0x00u8, 0x08u8, 'h', 'i', 0x03u8]
+    assert decode_content_encoding(br_hi.view_of(), "br", 1u64).is_err()
+    // Oversized plain identity body also rejected by parse_client_response_bytes
+    let plain_resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n0123456789abcdef")
+    assert parse_client_response_bytes(plain_resp.view_of(), 8u64).is_err()
+
+    // 3. Live cross-origin redirect (port1 -> port2) strips Authorization, Cookie & Proxy-Authorization!
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (l1, p1) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l1)
+        let (l2, p2) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l2)
+        let cfg1 = ServerConfig { bind_host: "127.0.0.1", port: p1 }
+        let cfg2 = ServerConfig { bind_host: "127.0.0.1", port: p2 }
+
+        scope {
+            let s1 = fork {
+                let _ = provide { std.sys.Poll.Live } {
+                    serve_loop(l1, cfg1, 1u64, { _req =>
+                        let r = HttpResponse { status: 302u16, status_text: "Found", content_type: "text/plain", body: "" }
+                        match with_header(r, "Location", "http://127.0.0.1:${p2}/dest") {
+                            .Ok(r2) => r2
+                            .Err(_) => r
+                        }
+                    })
+                }
+            }
+            let s2 = fork {
+                let _ = provide { std.sys.Poll.Live } { serve_loop(l2, cfg2, 1u64, cross_origin_target_handler) }
+            }
+            let opts = ClientOptions {
+                allow_loopback: true,
+                max_redirects: 3u64,
+                headers: [
+                    HttpHeader { name: "Authorization", value: "Bearer secret-tok" },
+                    HttpHeader { name: "Cookie", value: "sid=topsecret" },
+                    HttpHeader { name: "Proxy-Authorization", value: "Basic secret" },
+                    HttpHeader { name: "X-Trace", value: "keep-me" },
+                ],
+            }
+            let r_x = http_get_safe("http://127.0.0.1:${p1}/start", opts)
+            let _ = std.tasks.Task.join(move s1)
+            let _ = std.tasks.Task.join(move s2)
+            let .Ok(rx) = r_x else { assert false; return }
+            assert rx.status == 200u16
+            assert rx.body.contains("\"auth\":\"\"")
+            assert rx.body.contains("\"cookie\":\"\"")
+            assert rx.body.contains("\"pauth\":\"\"")
+            assert rx.body.contains("\"trace\":\"keep-me\"")
+        }
+    }
+}

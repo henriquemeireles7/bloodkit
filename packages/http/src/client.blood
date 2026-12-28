@@ -119,7 +119,7 @@ pub fn decode_chunked_body(raw: [u8], max_bytes: u64) -> Result<Vec<u8>, str> {
     let n = raw.len
     loop {
         if pos >= n { return .Err("truncated chunked transfer encoding") }
-        let lf = find_byte_range(raw, pos, n, '\n')
+        let lf = std.bytes.find_byte(raw, pos, n, 10u8)
         if lf >= n || lf == pos || raw[lf - 1u64] != '\r' {
             return .Err("malformed chunked size line")
         }
@@ -144,36 +144,46 @@ pub fn decode_chunked_body(raw: [u8], max_bytes: u64) -> Result<Vec<u8>, str> {
     .Ok(std.bytes.Bytes.into_vec(move out))
 }
 
-/// Decodes HTTP `Content-Encoding` (`br`, `gzip`/`x-gzip`, `deflate`, or `identity`).
+priv fn check_decoded_cap(move v: Vec<u8>, cap: u64, err_msg: str) -> Result<Vec<u8>, str> {
+    if v.len() > cap { .Err(err_msg.clone()) } else { .Ok(move v) }
+}
+
+priv fn decode_deflate_bounded(raw: [u8], cap: u64) -> Result<Vec<u8>, str> {
+    let opts = std.compress.deflate.Options { max_out: cap }
+    if move (try std.compress.deflate.inflate_zlib(raw, opts)) is .Ok(v) {
+        return check_decoded_cap(move v, cap, "deflate decompression exceeded max_response_bytes")
+    }
+    match move try std.compress.deflate.inflate_raw(raw, cap) {
+        .Ok(v2) => check_decoded_cap(move v2, cap, "deflate decompression exceeded max_response_bytes")
+        .Err(_) => .Err("deflate decompression failed or exceeded max_response_bytes")
+    }
+}
+
+/// Decodes HTTP `Content-Encoding` (`br`, `gzip`/`x-gzip`, `deflate`, or `identity`),
+/// enforcing `max_bytes` against decompression bombs.
 pub fn decode_content_encoding(raw: [u8], encoding: str, max_bytes: u64) -> Result<Vec<u8>, str> {
+    let cap = if max_bytes == 0u64 { 4_194_304u64 } else { max_bytes }
     let enc = ascii_lower_str(encoding.trim())
     if enc.is_empty() || enc == "identity" {
+        if raw.len > cap { return .Err("response body exceeded max_response_bytes") }
         let out = std.bytes.Bytes.with_capacity(raw.len)
         out.push_bytes(raw)
         return .Ok(std.bytes.Bytes.into_vec(move out))
     }
-    let cap = if max_bytes == 0u64 { 4_194_304u64 } else { max_bytes }
     if enc == "br" {
-        return match try brotli.decompress(raw, cap) {
-            .Ok(v) => .Ok(v)
-            .Err(_) => .Err("brotli decompression failed")
+        return match move try brotli.decompress(raw, cap) {
+            .Ok(v) => check_decoded_cap(move v, cap, "brotli decompression exceeded max_response_bytes")
+            .Err(_) => .Err("brotli decompression failed or exceeded max_response_bytes")
         }
     }
     if enc == "gzip" || enc == "x-gzip" {
-        return match try std.compress.gzip.decompress(raw, cap) {
-            .Ok(v) => .Ok(v)
-            .Err(_) => .Err("gzip decompression failed")
+        return match move try std.compress.gzip.decompress(raw, cap) {
+            .Ok(v) => check_decoded_cap(move v, cap, "gzip decompression exceeded max_response_bytes")
+            .Err(_) => .Err("gzip decompression failed or exceeded max_response_bytes")
         }
     }
     if enc == "deflate" {
-        let opts = std.compress.deflate.Options { max_out: cap }
-        return match try std.compress.deflate.inflate_zlib(raw, opts) {
-            .Ok(v) => .Ok(v)
-            .Err(_) => match try std.compress.deflate.inflate_raw(raw, cap) {
-                .Ok(v2) => .Ok(v2)
-                .Err(_) => .Err("deflate decompression failed")
-            }
-        }
+        return decode_deflate_bounded(raw, cap)
     }
     .Err("unsupported Content-Encoding")
 }
@@ -183,16 +193,16 @@ priv fn parse_response_headers_block(
     bs: [u8],
     sep: u64,
 ) -> Result<(u16, str, Vec<HttpHeader>), str> {
-    let line0_end = find_byte_range(bs, 0u64, sep, '\n')
+    let line0_end = std.bytes.find_byte(bs, 0u64, sep, 10u8)
     let (s0, e0) = trim_ws_range(bs, 0u64, line0_end)
     if s0 >= e0 || range_has_ctl(bs, s0, e0) { return .Err("empty or invalid HTTP response") }
-    let sp1 = find_byte_range(bs, s0, e0, ' ')
+    let sp1 = std.bytes.find_byte(bs, s0, e0, 32u8)
     if sp1 >= e0 { return .Err("malformed status line") }
     if !slice_eq_lit(bs, s0, sp1, "HTTP/1.1") && !slice_eq_lit(bs, s0, sp1, "HTTP/1.0") {
         return .Err("unsupported HTTP response version")
     }
     let (as_, ae) = trim_ws_range(bs, sp1 + 1u64, e0)
-    let sp2 = find_byte_range(bs, as_, ae, ' ')
+    let sp2 = std.bytes.find_byte(bs, as_, ae, 32u8)
     if sp2 - as_ != 3u64 { return .Err("invalid status code") }
     let .Some(code_u16) = parse_u16_range(bs, as_, sp2) else { return .Err("invalid status code") }
     if code_u16 < 100u16 || code_u16 > 599u16 { return .Err("status code out of range") }
@@ -202,13 +212,13 @@ priv fn parse_response_headers_block(
     } else {
         ""
     }
-    let headers: Vec<HttpHeader> = []
+    let headers: Vec<HttpHeader> = Vec.with_capacity(8u64)
     let pos = if line0_end < sep { line0_end + 1u64 } else { sep }
     while pos < sep {
-        let lf = find_byte_range(bs, pos, sep, '\n')
+        let lf = std.bytes.find_byte(bs, pos, sep, 10u8)
         let (ls, le) = trim_ws_range(bs, pos, lf)
         if ls < le {
-            let ci = find_byte_range(bs, ls, le, ':')
+            let ci = std.bytes.find_byte(bs, ls, le, 58u8)
             if ci > ls && ci < le {
                 let (ns, ne) = trim_ws_range(bs, ls, ci)
                 let (vs, ve) = trim_ws_range(bs, ci + 1u64, le)
@@ -232,25 +242,32 @@ priv fn find_header_value(headers: [HttpHeader], lower_name: str) -> str {
 
 /// Parses raw HTTP/1.1 response bytes, decoding chunked transfer-encoding and br/gzip/deflate bodies.
 pub fn parse_client_response_bytes(raw: [u8], max_body_bytes: u64) -> Result<ClientResponse, str> {
+    let cap = if max_body_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { max_body_bytes }
     let .Some(sep) = find_crlf_crlf_fast(raw) else { return .Err("malformed HTTP response") }
     let head_str = std.text.from_utf8_lossy(raw[0u64..sep])
     let (code_u16, status_text, headers) = parse_response_headers_block(head_str, raw, sep)?
     let body_raw = raw[(sep + 4u64)..raw.len]
     let te = ascii_lower_str(find_header_value(headers.view_of(), "transfer-encoding"))
-    let unchunked: Vec<u8> = if te.contains("chunked") {
-        decode_chunked_body(body_raw, max_body_bytes)?
-    } else {
-        let tmp = std.bytes.Bytes.with_capacity(body_raw.len)
-        tmp.push_bytes(body_raw)
-        std.bytes.Bytes.into_vec(move tmp)
+    let is_chunked = te.contains("chunked")
+    let ce = find_header_value(headers.view_of(), "content-encoding").trim()
+    let has_ce = !ce.is_empty() && ascii_lower_str(ce) != "identity"
+    if !is_chunked && !has_ce {
+        if body_raw.len > cap { return .Err("response body exceeded max_response_bytes") }
+        let body = std.text.from_utf8_lossy(body_raw)
+        return .Ok(ClientResponse { status: code_u16, status_text: status_text, headers: headers, body: body })
     }
-    let ce = find_header_value(headers.view_of(), "content-encoding")
-    let decoded = if !ce.trim().is_empty() && !unchunked.is_empty() {
-        decode_content_encoding(unchunked.view_of(), ce, max_body_bytes)?
+    let body = if is_chunked {
+        let unchunked = decode_chunked_body(body_raw, cap)?
+        if has_ce && !unchunked.is_empty() {
+            let dec = decode_content_encoding(unchunked.view_of(), ce, cap)?
+            std.text.from_utf8_lossy(dec.view_of())
+        } else {
+            std.text.from_utf8_lossy(unchunked.view_of())
+        }
     } else {
-        move unchunked
+        let dec = decode_content_encoding(body_raw, ce, cap)?
+        std.text.from_utf8_lossy(dec.view_of())
     }
-    let body = std.text.from_utf8_lossy(decoded.view_of())
     .Ok(ClientResponse { status: code_u16, status_text: status_text, headers: headers, body: body })
 }
 
@@ -297,7 +314,7 @@ priv fn strip_sensitive_headers(headers: [HttpHeader]) -> Vec<HttpHeader> {
     let out: Vec<HttpHeader> = []
     for h in headers {
         let low = ascii_lower_str(h.name.trim())
-        if low != "authorization" && low != "cookie" {
+        if low != "authorization" && low != "cookie" && low != "proxy-authorization" {
             out.push(h.clone())
         }
     }
@@ -551,6 +568,7 @@ pub fn http_request_safe(
     let cur_opts = opts.clone()
     let timeout_ms = if opts.timeout_ms <= 0i64 { 5_000i64 } else { opts.timeout_ms }
     let cap = if opts.max_response_bytes == 0u64 { 4_194_304u64 } else { opts.max_response_bytes }
+    let max_redirs = if cur_opts.max_redirects > 20u64 { 20u64 } else { cur_opts.max_redirects }
     let hops: u64 = 0u64
     loop {
         let parsed = resolve_and_validate_client_url(cur_url, cur_opts.allow_loopback)?
@@ -567,7 +585,7 @@ pub fn http_request_safe(
         if !cur_opts.follow_redirects || !is_redirect_status(resp.status) || loc.trim().is_empty() {
             return .Ok(resp)
         }
-        if hops >= cur_opts.max_redirects {
+        if hops >= max_redirs {
             return .Err("redirect limit exceeded")
         }
         let next_url = resolve_redirect_url(parsed, loc)?

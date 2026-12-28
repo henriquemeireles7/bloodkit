@@ -23,8 +23,9 @@ Lock {
       name: "clot.lib"
       url: "https://github.com/henriquemeireles7/clot.git"
       version: "0.9.0"
-      commit: "d52d305bb88fdb3fcd2fdbfd5e524c8f9eb2931e"
-      hash: "blake3:af51ff6c8d0b277d4ad52828f849b0d300046c00821cd73ede69729960314bda"
+      ref: "refs/tags/v0.11.0"
+      commit: "1eaa23ef8d2c0f6683fe4d8c956dd15130d10e4e"
+      hash: "blake3:70ee0967515951d68f6bcdac7330449719edfca0fbf539259391ee45b6afa555"
       path: "lib"
       deps: ["jsonrpc", "regex", "xml", "zip"]
     }

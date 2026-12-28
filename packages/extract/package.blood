@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep { name: "pdf", source: .Blood }
         Dep { name: "xml", source: .Blood }
-        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", path: "lib", rev: "d52d305bb88fdb3fcd2fdbfd5e524c8f9eb2931e" }, caps: [] }
+        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", path: "lib", tag: "v0.11.0" }, caps: [] }
     ]
     test_deps: [
         Dep { name: "zip", source: .Blood }

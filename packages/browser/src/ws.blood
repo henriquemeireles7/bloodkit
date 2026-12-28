@@ -246,20 +246,34 @@ pub fn ws_decode_server_frame(bytes: [u8]) -> WsFrame fails { BrowserError } {
     }
 }
 
+priv fn build_cdp_json(id: u64, session_id: str, method: str, params_json: str) -> str {
+    let sb: [u8] = session_id
+    let (ss, se) = trim_ascii_range(sb)
+    let pb: [u8] = params_json
+    let (ps, pe) = trim_ascii_range(pb)
+    let mb: [u8] = method
+    let out = std.bytes.Bytes.with_capacity((se - ss) + mb.len + (pe - ps) + 64u64)
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    if ss < se {
+        out.push_str(",\"sessionId\":\"")
+        push_json_escaped_range(mut out, sb, 0u64, sb.len)
+        out.push_byte('"')
+    }
+    out.push_str(",\"method\":\"")
+    push_json_escaped_range(mut out, mb, 0u64, mb.len)
+    out.push_str("\",\"params\":")
+    if ps < pe { out.push_bytes(pb[ps..pe]) } else { out.push_str("{}") }
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 /// Builds a CDP JSON-RPC command payload `{"id":N,"method":"...","params":...}`.
 pub fn cdp_build_command(id: u64, method: str, params_json: str) -> str {
-    let clean_method = json_escape_str(method)
-    let clean_params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
-    "{\"id\":${id},\"method\":\"${clean_method}\",\"params\":${clean_params}}"
+    build_cdp_json(id, "", method, params_json)
 }
 
 /// Builds a flattened-target CDP JSON-RPC command payload including `"sessionId"`.
 pub fn cdp_build_session_command(id: u64, session_id: str, method: str, params_json: str) -> str {
-    if session_id.trim().is_empty() {
-        return cdp_build_command(id, method, params_json)
-    }
-    let clean_sid = json_escape_str(session_id)
-    let clean_method = json_escape_str(method)
-    let clean_params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
-    "{\"id\":${id},\"sessionId\":\"${clean_sid}\",\"method\":\"${clean_method}\",\"params\":${clean_params}}"
+    build_cdp_json(id, session_id, method, params_json)
 }
