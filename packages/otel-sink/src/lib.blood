@@ -50,12 +50,29 @@ pub struct OtelError {
     pub ts_ms: i64 = 0i64
 }
 
-pub struct RotatingSink {
+pub linear struct RotatingSink {
     pub path: str
     pub max_bytes: u64
     pub max_files: u64
     pub total_written: u64
     pub rotations: u64
+    priv fd: Option<std.os.Fd>
+    priv cur_bytes: u64
+    priv tracks_nlink: bool
+    priv line_buf: std.bytes.Bytes
+}
+
+/// Closes the persistent append file descriptor held by `sink` cleanly.
+pub fn close_sink(move sink: RotatingSink) needs { std.sys.Fs } {
+    let RotatingSink { fd, .. } = move sink
+    if move fd is .Some(f) {
+        std.sys.Fs.close_quiet(move f)
+    }
+}
+
+/// Closes the persistent append file descriptor held by `sink` cleanly (method form).
+pub fn RotatingSink.close(move sink: RotatingSink) needs { std.sys.Fs } {
+    close_sink(move sink)
 }
 
 pub fn package_name() -> str {
@@ -197,7 +214,7 @@ priv fn validate_sink_path(path: str) needs { std.sys.Fs } fails { OtelSinkError
     }
 }
 
-priv fn check_regular_or_missing(path: str) needs { std.sys.Fs } fails { OtelSinkError } {
+priv fn check_regular_exists(path: str) -> bool needs { std.sys.Fs } fails { OtelSinkError } {
     let st = try std.sys.Fs.lstat(path)
     if st is .Ok(meta) {
         if meta.kind is .Symlink {
@@ -206,10 +223,125 @@ priv fn check_regular_or_missing(path: str) needs { std.sys.Fs } fails { OtelSin
         if !(meta.kind is .File) {
             fail sink_err("invalid_path", "telemetry sink path must be a regular file")
         }
+        return true
+    }
+    false
+}
+
+priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } fails { OtelSinkError } {
+    let parent_res = try std.path.parent(path)
+    let .Ok(dir) = parent_res else { return }
+    if dir.is_empty() || dir == "." { return }
+    let mk = try std.sys.Fs.make_dir_all(dir)
+    if mk is .Err(_) {
+        fail sink_err("io_error", "failed creating sink directory")
     }
 }
 
-/// Opens a size-rotating JSONL telemetry sink with atomic log rotation.
+priv fn close_fd_slot(mut fd_slot: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let old = std.mem.replace(mut fd_slot, .None)
+    if move old is .Some(f) {
+        std.sys.Fs.close_quiet(move f)
+    }
+}
+
+priv fn same_file_meta(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    if a.inode == 0u64 || b.inode == 0u64 { return true }
+    a.inode == b.inode && a.dev == b.dev && a.inode_hi == b.inode_hi
+}
+
+priv fn verify_opened_fd_against(
+    path: str,
+    fd: std.os.Fd,
+    pre_meta: Option<std.sys.Stat>,
+) -> (u64, bool) needs { std.sys.Fs } fails { OtelSinkError } {
+    let fd_st = match try std.sys.Fs.stat_fd(fd) {
+        .Ok(st) => st
+        .Err(_) => fail sink_err("io_error", "failed stating opened telemetry sink")
+    }
+    if !(fd_st.kind is .File) {
+        fail sink_err("invalid_path", "telemetry sink path must be a regular file")
+    }
+    if pre_meta is .Some(pm) && pm.inode != 0u64 && fd_st.inode != 0u64 {
+        if !same_file_meta(fd_st, pm) {
+            fail sink_err("symlink_rejected", "telemetry sink path changed during open")
+        }
+        return (fd_st.len, fd_st.nlink > 0u64)
+    }
+    let path_st = match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st
+        .Err(_) => fail sink_err("io_error", "failed verifying opened telemetry sink path")
+    }
+    if path_st.kind is .Symlink {
+        fail sink_err("symlink_rejected", "telemetry sink path must not be a symlink")
+    }
+    if !(path_st.kind is .File) {
+        fail sink_err("invalid_path", "telemetry sink path must be a regular file")
+    }
+    if !same_file_meta(fd_st, path_st) {
+        fail sink_err("symlink_rejected", "telemetry sink path changed during open")
+    }
+    (fd_st.len, fd_st.nlink > 0u64)
+}
+
+priv fn open_raw_append(path: str, allow_mkdir: bool) -> std.os.Fd needs { std.sys.Fs } fails { OtelSinkError } {
+    let first = try std.sys.Fs.open(path, .Append)
+    if move first is .Ok(fd) {
+        return move fd
+    }
+    if allow_mkdir {
+        ensure_parent_dir(path)?
+        let second = try std.sys.Fs.open(path, .Append)
+        if move second is .Ok(fd2) {
+            return move fd2
+        }
+    }
+    fail sink_err("io_error", "failed opening telemetry sink for append")
+}
+
+priv fn open_verified_fd(
+    path: str,
+    allow_mkdir: bool,
+) -> (std.os.Fd, u64, bool) needs { std.sys.Fs } fails { OtelSinkError } {
+    let pre_meta: Option<std.sys.Stat> = match try std.sys.Fs.lstat(path) {
+        .Ok(meta) => {
+            if meta.kind is .Symlink {
+                fail sink_err("symlink_rejected", "telemetry sink path must not be a symlink")
+            }
+            if !(meta.kind is .File) {
+                fail sink_err("invalid_path", "telemetry sink path must be a regular file")
+            }
+            .Some(meta)
+        }
+        .Err(_) => .None
+    }
+    let fd = open_raw_append(path, allow_mkdir)?
+    match try verify_opened_fd_against(path, fd, pre_meta) {
+        .Ok((size, has_nlink)) => (move fd, size, has_nlink)
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn reopen_fd_slot(
+    path: str,
+    mut fd_slot: Option<std.os.Fd>,
+    mut cur_bytes: u64,
+    mut tracks_nlink: bool,
+) needs { std.sys.Fs } fails { OtelSinkError } {
+    close_fd_slot(mut fd_slot)
+    let (fd, size, has_nlink) = open_verified_fd(path, false)?
+    cur_bytes = size
+    tracks_nlink = has_nlink
+    let prev = std.mem.replace(mut fd_slot, .Some(move fd))
+    if move prev is .Some(old) {
+        std.sys.Fs.close_quiet(move old)
+    }
+}
+
+/// Opens a size-rotating JSONL telemetry sink with a persistent append fd and atomic log rotation.
 pub fn open_sink(
     path: str,
     max_bytes: u64,
@@ -222,56 +354,38 @@ pub fn open_sink(
     if max_files < 1u64 || max_files > 64u64 {
         fail sink_err("invalid_config", "max_files must be in 1..=64")
     }
-    let parent_res = try std.path.parent(path)
-    if parent_res is .Ok(dir) {
-        if !dir.is_empty() && dir != "." {
-            let mk = try std.sys.Fs.make_dir_all(dir)
-            if mk is .Err(_) {
-                fail sink_err("io_error", "failed creating sink directory")
-            }
-        }
-    }
+    let (fd, cur_bytes, tracks_nlink) = open_verified_fd(path, true)?
     RotatingSink {
         path: path.clone(),
         max_bytes: max_bytes,
         max_files: max_files,
         total_written: 0u64,
         rotations: 0u64,
+        fd: .Some(move fd),
+        cur_bytes: cur_bytes,
+        tracks_nlink: tracks_nlink,
+        line_buf: std.bytes.Bytes.with_capacity(512u64),
     }
-}
-
-priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } fails { OtelSinkError } {
-    let st = try std.sys.Fs.lstat(path)
-    if st is .Ok(meta) {
-        if meta.kind is .Symlink {
-            fail sink_err("symlink_rejected", "telemetry sink path must not be a symlink")
-        }
-        if !(meta.kind is .File) {
-            fail sink_err("invalid_path", "telemetry sink path must be a regular file")
-        }
-        return meta.len
-    }
-    0u64
 }
 
 priv fn rotate_files(mut sink: RotatingSink) needs { std.sys.Fs } fails { OtelSinkError } {
-    check_regular_or_missing(sink.path)?
+    let active_exists = check_regular_exists(sink.path)?
     if sink.max_files == 1u64 {
-        let _ = try std.sys.Fs.remove(sink.path)
+        if active_exists {
+            let _ = try std.sys.Fs.remove(sink.path)
+        }
         sink.rotations += 1u64
         return
     }
     let oldest = "${sink.path}.${sink.max_files - 1u64}"
-    check_regular_or_missing(oldest)?
-    let _ = try std.sys.Fs.remove(oldest)
+    if check_regular_exists(oldest)? {
+        let _ = try std.sys.Fs.remove(oldest)
+    }
     let idx = sink.max_files - 1u64
     while idx > 1u64 {
         let src = "${sink.path}.${idx - 1u64}"
-        let dst = "${sink.path}.${idx}"
-        check_regular_or_missing(src)?
-        check_regular_or_missing(dst)?
-        let st = try std.sys.Fs.lstat(src)
-        if st is .Ok(_) {
+        if check_regular_exists(src)? {
+            let dst = "${sink.path}.${idx}"
             let rn = try std.sys.Fs.rename(src, dst)
             if rn is .Err(_) {
                 fail sink_err("io_error", "failed rotating archived telemetry file")
@@ -279,10 +393,8 @@ priv fn rotate_files(mut sink: RotatingSink) needs { std.sys.Fs } fails { OtelSi
         }
         idx -= 1u64
     }
-    let active_st = try std.sys.Fs.lstat(sink.path)
-    if active_st is .Ok(_) {
+    if active_exists {
         let dst1 = "${sink.path}.1"
-        check_regular_or_missing(dst1)?
         let rn = try std.sys.Fs.rename(sink.path, dst1)
         if rn is .Err(_) {
             fail sink_err("io_error", "failed rotating active telemetry file")
@@ -291,21 +403,72 @@ priv fn rotate_files(mut sink: RotatingSink) needs { std.sys.Fs } fails { OtelSi
     sink.rotations += 1u64
 }
 
-priv fn append_bytes_direct(path: str, data: [u8]) needs { std.sys.Fs } fails { OtelSinkError } {
-    let fd_res = try std.sys.Fs.open(path, .Append)
-    let .Ok(fd) = move fd_res else {
-        fail sink_err("io_error", "failed opening telemetry sink for append")
-    }
-    let wr = try std.sys.Fs.write_all(fd, data)
-    let cl = try std.sys.Fs.close(move fd)
-    if wr is .Err(_) || cl is .Err(_) {
-        fail sink_err("io_error", "failed appending telemetry line")
+priv fn is_bad_fd_err(err: std.sys.IoError) -> bool {
+    match err {
+        std.sys.IoError { kind: .Other { code }, .. } => code == std.os.EBADF
+        _ => false
     }
 }
 
-priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { OtelSinkError } {
-    check_regular_or_missing(path)?
-    append_bytes_direct(path, data)?
+priv fn write_once_to_slot(
+    fd_slot: Option<std.os.Fd>,
+    data: [u8],
+) -> Result<(), std.sys.IoError> needs { std.sys.Fs } {
+    match fd_slot {
+        .Some(fd) => try std.sys.Fs.write_all(fd, data)
+        .None => .Err(std.sys.io(std.sys.IoKind.Other { code: std.os.EBADF }, ""))
+    }
+}
+
+priv fn ensure_live_fd(
+    path: str,
+    mut fd_slot: Option<std.os.Fd>,
+    mut cur_bytes: u64,
+    mut tracks_nlink: bool,
+) needs { std.sys.Fs } fails { OtelSinkError } {
+    let need_reopen = match fd_slot {
+        .Some(fd) => {
+            match try std.sys.Fs.stat_fd(fd) {
+                .Ok(st) => {
+                    if tracks_nlink && st.nlink == 0u64 {
+                        true
+                    } else {
+                        cur_bytes = st.len
+                        false
+                    }
+                }
+                .Err(_) => true
+            }
+        }
+        .None => true
+    }
+    if need_reopen {
+        reopen_fd_slot(path, mut fd_slot, mut cur_bytes, mut tracks_nlink)?
+    }
+}
+
+priv fn write_bytes_to_fd(
+    path: str,
+    mut fd_slot: Option<std.os.Fd>,
+    mut cur_bytes: u64,
+    mut tracks_nlink: bool,
+    data: [u8],
+) needs { std.sys.Fs } fails { OtelSinkError } {
+    match write_once_to_slot(fd_slot, data) {
+        .Ok(_) => ()
+        .Err(err) => {
+            close_fd_slot(mut fd_slot)
+            if is_bad_fd_err(err) {
+                reopen_fd_slot(path, mut fd_slot, mut cur_bytes, mut tracks_nlink)?
+                if write_once_to_slot(fd_slot, data) is .Err(_) {
+                    close_fd_slot(mut fd_slot)
+                    fail sink_err("io_error", "failed appending telemetry line")
+                }
+                return
+            }
+            fail sink_err("io_error", "failed appending telemetry line")
+        }
+    }
 }
 
 @inline
@@ -345,16 +508,27 @@ priv fn exceeds_limit(used: u64, add: u64, max_bytes: u64) -> bool {
 
 /// Emits one JSONL record line (appending trailing newline), rotating atomically if needed.
 pub fn emit_jsonl(mut sink: RotatingSink, line: str) needs { std.sys.Fs } fails { OtelSinkError } {
-    let payload = std.bytes.Bytes.with_capacity(line.len() + 1u64)
-    push_sanitized_line(mut payload, line)
-    let cur = file_size_or_zero(sink.path)?
-    if cur > 0u64 && exceeds_limit(cur, payload.len(), sink.max_bytes) {
+    sink.line_buf.clear()
+    push_sanitized_line(mut sink.line_buf, line)
+    let add_len = sink.line_buf.len()
+    ensure_live_fd(sink.path, mut sink.fd, mut sink.cur_bytes, mut sink.tracks_nlink)?
+    if sink.cur_bytes > 0u64 && exceeds_limit(sink.cur_bytes, add_len, sink.max_bytes) {
+        close_fd_slot(mut sink.fd)
         rotate_files(mut sink)?
-        append_bytes(sink.path, payload.view_of())?
-    } else {
-        append_bytes_direct(sink.path, payload.view_of())?
+        reopen_fd_slot(sink.path, mut sink.fd, mut sink.cur_bytes, mut sink.tracks_nlink)?
     }
-    sink.total_written += payload.len()
+    write_bytes_to_fd(
+        sink.path,
+        mut sink.fd,
+        mut sink.cur_bytes,
+        mut sink.tracks_nlink,
+        sink.line_buf.view_of(),
+    )?
+    sink.cur_bytes += add_len
+    sink.total_written += add_len
+    if add_len > 65_536u64 {
+        sink.line_buf = std.bytes.Bytes.with_capacity(512u64)
+    }
 }
 
 /// Emits a batch of JSONL lines with chunked single-write I/O and size-based rotation.
@@ -363,7 +537,8 @@ pub fn emit_batch_jsonl(
     lines: Vec<str>,
 ) -> u64 needs { std.sys.Fs } fails { OtelSinkError } {
     if lines.is_empty() { return 0u64 }
-    let cur = file_size_or_zero(sink.path)?
+    ensure_live_fd(sink.path, mut sink.fd, mut sink.cur_bytes, mut sink.tracks_nlink)?
+    let cur = sink.cur_bytes
     let raw_hint = if lines.len() > 4096u64 { 1_048_576u64 } else { lines.len() * 256u64 + 64u64 }
     let cap_hint = std.num.min(sink.max_bytes, std.num.min(raw_hint, 1_048_576u64))
     let chunk = std.bytes.Bytes.with_capacity(cap_hint)
@@ -373,18 +548,34 @@ pub fn emit_batch_jsonl(
         let used = cur + chunk.len()
         if used > 0u64 && exceeds_limit(used, line_len, sink.max_bytes) {
             if !chunk.is_empty() {
-                append_bytes(sink.path, chunk.view_of())?
+                write_bytes_to_fd(
+                    sink.path,
+                    mut sink.fd,
+                    mut sink.cur_bytes,
+                    mut sink.tracks_nlink,
+                    chunk.view_of(),
+                )?
+                sink.cur_bytes += chunk.len()
                 sink.total_written += chunk.len()
                 chunk.clear()
             }
+            close_fd_slot(mut sink.fd)
             rotate_files(mut sink)?
+            reopen_fd_slot(sink.path, mut sink.fd, mut sink.cur_bytes, mut sink.tracks_nlink)?
             cur = 0u64
         }
         push_sanitized_line(mut chunk, line)
         written += 1u64
     }
     if !chunk.is_empty() {
-        append_bytes(sink.path, chunk.view_of())?
+        write_bytes_to_fd(
+            sink.path,
+            mut sink.fd,
+            mut sink.cur_bytes,
+            mut sink.tracks_nlink,
+            chunk.view_of(),
+        )?
+        sink.cur_bytes += chunk.len()
         sink.total_written += chunk.len()
     }
     written

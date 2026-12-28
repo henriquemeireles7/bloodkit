@@ -1,5 +1,15 @@
 namespace bloodkit.otel_sink
 
+priv fn assert_open_err(path: str, max_bytes: u64, max_files: u64) needs { std.sys.Fs } {
+    match move try open_sink(path, max_bytes, max_files) {
+        .Ok(s) => {
+            close_sink(move s)
+            assert false
+        }
+        .Err(_) => ()
+    }
+}
+
 test "bootstrap bloodkit.otel_sink package_name" {
     assert package_name() == "bloodkit.otel_sink"
 }
@@ -62,6 +72,7 @@ test "RotatingSink enforces max_bytes and max_files rotation and rejects travers
         defer { let _ = try td.close() }
         let log_path = std.path.join(td.path(), "telemetry.jsonl")
         let sink = open_sink(log_path, 350u64, 3u64)?
+        defer { close_sink(move sink) }
         let batch: Vec<str> = []
         let i: u64 = 0u64
         while i < 12u64 {
@@ -94,7 +105,7 @@ test "RotatingSink enforces max_bytes and max_files rotation and rejects travers
         assert file_rollups[0u64].span_count >= 1u64
 
         // Path traversal rejected
-        assert (try open_sink("/tmp/../evil.jsonl", 512u64, 2u64)).is_err()
+        assert_open_err("/tmp/../evil.jsonl", 512u64, 2u64)
     }
 }
 
@@ -153,9 +164,9 @@ test "red-team: JSONL injection, secret scrubbing across all fields, symlink rot
         let log_path = std.path.join(td.path(), "rt.jsonl")
 
         // Config bounds rejected
-        assert (try open_sink(log_path, 63u64, 2u64)).is_err()
-        assert (try open_sink(log_path, 256u64, 0u64)).is_err()
-        assert (try open_sink(log_path, 256u64, 65u64)).is_err()
+        assert_open_err(log_path, 63u64, 2u64)
+        assert_open_err(log_path, 256u64, 0u64)
+        assert_open_err(log_path, 256u64, 65u64)
 
         // Formatters scrub secrets in service/name/message/attrs and escape newlines/control chars
         let p_asia = "ASIA"
@@ -189,6 +200,7 @@ test "red-team: JSONL injection, secret scrubbing across all fields, symlink rot
 
         // emit_jsonl scrubs embedded \r, \n, \0, control chars to prevent JSONL line splitting
         let sink = open_sink(log_path, 256u64, 2u64)?
+        defer { close_sink(move sink) }
         emit_jsonl(mut sink, "{\"a\":1}\n{\"injected\":true}\r\0\x07")?
         let raw_content = std.sys.Fs.read_text(log_path)?
         let nl_count: u64 = 0u64
@@ -318,5 +330,163 @@ test "perf: O(U log U) sort_by in compute_rollups and group_error_spikes handles
     while m < n {
         assert groups[m - 1u64].fingerprint <= groups[m].fingerprint
         m += 1u64
+    }
+}
+
+test "persistent fd RotatingSink matches emit_batch_jsonl byte-for-byte on 7-level nested path and closes cleanly" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-otel-pfd-")?
+        defer { let _ = try td.close() }
+        let single_path = "${td.path()}/a/b/c/d/e/f/g/single.jsonl"
+        let batch_path = "${td.path()}/a/b/c/d/e/f/g/batch.jsonl"
+        let lines: Vec<str> = Vec.with_capacity(200u64)
+        let i: u64 = 0u64
+        while i < 200u64 {
+            let sp = OtelSpan {
+                id: "sp_${i}",
+                project_id: "parity",
+                trace_id: "tr_${i}",
+                service: "api",
+                name: "GET /items",
+                status: "ok",
+                duration_ms: (i + 1u64).to_f64(),
+                ts_ms: 1735344000000i64 + i.to_i64(),
+            }
+            lines.push(format_span_jsonl(sp))
+            i += 1u64
+        }
+
+        let s1 = open_sink(single_path, 67_108_864u64, 5u64)?
+        defer { s1.close() }
+        for line in lines {
+            emit_jsonl(mut s1, line)?
+        }
+        let s1_written = s1.total_written
+
+        let s2 = open_sink(batch_path, 67_108_864u64, 5u64)?
+        defer { close_sink(move s2) }
+        let n = emit_batch_jsonl(mut s2, lines)?
+        assert n == 200u64
+        assert s1_written == s2.total_written
+
+        let b1 = std.sys.Fs.read(single_path)?
+        let b2 = std.sys.Fs.read(batch_path)?
+        assert std.crypto.sha256(b1.view_of()) == std.crypto.sha256(b2.view_of())
+    }
+}
+
+test "persistent fd RotatingSink recovers cleanly after external unlink and rejects post-open symlink swap even without rotation" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-otel-unlink-")?
+        defer { let _ = try td.close() }
+        let log_path = "${td.path()}/nested/dir/events.jsonl"
+        let sink = open_sink(log_path, 65_536u64, 4u64)?
+        defer { close_sink(move sink) }
+
+        let i: u64 = 0u64
+        while i < 5u64 {
+            emit_jsonl(mut sink, "{\"seq\":${i}}")?
+            i += 1u64
+        }
+        assert std.sys.Fs.read_text(log_path)?.contains("\"seq\":4")
+
+        // External file unlink (e.g. external logrotate): next emit must detect nlink==0 and recreate file with zero lost lines
+        std.sys.Fs.remove(log_path)?
+        let j: u64 = 5u64
+        while j < 10u64 {
+            emit_jsonl(mut sink, "{\"seq\":${j}}")?
+            j += 1u64
+        }
+        let after_unlink = std.sys.Fs.read_text(log_path)?
+        assert !after_unlink.contains("\"seq\":4")
+        assert after_unlink.contains("\"seq\":5")
+        assert after_unlink.contains("\"seq\":9")
+
+        // Post-open symlink swap on a small write (well below max_bytes) must be rejected immediately
+        let evil_target = std.path.join(td.path(), "evil_small.txt")
+        std.sys.Fs.write(evil_target, std.bytes.of_str("safe"))?
+        std.sys.Fs.remove(log_path)?
+        std.sys.Fs.symlink(evil_target, log_path)?
+        assert (try emit_jsonl(mut sink, "{\"seq\":10}")).is_err()
+        assert (try emit_jsonl(mut sink, "{\"seq\":11}")).is_err()
+        assert std.sys.Fs.read_text(evil_target)? == "safe"
+
+        // Removing the malicious symlink allows the sink to recover cleanly
+        std.sys.Fs.remove(log_path)?
+        emit_jsonl(mut sink, "{\"seq\":12}")?
+        assert std.sys.Fs.read_text(log_path)? == "{\"seq\":12}\n"
+        assert std.sys.Fs.read_text(evil_target)? == "safe"
+    }
+}
+
+test "persistent fd RotatingSink handles 12+ rotation generations, archive symlink rejection, pre-existing append, max_files=1, and giant lines" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-otel-rot12-")?
+        defer { let _ = try td.close() }
+        let p_sk = "sk_"
+
+        // 1. Multi-generation rotation across 13 archive files + secret redaction parity
+        let log_path = "${td.path()}/a/b/c/d/e/f/g/burst.jsonl"
+        let sink = open_sink(log_path, 512u64, 14u64)?
+        defer { close_sink(move sink) }
+        let i: u64 = 0u64
+        while i < 80u64 {
+            let sp = OtelSpan {
+                id: "burst_${i}",
+                project_id: "gen14",
+                trace_id: "tr_${i}",
+                service: "worker",
+                name: "job",
+                status: "ok",
+                duration_ms: 5.0,
+                attrs_json: "{\"tok\":\"Bearer burst_secret_${i}\",\"k\":\"${p_sk}live_5544332211\"}",
+                ts_ms: 1735344000000i64 + i.to_i64(),
+            }
+            emit_jsonl(mut sink, format_span_jsonl(sp))?
+            i += 1u64
+        }
+        assert sink.rotations >= 15u64
+        let g: u64 = 1u64
+        while g <= 13u64 {
+            let gp = "${log_path}.${g}"
+            let st = std.sys.Fs.lstat(gp)?
+            assert st.len <= 512u64
+            let txt = std.sys.Fs.read_text(gp)?
+            assert !txt.contains("burst_secret_") && !txt.contains("5544332211")
+            g += 1u64
+        }
+        assert !(std.sys.Fs.exists("${log_path}.14")?)
+        let rollups = compute_rollups_from_file(log_path)?
+        assert rollups.len() == 1u64 && rollups[0u64].project_id == "gen14"
+
+        // 2. Archive symlink swap attack rejected during rotation
+        let sym_log = std.path.join(td.path(), "symrot.jsonl")
+        let evil = std.path.join(td.path(), "evil_rot.txt")
+        std.sys.Fs.write(evil, std.bytes.of_str("keep"))?
+        let rsink = open_sink(sym_log, 96u64, 3u64)?
+        defer { close_sink(move rsink) }
+        emit_jsonl(mut rsink, "{\"msg\":\"01234567890123456789012345678901234567890123456789\"}")?
+        std.sys.Fs.symlink(evil, "${sym_log}.1")?
+        assert (try emit_jsonl(mut rsink, "{\"msg\":\"triggers_rotation_0123456789012345678901234567890123456789\"}")).is_err()
+        assert std.sys.Fs.read_text(evil)? == "keep"
+
+        // 3. Pre-existing file continuation + max_files == 1 + giant line (>64 KiB)
+        let one_log = std.path.join(td.path(), "single_gen.jsonl")
+        std.sys.Fs.write(one_log, std.bytes.of_str("{\"pre\":true}\n"))?
+        let osink = open_sink(one_log, 80u64, 1u64)?
+        defer { close_sink(move osink) }
+        let big = std.bytes.Bytes.with_capacity(70_000u64)
+        let k: u64 = 0u64
+        while k < 70_000u64 {
+            big.push_byte('x')
+            k += 1u64
+        }
+        let big_str = std.bytes.Bytes.into_str_lossy(move big)
+        emit_jsonl(mut osink, big_str)?
+        assert osink.rotations == 1u64
+        assert !(std.sys.Fs.exists("${one_log}.1")?)
+        emit_jsonl(mut osink, "{\"after_big\":1}")?
+        assert osink.rotations == 2u64
+        assert std.sys.Fs.read_text(one_log)? == "{\"after_big\":1}\n"
     }
 }
