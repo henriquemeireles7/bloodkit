@@ -309,11 +309,12 @@ priv fn check_cl0_smuggling(h: ParsedHead, rem: u64) -> Option<ParseError> {
     .None
 }
 
-priv fn find_crlf_crlf_fast(bs: [u8]) -> Option<u64> {
+priv fn find_crlf_crlf_from(bs: [u8], start: u64) -> Option<u64> {
     let n = bs.len
     if n < 4u64 { return .None }
-    let i: u64 = 0u64
     let lim = n - 3u64
+    if start >= lim { return .None }
+    let i = start
     while i < lim {
         let b3 = bs[i + 3u64]
         if b3 == 10u8 {
@@ -328,6 +329,10 @@ priv fn find_crlf_crlf_fast(bs: [u8]) -> Option<u64> {
         }
     }
     .None
+}
+
+priv fn find_crlf_crlf_fast(bs: [u8]) -> Option<u64> {
+    find_crlf_crlf_from(bs, 0u64)
 }
 
 pub fn parse_request_with_limits(

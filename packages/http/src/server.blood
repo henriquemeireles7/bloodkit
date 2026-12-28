@@ -1,17 +1,8 @@
 namespace bloodkit.http
 
 // ---------------------------------------------------------------------------
-// Non-Blocking std.sys.Poll Loopback TCP Server (Keep-Alive) + Safe Client
+// Loopback TCP Server Helpers (`serve_once`, `serve_loop`) + Safe HTTP Client
 // ---------------------------------------------------------------------------
-
-priv const LISTEN_TOKEN: u64 = 0u64
-
-priv struct ParkedConn {
-    raw: i32
-    since_ms: i64
-    served_on_conn: u64 = 0u64
-    pending: std.bytes.Bytes = std.bytes.Bytes.new()
-}
 
 priv fn now_ms() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000i64
@@ -162,8 +153,28 @@ priv fn read_one_request_framed(
 
 pub fn write_response_to_fd(fd: std.os.Fd, res: HttpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
     let hdr = encode_headers_bytes(res)
+    let hdr_view = hdr.view_of()
     let body: [u8] = res.body
-    let _ = std.sys.Net.send_vectored2(fd, hdr.view_of(), body)?
+    let total = hdr_view.len + body.len
+    let wrote = std.sys.Net.send_vectored2(fd, hdr_view, body)?
+    if wrote >= total { return }
+    let rem = build_unsent_tail(hdr_view, body, wrote)
+    let pos: u64 = 0u64
+    let wb_retries: u64 = 0u64
+    while pos < rem.len() {
+        let step: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.send_from(fd, rem, pos)?) } catch { e => .Err(e) }
+        match step {
+            .Ok(0u64) => fail std.sys.IoError { kind: .BrokenPipe, path: "write_response_to_fd" }
+            .Ok(n) => { pos += n; wb_retries = 0u64 }
+            .Err(e) => {
+                if is_retryable_io(e) && wb_retries < 4096u64 {
+                    wb_retries += 1u64
+                    continue
+                }
+                fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
+            }
+        }
+    }
 }
 
 priv fn process_conn_request(
@@ -212,234 +223,6 @@ pub fn serve_once(
             true
         }
     }
-}
-
-priv fn parked_index(list: [ParkedConn], raw: i32) -> Option<u64> {
-    let i: u64 = 0u64
-    while i < list.len {
-        if list[i].raw == raw { return .Some(i) }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn close_expired_parked(
-    mut p: std.sys.Poller,
-    mut parked: Vec<ParkedConn>,
-    now: i64,
-    idle_ms: i64,
-    cap: u64,
-) needs { std.sys.Net, std.sys.Poll } {
-    if parked.is_empty() { return }
-    let over = if parked.len() > cap { parked.len() - cap } else { 0u64 }
-    let any_exp = over > 0u64
-    if !any_exp {
-        let j: u64 = 0u64
-        while j < parked.len() {
-            if now - parked[j].since_ms >= idle_ms { any_exp = true; break }
-            j += 1u64
-        }
-    }
-    if !any_exp { return }
-    let expired: Vec<i32> = []
-    let i: u64 = 0u64
-    while i < parked.len() {
-        if i < over || now - parked[i].since_ms >= idle_ms { expired.push(parked[i].raw) }
-        i += 1u64
-    }
-    for raw in expired {
-        try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
-        if parked_index(parked.view_of(), raw) is .Some(idx) {
-            let _gone: Option<ParkedConn> = try { .Some(parked.remove(idx)?) } catch { std.NotFound { .. } => .None }
-        }
-        std.sys.Net.close_quiet(std.os.from_raw(raw))
-    }
-}
-
-priv fn park_or_close_conn(
-    mut p: std.sys.Poller,
-    mut parked: Vec<ParkedConn>,
-    move conn: std.os.Fd,
-    served_on_conn: u64,
-    move leftover: std.bytes.Bytes,
-) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let raw = std.os.into_raw(move conn)
-    let tok = std.sys.Token { raw: raw.to_u64() + 1u64 }
-    let ok = try {
-        std.sys.Poll.register(mut p, raw, tok, std.sys.Interest.of(.Readable))?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if ok {
-        parked.push(ParkedConn { raw: raw, since_ms: now_ms(), served_on_conn: served_on_conn, pending: move leftover })
-        return
-    }
-    std.sys.Net.close_quiet(std.os.from_raw(raw))
-}
-
-priv fn drive_active_conn(
-    mut p: std.sys.Poller,
-    mut parked: Vec<ParkedConn>,
-    cfg: ServerConfig,
-    move conn: std.os.Fd,
-    mut served_total: u64,
-    max_requests: u64,
-    start_on_conn: u64,
-    move start_carry: std.bytes.Bytes,
-    already_registered: bool,
-    handler: (HttpRequest) -> HttpResponse,
-) -> (u64, Option<ParkedConn>) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let on_conn = start_on_conn
-    let carry = move start_carry
-    loop {
-        let (keep, next_carry) = process_conn_request(conn, cfg, on_conn, move carry, handler)
-        served_total += 1u64
-        on_conn += 1u64
-        carry = move next_carry
-        if !keep || (max_requests > 0u64 && served_total >= max_requests) {
-            if already_registered {
-                let raw = conn.borrow().raw_fd()
-                try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
-            }
-            try { std.sys.Net.shutdown_write(conn)? } catch { std.sys.IoError { .. } => () }
-            std.sys.Net.close_quiet(move conn)
-            return (served_total, .None)
-        }
-        if !carry.is_empty() { continue }
-        let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 0u64 }
-        if ready > 0u64 { continue }
-        if already_registered {
-            let raw = std.os.into_raw(move conn)
-            return (served_total, .Some(ParkedConn {
-                raw: raw,
-                since_ms: now_ms(),
-                served_on_conn: on_conn,
-                pending: move carry,
-            }))
-        }
-        park_or_close_conn(mut p, mut parked, move conn, on_conn, move carry)
-        return (served_total, .None)
-    }
-    (served_total, .None)
-}
-
-priv fn close_all_parked(parked: [ParkedConn]) needs { std.sys.Net } {
-    for item in parked {
-        std.sys.Net.close_quiet(std.os.from_raw(item.raw))
-    }
-}
-
-priv fn handle_listen_event(
-    mut p: std.sys.Poller,
-    mut parked: Vec<ParkedConn>,
-    listener: std.os.Fd,
-    cfg: ServerConfig,
-    mut served: u64,
-    max_requests: u64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> (bool, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let got: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind is .Invalid { return (false, served) }
-            .None
-        }
-    }
-    let .Some(conn) = move got else { return (true, served) }
-    let _nb = try std.sys.Net.set_nonblocking(conn, true)
-    let ready = try { std.sys.Net.readable(conn)? } catch { std.sys.IoError { .. } => 1u64 }
-    if ready > 0u64 {
-        let (next, _) = drive_active_conn(mut p, mut parked, cfg, move conn, mut served, max_requests, 0u64, std.bytes.Bytes.new(), false, handler)
-        return (true, next)
-    }
-    park_or_close_conn(mut p, mut parked, move conn, 0u64, std.bytes.Bytes.new())
-    (true, served)
-}
-
-priv fn handle_parked_event(
-    mut p: std.sys.Poller,
-    mut parked: Vec<ParkedConn>,
-    cfg: ServerConfig,
-    token_raw: u64,
-    mut served: u64,
-    max_requests: u64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let raw = (token_raw - 1u64).to_i32()
-    let .Some(idx) = parked_index(parked.view_of(), raw) else { return served }
-    let removed: Option<ParkedConn> = try { .Some(parked.remove(idx)?) } catch { std.NotFound { .. } => .None }
-    let .Some(pc) = move removed else { return served }
-    let (next, keep_opt) = drive_active_conn(mut p, mut parked, cfg, std.os.from_raw(pc.raw), mut served, max_requests, pc.served_on_conn, move pc.pending, true, handler)
-    if move keep_opt is .Some(updated) {
-        parked.push(move updated)
-    }
-    next
-}
-
-priv fn dispatch_poll_events(
-    mut p: std.sys.Poller,
-    mut parked: Vec<ParkedConn>,
-    listener: std.os.Fd,
-    cfg: ServerConfig,
-    evs: [std.sys.PollEvent],
-    mut served: u64,
-    max_requests: u64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> (bool, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    for ev in evs {
-        if max_requests > 0u64 && served >= max_requests { return (true, served) }
-        if ev.token.raw == LISTEN_TOKEN {
-            let (alive, next) = handle_listen_event(mut p, mut parked, listener, cfg, mut served, max_requests, handler)
-            served = next
-            if !alive { return (false, served) }
-        } else {
-            served = handle_parked_event(mut p, mut parked, cfg, ev.token.raw, mut served, max_requests, handler)
-        }
-    }
-    (true, served)
-}
-
-priv fn serve_poll_loop_inner(
-    listener: std.os.Fd,
-    cfg: ServerConfig,
-    max_requests: u64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return 0u64 }
-    defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
-    let lraw = listener.borrow().raw_fd()
-    let armed = try {
-        std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !armed { return 0u64 }
-    let parked = Vec.new<ParkedConn>()
-    let evs = Vec.with_capacity<std.sys.PollEvent>(64u64)
-    let served: u64 = 0u64
-    let idle_ms = if cfg.idle_timeout_ms <= 0i64 { DEFAULT_IDLE_TIMEOUT_MS } else { cfg.idle_timeout_ms }
-    let cap = if cfg.idle_conn_cap == 0u64 { DEFAULT_IDLE_CONN_CAP } else { cfg.idle_conn_cap }
-    let wait_ns = std.num.min(idle_ms.to_u64(), 1000u64) * 1_000_000u64
-    let last_sweep_ms = now_ms()
-    loop {
-        if max_requests > 0u64 && served >= max_requests { break }
-        let _n = try { std.sys.Poll.wait(mut p, mut evs, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
-        let (alive, next_served) = dispatch_poll_events(mut p, mut parked, listener, cfg, evs.view_of(), mut served, max_requests, handler)
-        served = next_served
-        if !alive { break }
-        if !parked.is_empty() {
-            if parked.len() > cap {
-                close_expired_parked(mut p, mut parked, now_ms(), idle_ms, cap)
-            } else {
-                let now = now_ms()
-                if now - last_sweep_ms >= 250i64 {
-                    last_sweep_ms = now
-                    close_expired_parked(mut p, mut parked, now, idle_ms, cap)
-                }
-            }
-        }
-    }
-    close_all_parked(parked.view_of())
-    served
 }
 
 /// Non-blocking std.sys.Poll TCP server loop with HTTP/1.1 Keep-Alive connection reuse.
