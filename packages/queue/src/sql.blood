@@ -4,6 +4,10 @@ namespace bloodkit.queue
 // SQL Schema, Query Constants & Parameter Builders for bloodkit.queue
 // ---------------------------------------------------------------------------
 
+// idx_bk_jobs_idem_lookup is a non-partial twin of the partial unique
+// idx_bk_jobs_idempotency: bsqlite does not seek on partial indexes, so
+// SQL_FIND_IDEM needs it to avoid a full scan. CREATE ... IF NOT EXISTS makes
+// it an additive, idempotent migration for existing queue databases.
 priv const SQL_SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS bk_jobs (
     id TEXT PRIMARY KEY,
@@ -32,6 +36,8 @@ CREATE INDEX IF NOT EXISTS idx_bk_jobs_dead
 CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_jobs_idempotency
     ON bk_jobs(queue, idempotency_key)
     WHERE idempotency_key != '';
+CREATE INDEX IF NOT EXISTS idx_bk_jobs_idem_lookup
+    ON bk_jobs(queue, idempotency_key);
 """
 
 priv const SQL_FIND_IDEM: str = "SELECT id FROM bk_jobs WHERE queue = ?1 AND idempotency_key = ?2 LIMIT 1"

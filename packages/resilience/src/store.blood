@@ -24,6 +24,7 @@ pub linear struct ResilienceStore {
     priv st_quota_count: bsqlite.Statement
     priv st_quota_ins: bsqlite.Statement
     priv st_quota_prune: bsqlite.Statement
+    priv st_quota_del: bsqlite.Statement
     priv st_begin_imm: bsqlite.Statement
     priv st_commit: bsqlite.Statement
     priv st_rollback: bsqlite.Statement
@@ -36,7 +37,15 @@ priv const SQL_IDEM_RECLAIM: str = "UPDATE bk_idempotency_keys SET status = 'in_
 priv const SQL_IDEM_COMPLETE: str = "UPDATE bk_idempotency_keys SET status = 'completed', response_json = ?1, updated_ms = ?2 WHERE scope = ?3 AND idem_key = ?4 AND status = 'in_flight'"
 priv const SQL_QUOTA_COUNT: str = "SELECT COUNT(*), COALESCE(MIN(ts_ms), 0) FROM bk_rate_limit_hits WHERE bucket_key = ?1 AND ts_ms > ?2"
 priv const SQL_QUOTA_INS: str = "INSERT INTO bk_rate_limit_hits (bucket_key, ts_ms) VALUES (?1, ?2)"
-priv const SQL_QUOTA_PRUNE: str = "DELETE FROM bk_rate_limit_hits WHERE bucket_key = ?1 AND ts_ms <= ?2"
+// Prunes select expired ids through the (bucket_key, ts_ms) / expires_ms indexes,
+// then delete by rowid: bsqlite certifies every index on a non-rowid DELETE,
+// so a range DELETE costs O(table) while a rowid DELETE stays a point write.
+// Each pass is capped so a huge backlog cannot hold the writer lock for long.
+priv const PRUNE_BATCH: i64 = 512i64
+priv const SQL_QUOTA_PRUNE: str = "SELECT id FROM bk_rate_limit_hits WHERE bucket_key = ?1 AND ts_ms <= ?2 LIMIT 512"
+priv const SQL_QUOTA_DEL: str = "DELETE FROM bk_rate_limit_hits WHERE id = ?1"
+priv const SQL_IDEM_PRUNE_SEL: str = "SELECT rowid FROM bk_idempotency_keys WHERE expires_ms <= ?1 LIMIT 512"
+priv const SQL_IDEM_PRUNE_DEL: str = "DELETE FROM bk_idempotency_keys WHERE rowid = ?1"
 priv const SQL_BEGIN_IMM: str = "BEGIN IMMEDIATE"
 priv const SQL_COMMIT: str = "COMMIT"
 priv const SQL_ROLLBACK: str = "ROLLBACK"
@@ -135,13 +144,15 @@ priv linear struct QuotaStmts {
     count: bsqlite.Statement
     ins: bsqlite.Statement
     prune: bsqlite.Statement
+    del: bsqlite.Statement
 }
 
 priv fn finish_quota_stmts(move qs: QuotaStmts, mut db: bsqlite.Database) needs { std.sys.Fs } {
-    let QuotaStmts { count, ins, prune } = move qs
+    let QuotaStmts { count, ins, prune, del } = move qs
     finish_stmt_quiet(move count, mut db)
     finish_stmt_quiet(move ins, mut db)
     finish_stmt_quiet(move prune, mut db)
+    finish_stmt_quiet(move del, mut db)
 }
 
 priv fn prepare_quota_stmts(mut db: bsqlite.Database) -> QuotaStmts needs { std.sys.Fs } fails { ResilienceError } {
@@ -164,7 +175,16 @@ priv fn prepare_quota_stmts(mut db: bsqlite.Database) -> QuotaStmts needs { std.
             fail res_err("db_prepare", "failed preparing quota prune")
         }
     }
-    QuotaStmts { count: move s5, ins: move s6, prune: move s7 }
+    let s8 = match move try db.prepare(SQL_QUOTA_DEL) {
+        .Ok(st) => move st
+        .Err(_) => {
+            finish_stmt_quiet(move s5, mut db)
+            finish_stmt_quiet(move s6, mut db)
+            finish_stmt_quiet(move s7, mut db)
+            fail res_err("db_prepare", "failed preparing quota delete")
+        }
+    }
+    QuotaStmts { count: move s5, ins: move s6, prune: move s7, del: move s8 }
 }
 
 priv linear struct IdemStmts {
@@ -237,7 +257,7 @@ priv fn build_store_from_db(move db: bsqlite.Database) -> ResilienceStore needs 
         }
     }
     let IdemStmts { ins, sel, reclaim, complete } = move ids
-    let QuotaStmts { count, ins: qins, prune } = move qs
+    let QuotaStmts { count, ins: qins, prune, del: qdel } = move qs
     let TxStmts { begin_imm, commit, rollback } = move tx
     ResilienceStore {
         db: move db,
@@ -248,6 +268,7 @@ priv fn build_store_from_db(move db: bsqlite.Database) -> ResilienceStore needs 
         st_quota_count: move count,
         st_quota_ins: move qins,
         st_quota_prune: move prune,
+        st_quota_del: move qdel,
         st_begin_imm: move begin_imm,
         st_commit: move commit,
         st_rollback: move rollback,
@@ -333,6 +354,7 @@ pub fn ResilienceStore.close(move store: ResilienceStore) needs { std.sys.Fs } {
         st_quota_count,
         st_quota_ins,
         st_quota_prune,
+        st_quota_del,
         st_begin_imm,
         st_commit,
         st_rollback,
@@ -345,6 +367,7 @@ pub fn ResilienceStore.close(move store: ResilienceStore) needs { std.sys.Fs } {
     finish_stmt_quiet(move st_quota_count, mut db)
     finish_stmt_quiet(move st_quota_ins, mut db)
     finish_stmt_quiet(move st_quota_prune, mut db)
+    finish_stmt_quiet(move st_quota_del, mut db)
     finish_stmt_quiet(move st_begin_imm, mut db)
     finish_stmt_quiet(move st_commit, mut db)
     finish_stmt_quiet(move st_rollback, mut db)
@@ -353,6 +376,29 @@ pub fn ResilienceStore.close(move store: ResilienceStore) needs { std.sys.Fs } {
 
 priv fn drain_stmt(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     while st.step(mut db)? is .Row { () }
+}
+
+/// Steps a bound id-selecting statement to completion, collecting column 0.
+priv fn collect_ids(mut st: bsqlite.Statement, mut db: bsqlite.Database) -> Vec<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ids: Vec<i64> = []
+    while st.step(mut db)? is .Row {
+        ids.push(val_i64(st.column(0u32)?))
+    }
+    st.reset(mut db)?
+    ids
+}
+
+/// Deletes each id with a prepared `DELETE ... WHERE <rowid> = ?1`; returns rows removed.
+priv fn delete_ids(mut st: bsqlite.Statement, mut db: bsqlite.Database, ids: [i64]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let removed: i64 = 0i64
+    for id in ids {
+        st.reset(mut db)?
+        st.bind(1u32, sql_int(id))?
+        drain_stmt(mut st, mut db)?
+        removed += db.changes()
+    }
+    st.reset(mut db)?
+    removed
 }
 
 priv fn run_tx_stmt(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -515,16 +561,67 @@ pub fn release_idempotency_key(
     rows > 0i64
 }
 
+priv fn prune_idem_batch(
+    mut store: ResilienceStore,
+    mut sel: bsqlite.Statement,
+    mut del: bsqlite.Statement,
+    now_ms: i64,
+) -> (i64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    run_tx_stmt(mut store.st_begin_imm, mut store.db)?
+    let res = try {
+        sel.reset(mut store.db)?
+        sel.bind(1u32, sql_int(now_ms))?
+        let ids = collect_ids(mut sel, mut store.db)?
+        let removed = delete_ids(mut del, mut store.db, ids.view_of())?
+        run_tx_stmt(mut store.st_commit, mut store.db)?
+        (removed, removed > 0i64 && ids.len().to_i64() >= PRUNE_BATCH)
+    }
+    match res {
+        .Ok(out) => out
+        .Err(e) => {
+            let _ = try sel.reset(mut store.db)
+            let _ = try del.reset(mut store.db)
+            let _ = try run_tx_stmt(mut store.st_rollback, mut store.db)
+            fail e
+        }
+    }
+}
+
+priv fn prune_idem_loop(
+    mut store: ResilienceStore,
+    mut sel: bsqlite.Statement,
+    mut del: bsqlite.Statement,
+    now_ms: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total: i64 = 0i64
+    loop {
+        let (removed, more) = prune_idem_batch(mut store, mut sel, mut del, now_ms)?
+        total += removed
+        if !more { break }
+    }
+    total
+}
+
 /// Removes all expired idempotency keys at or before `now_ms`.
+/// Runs in bounded rowid batches, each its own short `BEGIN IMMEDIATE` transaction.
 pub fn prune_expired(
     mut store: ResilienceStore,
     now_ms: i64,
 ) -> i64 needs { std.sys.Fs } fails { ResilienceError } {
-    let params: Vec<bsqlite.OwnedVal> = [sql_int(now_ms)]
-    let res = try store.db.exec_params(
-        "DELETE FROM bk_idempotency_keys WHERE expires_ms <= ?1",
-        params.view_of(),
-    )
+    let sel = match move try store.db.prepare(SQL_IDEM_PRUNE_SEL) {
+        .Ok(st) => move st
+        .Err(_) => fail res_err("db_error", "failed pruning expired idempotency keys")
+    }
+    let del = match move try store.db.prepare(SQL_IDEM_PRUNE_DEL) {
+        .Ok(st) => move st
+        .Err(_) => {
+            finish_stmt_quiet(move sel, mut store.db)
+            fail res_err("db_error", "failed pruning expired idempotency keys")
+        }
+    }
+    let res = try prune_idem_loop(mut store, mut sel, mut del, now_ms)
+    finish_stmt_quiet(move sel, mut store.db)
+    finish_stmt_quiet(move del, mut store.db)
     let .Ok(rows) = res else {
         fail res_err("db_error", "failed pruning expired idempotency keys")
     }
@@ -547,8 +644,8 @@ priv fn quota_in_tx(
             store.st_quota_prune.reset(mut store.db)?
             store.st_quota_prune.bind(1u32, bk_val)?
             store.st_quota_prune.bind(2u32, sql_int(cutoff))?
-            drain_stmt(mut store.st_quota_prune, mut store.db)?
-            store.st_quota_prune.reset(mut store.db)?
+            let ids = collect_ids(mut store.st_quota_prune, mut store.db)?
+            let _ = delete_ids(mut store.st_quota_del, mut store.db, ids.view_of())?
         }
         store.st_quota_count.reset(mut store.db)?
         store.st_quota_count.bind(1u32, bk_val)?
@@ -592,6 +689,7 @@ priv fn quota_in_tx(
         .Ok(qr) => qr
         .Err(e) => {
             let _ = try store.st_quota_prune.reset(mut store.db)
+            let _ = try store.st_quota_del.reset(mut store.db)
             let _ = try store.st_quota_count.reset(mut store.db)
             let _ = try store.st_quota_ins.reset(mut store.db)
             let _ = try run_tx_stmt(mut store.st_rollback, mut store.db)

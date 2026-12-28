@@ -96,6 +96,19 @@ priv fn api_handle_crawl(
     bloodkit.http.json_response(200u16, crawl_result_to_json(res))
 }
 
+priv fn api_dispatch_db_route(
+    mut db: bsqlite.Database,
+    path: str,
+    url: str,
+    body: str,
+    cfg: CrawlServiceConfig,
+) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if path == "/v1/scrape" {
+        return api_handle_scrape(mut db, url, body, cfg)
+    }
+    api_handle_crawl(mut db, url, body, cfg)
+}
+
 priv fn api_handle_db_route(
     path: str,
     body: str,
@@ -108,35 +121,68 @@ priv fn api_handle_db_route(
         .Err(_) => return bloodkit.http.error_response(500u16, "failed opening SQLite cache")
     }
     defer bsqlite.Database.close(move db)
-    if path == "/v1/scrape" {
-        return api_handle_scrape(mut db, url, body, cfg)
+    api_dispatch_db_route(mut db, path, url, body, cfg)
+}
+
+priv fn is_db_route(req: bloodkit.http.HttpRequest) -> bool {
+    req.method == "POST" && (req.path == "/v1/scrape" || req.path == "/v1/crawl")
+}
+
+/// Routes every request that needs no SQLite handle; `.None` means a DB route.
+priv fn api_route_without_db(
+    req: bloodkit.http.HttpRequest,
+    cfg: CrawlServiceConfig,
+) -> Option<bloodkit.http.HttpResponse> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if bloodkit.http.check_request_security(req, cfg.server) is .Some(denied) {
+        return .Some(denied)
     }
-    api_handle_crawl(mut db, url, body, cfg)
+    if req.method == "GET" && req.path == "/healthz" {
+        return .Some(bloodkit.http.json_response(
+            200u16,
+            "{\"ok\":true,\"service\":\"bloodkit.crawl\",\"version\":\"0.1.0\",\"tls_fence\":\"public_only_enforced\"}",
+        ))
+    }
+    if req.method == "POST" && req.path == "/v1/tls-fence/check" {
+        return .Some(api_handle_fence_check(req.body, cfg))
+    }
+    if is_db_route(req) {
+        return .None
+    }
+    if req.method == "POST" && req.path == "/v1/map" {
+        return .Some(api_handle_map(req.body, cfg))
+    }
+    .Some(bloodkit.http.error_response(404u16, "Not found: ${req.method} ${req.path}"))
 }
 
 /// Loopback HTTP API handler for `GET /healthz`, `POST /v1/tls-fence/check`,
 /// `POST /v1/scrape`, `POST /v1/map`, and `POST /v1/crawl` with DNS-rebinding & CSRF guards.
+/// Opens `cfg.cache_path` per scrape/crawl request; long-lived servers should hold one
+/// WAL handle and call `handle_crawl_http_request_with_db` instead.
 pub fn handle_crawl_http_request(
     req: bloodkit.http.HttpRequest,
     cfg: CrawlServiceConfig,
 ) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    if bloodkit.http.check_request_security(req, cfg.server) is .Some(denied) {
-        return denied
+    match api_route_without_db(req, cfg) {
+        .Some(res) => res
+        .None => api_handle_db_route(req.path, req.body, cfg)
     }
-    if req.method == "GET" && req.path == "/healthz" {
-        return bloodkit.http.json_response(
-            200u16,
-            "{\"ok\":true,\"service\":\"bloodkit.crawl\",\"version\":\"0.1.0\",\"tls_fence\":\"public_only_enforced\"}",
-        )
+}
+
+/// Same routes and responses as `handle_crawl_http_request`, but scrape/crawl reuse the
+/// caller's persistent SQLite handle (ignoring `cfg.cache_path`) instead of opening one per request.
+/// A poisoned handle answers 500 so the caller can reopen it.
+pub fn handle_crawl_http_request_with_db(
+    mut db: bsqlite.Database,
+    req: bloodkit.http.HttpRequest,
+    cfg: CrawlServiceConfig,
+) -> bloodkit.http.HttpResponse needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if api_route_without_db(req, cfg) is .Some(res) {
+        return res
     }
-    if req.method == "POST" && req.path == "/v1/tls-fence/check" {
-        return api_handle_fence_check(req.body, cfg)
+    let url = api_str_field(req.body, "url", "").trim()
+    if url.is_empty() { return bloodkit.http.error_response(400u16, "missing url") }
+    if db.is_poisoned() {
+        return bloodkit.http.error_response(500u16, "SQLite cache handle unavailable")
     }
-    if req.method == "POST" && (req.path == "/v1/scrape" || req.path == "/v1/crawl") {
-        return api_handle_db_route(req.path, req.body, cfg)
-    }
-    if req.method == "POST" && req.path == "/v1/map" {
-        return api_handle_map(req.body, cfg)
-    }
-    bloodkit.http.error_response(404u16, "Not found: ${req.method} ${req.path}")
+    api_dispatch_db_route(mut db, req.path, url, req.body, cfg)
 }

@@ -490,3 +490,40 @@ test "existing queues acquire the dead letter ordering index on reopen" {
         assert bloodkit.sqlite.row_str(rs.rows[2u64], 2u64) == "updated_at_ms"
     }
 }
+
+test "existing queues acquire the non-partial idempotency lookup index and still dedupe" {
+    provide { std.sys.Host } {
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_queue(mut db) is .Ok(true)
+        // Simulate a pre-migration database: lookup index absent, keyed + unkeyed rows present.
+        let _ = db.exec("DROP INDEX idx_bk_jobs_idem_lookup")?
+        assert enqueue(mut db, JobSpec { id: "legacy-1", queue: "mail", kind: "k", idempotency_key: "idem-a" }, 100i64) == .Ok("legacy-1")
+        assert enqueue(mut db, JobSpec { id: "legacy-2", queue: "mail", kind: "k" }, 101i64) == .Ok("legacy-2")
+        assert enqueue(mut db, JobSpec { id: "legacy-3", queue: "mail", kind: "k" }, 102i64) == .Ok("legacy-3")
+        assert init_queue(mut db) is .Ok(true)
+        assert init_queue(mut db) is .Ok(true)
+        let rs = db.query("PRAGMA index_info(idx_bk_jobs_idem_lookup)")?
+        assert rs.rows.len() == 2u64
+        assert bloodkit.sqlite.row_str(rs.rows[0u64], 2u64) == "queue"
+        assert bloodkit.sqlite.row_str(rs.rows[1u64], 2u64) == "idempotency_key"
+        // Non-unique: many empty-key rows coexist; keyed duplicates still resolve to the original id.
+        assert enqueue(mut db, JobSpec { id: "legacy-4", queue: "mail", kind: "k" }, 103i64) == .Ok("legacy-4")
+        assert enqueue(mut db, JobSpec { id: "dup-a", queue: "mail", kind: "k", idempotency_key: "idem-a" }, 104i64) == .Ok("legacy-1")
+        assert enqueue(mut db, JobSpec { id: "other-q", queue: "sms", kind: "k", idempotency_key: "idem-a" }, 105i64) == .Ok("other-q")
+        let st = queue_stats(mut db, "mail")
+        assert st is .Ok(s) && s.total == 4u64
+    }
+    provide { std.sys.Host } {
+        let store = match move QueueStore.open_memory() {
+            .Ok(s) => move s
+            .Err(_) => { assert false; return }
+        }
+        defer QueueStore.close(move store)
+        assert store.enqueue(JobSpec { id: "s-1", queue: "q", kind: "k", idempotency_key: "key-1" }, 10i64) == .Ok("s-1")
+        assert store.enqueue(JobSpec { id: "s-2", queue: "q", kind: "k", idempotency_key: "key-1" }, 11i64) == .Ok("s-1")
+        assert store.enqueue(JobSpec { id: "s-3", queue: "q", kind: "k", idempotency_key: "key-2" }, 12i64) == .Ok("s-3")
+        let st = store.queue_stats("q")
+        assert st is .Ok(s) && s.total == 2u64
+    }
+}

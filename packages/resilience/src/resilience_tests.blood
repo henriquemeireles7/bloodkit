@@ -258,3 +258,57 @@ test "red-team resilience ResilienceStore: write-once complete, release, expiry 
         assert q_min.allowed
     }
 }
+
+priv fn count_rows(mut store: ResilienceStore, sql: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = store.db.query(sql)?
+    if rs.rows.len() == 0u64 { return -1i64 }
+    val_i64(rs.rows[0u64].vals[0u64])
+}
+
+test "rowid-batched prunes clear backlogs past the batch cap and keep live rows" {
+    provide { std.sys.Host } {
+        let store = ResilienceStore.open(":memory:")?
+        defer ResilienceStore.close(move store)
+
+        // Idempotency keys: 1300 expired (> 2 batches of PRUNE_BATCH) and 3 live.
+        let i: i64 = 0i64
+        while i < 1300i64 {
+            assert claim_idempotency_key(mut store, "old-${i}", "s", 1_000i64, 1_000i64)? == .Claimed
+            i += 1i64
+        }
+        assert claim_idempotency_key(mut store, "live-0", "s", 1_000_000i64, 1_000i64)? == .Claimed
+        assert claim_idempotency_key(mut store, "live-1", "s", 1_000_000i64, 1_000i64)? == .Claimed
+        assert complete_idempotency_key(mut store, "live-1", "s", "{\"ok\":1}", 1_100i64)?
+        assert claim_idempotency_key(mut store, "edge", "s", 1_001i64, 1_000i64)? == .Claimed
+        assert prune_expired(mut store, 1_999i64)? == 0i64
+        assert prune_expired(mut store, 2_000i64)? == 1300i64
+        assert prune_expired(mut store, 2_000i64)? == 0i64
+        assert count_rows(mut store, "SELECT COUNT(*) FROM bk_idempotency_keys")? == 3i64
+        assert claim_idempotency_key(mut store, "live-0", "s", 1_000i64, 3_000i64)? == .InFlight
+        assert claim_idempotency_key(mut store, "live-1", "s", 1_000i64, 3_000i64)? == .Duplicate { response_json: "{\"ok\":1}" }
+        assert claim_idempotency_key(mut store, "old-7", "s", 1_000i64, 3_000i64)? == .Claimed
+
+        // Quota hits: seed 1200 "hot" + 3 "cold" rows under a wide window (no prune deletes yet).
+        let h: i64 = 0i64
+        while h < 1200i64 {
+            assert check_persistent_quota(mut store, "hot", 1_000_000u64, 1_000_000i64, h)?.allowed
+            h += 1i64
+        }
+        let c: i64 = 0i64
+        while c < 3i64 {
+            assert check_persistent_quota(mut store, "cold", 1_000_000u64, 1_000_000i64, c)?.allowed
+            c += 1i64
+        }
+        // 256 later ops cover 4 prune passes; bounded batches still drain the whole hot backlog.
+        let k: i64 = 0i64
+        while k < 256i64 {
+            let qr = check_persistent_quota(mut store, "hot", 5u64, 10i64, 100_000i64 + k * 20i64)?
+            assert qr.allowed && qr.count == 1u64
+            k += 1i64
+        }
+        assert count_rows(mut store, "SELECT COUNT(*) FROM bk_rate_limit_hits WHERE bucket_key = 'hot' AND ts_ms < 100000")? == 0i64
+        assert count_rows(mut store, "SELECT COUNT(*) FROM bk_rate_limit_hits WHERE bucket_key = 'cold'")? == 3i64
+        let cold = check_persistent_quota(mut store, "cold", 3u64, 1_000_000i64, 10i64)?
+        assert !cold.allowed && cold.count == 3u64
+    }
+}

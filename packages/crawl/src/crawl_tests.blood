@@ -402,3 +402,83 @@ test "cl-699f: extract_http_body decodes raw iso-8859-1 body_bytes without UTF-8
     assert ext.markdown.contains("Café")
     assert !ext.markdown.contains("\u{FFFD}")
 }
+
+priv fn serve_drop_fixture_loop(listener: std.os.Fd, port: u16) needs { std.sys.Net } {
+    loop {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+        // /drop promises 5000 body bytes, sends a fragment, then drops the connection.
+        let (resp, should_stop) = if req_txt.starts_with("GET /drop ") {
+            ("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\r\n<html><body><h1>Trunc", false)
+        } else {
+            test_site_response(req_txt, port)
+        }
+        let resp_bs: [u8] = resp
+        let _ = try std.sys.Net.send(conn, resp_bs)
+        std.sys.Net.close_quiet(move conn)
+        if should_stop { break }
+    }
+}
+
+priv fn api_post(path: str, body: str) -> bloodkit.http.HttpRequest {
+    bloodkit.http.HttpRequest { method: "POST", path: path.clone(), host: "127.0.0.1:8787", body: body.clone() }
+}
+
+test "handle_crawl_http_request_with_db reuses one WAL handle, matches the per-request wrapper, and survives dropped upstreams" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bk-crawl-pdb-")?
+        defer { let _ = try td.close() }
+        let cache_path = std.path.join(td.path(), "crawl-cache.db")
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let cfg = CrawlServiceConfig { cache_path: cache_path.clone(), allow_loopback: true }
+
+        let db = bloodkit.sqlite.open_wal_db(cache_path)?
+        defer bsqlite.Database.close(move db)
+
+        // Non-DB routes and input errors are byte-identical between the two entry points.
+        let probes: Vec<bloodkit.http.HttpRequest> = [
+            bloodkit.http.HttpRequest { method: "GET", path: "/healthz", host: "127.0.0.1:8787" },
+            bloodkit.http.HttpRequest { method: "GET", path: "/healthz", host: "evil.com:8787" },
+            bloodkit.http.HttpRequest { method: "POST", path: "/v1/scrape", host: "127.0.0.1:8787", origin: "https://evil.com", body: "{}" },
+            api_post("/v1/tls-fence/check", "{\"url\":\"https://api.stripe.com/v1/charges\"}"),
+            api_post("/v1/scrape", "{}"),
+            api_post("/v1/crawl", "{\"url\":\"  \"}"),
+            api_post("/v1/nope", "{}"),
+        ]
+        for p in probes.view_of() {
+            let a = handle_crawl_http_request(p, cfg)
+            let b = handle_crawl_http_request_with_db(mut db, p, cfg)
+            assert a.status == b.status && a.body == b.body
+        }
+
+        scope {
+            let srv = fork { serve_drop_fixture_loop(listener, port) }
+            let docs = api_post("/v1/scrape", "{\"url\":\"${base}/docs\"}")
+            let r1 = handle_crawl_http_request_with_db(mut db, docs, cfg)
+            assert r1.status == 200u16 && r1.body.contains("API Docs") && r1.body.contains("\"cached\":false")
+            // Second request on the same handle is a cache hit (no upstream fetch).
+            let r2 = handle_crawl_http_request_with_db(mut db, docs, cfg)
+            assert r2.status == 200u16 && r2.body.contains("\"cached\":true")
+            // The per-request wrapper sees the row the persistent handle wrote.
+            let r_wrap = handle_crawl_http_request(docs, cfg)
+            assert r_wrap.status == 200u16 && r_wrap.body.contains("\"cached\":true")
+
+            // Upstream drops mid-response: request fails cleanly, handle stays usable and idle.
+            let r_drop = handle_crawl_http_request_with_db(mut db, api_post("/v1/scrape", "{\"url\":\"${base}/drop\"}"), cfg)
+            assert r_drop.status != 500u16
+            assert !db.is_in_transaction() && !db.is_poisoned()
+            let r3 = handle_crawl_http_request_with_db(mut db, docs, cfg)
+            assert r3.status == 200u16 && r3.body.contains("\"cached\":true")
+            stop_crawl_fixture(port)
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
