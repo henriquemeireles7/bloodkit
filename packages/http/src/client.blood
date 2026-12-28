@@ -240,8 +240,40 @@ priv fn find_header_value(headers: [HttpHeader], lower_name: str) -> str {
     ""
 }
 
-/// Parses raw HTTP/1.1 response bytes, decoding chunked transfer-encoding and br/gzip/deflate bodies.
-pub fn parse_client_response_bytes(raw: [u8], max_body_bytes: u64) -> Result<ClientResponse, str> {
+priv fn copy_slice_to_vec(bs: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    out.push_bytes(bs)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decode_response_body_bytes(
+    body_raw: [u8],
+    is_chunked: bool,
+    ce: str,
+    has_ce: bool,
+    cap: u64,
+) -> Result<Vec<u8>, str> {
+    if !is_chunked && !has_ce {
+        if body_raw.len > cap { return .Err("response body exceeded max_response_bytes") }
+        return .Ok(copy_slice_to_vec(body_raw))
+    }
+    if is_chunked {
+        let unchunked = decode_chunked_body(body_raw, cap)?
+        if has_ce && !unchunked.is_empty() {
+            return decode_content_encoding(unchunked.view_of(), ce, cap)
+        }
+        return .Ok(move unchunked)
+    }
+    decode_content_encoding(body_raw, ce, cap)
+}
+
+/// Parses raw HTTP/1.1 response bytes, preserving exact decoded wire bytes in `body_bytes`.
+/// When `raw_bytes_only` is true, skips lossy UTF-8 string conversion and leaves `body` empty.
+pub fn parse_client_response_bytes_with(
+    raw: [u8],
+    max_body_bytes: u64,
+    raw_bytes_only: bool,
+) -> Result<ClientResponse, str> {
     let cap = if max_body_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { max_body_bytes }
     let .Some(sep) = find_crlf_crlf_fast(raw) else { return .Err("malformed HTTP response") }
     let head_str = std.text.from_utf8_lossy(raw[0u64..sep])
@@ -251,24 +283,20 @@ pub fn parse_client_response_bytes(raw: [u8], max_body_bytes: u64) -> Result<Cli
     let is_chunked = te.contains("chunked")
     let ce = find_header_value(headers.view_of(), "content-encoding").trim()
     let has_ce = !ce.is_empty() && ascii_lower_str(ce) != "identity"
-    if !is_chunked && !has_ce {
-        if body_raw.len > cap { return .Err("response body exceeded max_response_bytes") }
-        let body = std.text.from_utf8_lossy(body_raw)
-        return .Ok(ClientResponse { status: code_u16, status_text: status_text, headers: headers, body: body })
-    }
-    let body = if is_chunked {
-        let unchunked = decode_chunked_body(body_raw, cap)?
-        if has_ce && !unchunked.is_empty() {
-            let dec = decode_content_encoding(unchunked.view_of(), ce, cap)?
-            std.text.from_utf8_lossy(dec.view_of())
-        } else {
-            std.text.from_utf8_lossy(unchunked.view_of())
-        }
-    } else {
-        let dec = decode_content_encoding(body_raw, ce, cap)?
-        std.text.from_utf8_lossy(dec.view_of())
-    }
-    .Ok(ClientResponse { status: code_u16, status_text: status_text, headers: headers, body: body })
+    let body_bytes = decode_response_body_bytes(body_raw, is_chunked, ce, has_ce, cap)?
+    let body = if raw_bytes_only { "" } else { std.text.from_utf8_lossy(body_bytes.view_of()) }
+    .Ok(ClientResponse {
+        status: code_u16,
+        status_text: status_text,
+        headers: headers,
+        body: body,
+        body_bytes: move body_bytes,
+    })
+}
+
+/// Parses raw HTTP/1.1 response bytes, decoding chunked transfer-encoding and br/gzip/deflate bodies.
+pub fn parse_client_response_bytes(raw: [u8], max_body_bytes: u64) -> Result<ClientResponse, str> {
+    parse_client_response_bytes_with(raw, max_body_bytes, false)
 }
 
 pub fn parse_client_response(raw: str) -> Result<ClientResponse, str> {
@@ -605,7 +633,7 @@ pub fn http_request_safe(
         } else {
             exchange_http_once(parsed, wire, timeout_ms, cap)?
         }
-        let resp = parse_client_response_bytes(raw_buf.view_of(), cap)?
+        let resp = parse_client_response_bytes_with(raw_buf.view_of(), cap, cur_opts.raw_bytes_only)?
         resp.final_url = cur_url.clone()
         resp.redirects_followed = hops
         resp.resolved_ip_v4 = format_ipv4_dotted(parsed.ip_v4)

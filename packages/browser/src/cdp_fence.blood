@@ -50,21 +50,15 @@ priv fn parse_paused_event(txt: str) -> Option<PausedRequest> {
     } catch { std.json.Bad { .. } => .None }
 }
 
-/// Text resources the fence fetches. Binary types (images, fonts, media) are refused:
-/// the fenced client decodes bodies as UTF-8 text.
-priv fn is_fenced_text_resource(rt: str) -> bool {
-    rt == "Document" || rt == "Script" || rt == "Stylesheet" || rt == "XHR" || rt == "Fetch" || rt == "Manifest" || rt == "TextTrack"
-}
-
-priv fn is_text_mime(mime: str) -> bool {
-    mime.starts_with("text/") || mime.contains("javascript") || mime.contains("json") || mime.contains("xml")
-}
-
-/// The body was decoded to UTF-8, so text types are re-labelled `charset=utf-8`.
-priv fn fenced_content_type(raw: str) -> str {
-    let cut = raw.find(";") ?? raw.len()
-    let mime = std.text.ascii_lower_str(raw[0u64..cut].trim())
-    if is_text_mime(mime) { "${mime}; charset=utf-8" } else { raw.trim() }
+/// Resource types the fence fetches over `bloodkit.http.http_request_safe`.
+/// Non-HTTP/streaming/beacon types (`WebSocket`, `EventSource`, `Ping`,
+/// `CSPViolationReport`, `SignedExchange`) remain refused.
+priv fn is_fenced_resource(rt: str) -> bool {
+    match rt {
+        "Document" | "Script" | "Stylesheet" | "XHR" | "Fetch" | "Manifest"
+        | "TextTrack" | "Image" | "Font" | "Media" | "Other" => true
+        _ => false
+    }
 }
 
 priv fn push_header_json(mut out: std.bytes.Bytes, name: str, value: str) {
@@ -80,7 +74,7 @@ priv fn fenced_headers_json(resp: bloodkit.http.ClientResponse) -> str {
     for h in resp.headers {
         let low = std.text.ascii_lower_str(h.name)
         if low == "content-type" {
-            push_header_json(mut out, "Content-Type", fenced_content_type(h.value))
+            push_header_json(mut out, "Content-Type", h.value.trim())
         } else if low == "location" || low.starts_with("access-control-") {
             push_header_json(mut out, h.name, h.value)
         }
@@ -108,8 +102,14 @@ priv fn fulfill_paused(
     req: PausedRequest,
     resp: bloodkit.http.ClientResponse,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
-    let body_bs: [u8] = resp.body
-    let b64 = std.enc.base64_str(body_bs, .Standard)
+    let b64 = if !resp.body_bytes.is_empty() {
+        std.enc.base64_str(resp.body_bytes.view_of(), .Standard)
+    } else if !resp.body.is_empty() {
+        let body_bs: [u8] = resp.body
+        std.enc.base64_str(body_bs, .Standard)
+    } else {
+        ""
+    }
     let hdrs = fenced_headers_json(resp)
     let params = "{\"requestId\":\"${json_escape_str(req.request_id)}\",\"responseCode\":${resp.status},\"responseHeaders\":${hdrs},\"body\":\"${b64}\"}"
     sess.fence.fetched += 1u64
@@ -126,7 +126,7 @@ priv fn serve_paused(
     if !is_safe_navigation_url(req.url, sess.allow_loopback) {
         return fail_paused(mut sess, req, "BlockedByClient", "unsafe URL")?
     }
-    if req.method != "GET" || !is_fenced_text_resource(req.resource_type) {
+    if req.method != "GET" || !is_fenced_resource(req.resource_type) {
         return fail_paused(mut sess, req, "Failed", "unsupported request")?
     }
     if sess.fence.fetched >= budget {
@@ -137,6 +137,7 @@ priv fn serve_paused(
         timeout_ms: FENCE_FETCH_TIMEOUT_MS,
         max_response_bytes: FENCE_MAX_BODY_BYTES,
         follow_redirects: false,
+        raw_bytes_only: true,
     }
     match bloodkit.http.http_request_safe("GET", req.url, "", opts) {
         .Ok(resp) => fulfill_paused(mut sess, req, resp)?

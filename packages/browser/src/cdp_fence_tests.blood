@@ -18,7 +18,7 @@ priv fn fence_fixture_body(path: str, port: u16, probe_port: u16) -> (u16, str, 
     if path == "/redir-hex" { return (302u16, "http://0x0a000005:${port}/secret", "") }
     if path == "/redir-rebind" { return (302u16, "http://rebind.example.org:${port}/secret", "") }
     if path == "/probe" {
-        return (200u16, html, "<!doctype html><html><body><img src=\"http://127.0.0.1:${probe_port}/img.png\"><script>try{new WebSocket('ws://127.0.0.1:${probe_port}/ws')}catch(e){}</script>probe</body></html>")
+        return (200u16, html, "<!doctype html><html><body><img src=\"http://[::ffff:127.0.0.1]:${probe_port}/img.png\"><img src=\"http://rebind.example.org:${probe_port}/img2.png\"><script>try{new WebSocket('ws://127.0.0.1:${probe_port}/ws')}catch(e){}</script>probe</body></html>")
     }
     (404u16, "text/plain", "not found")
 }
@@ -100,7 +100,7 @@ test "cl-1e31: fenced Chromium refuses unsafe redirect hops and DNS answers, ren
                     }
                     assert sess.fence.blocked >= 3u64
 
-                    // 3. Requests Chromium would make itself (WebSocket, image) never reach the network.
+                    // 3. Requests to unsafe image URLs and WebSockets never reach the network.
                     let _ = sess.goto("${base}/probe")?
                     std.time.sleep(std.time.millis(300i64))
                     let leaked = match move try std.sys.Net.accept(probe) {
@@ -112,6 +112,174 @@ test "cl-1e31: fenced Chromium refuses unsafe redirect hops and DNS answers, ren
                     }
                     assert !leaked
                     std.sys.Stdio.eprintln("[cdp-fence] fetched=${sess.fence.fetched} blocked=${sess.fence.blocked}")
+                }
+                true
+            }
+            signal_http_shutdown(port)
+            let _ = std.tasks.Task.join(move srv)
+            assert run_res is .Some(true)
+        }
+    }
+}
+
+/// Valid 2x3 RGB PNG (contains 0x89 PNG signature, NUL bytes, and non-UTF-8 bytes).
+priv fn fence_fixture_png_2x3() -> Vec<u8> {
+    [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8,
+        0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x36u8, 0x88u8, 0x49u8,
+        0xd6u8, 0x00u8, 0x00u8, 0x00u8, 0x1du8, 0x49u8, 0x44u8, 0x41u8,
+        0x54u8, 0x78u8, 0x9cu8, 0x63u8, 0xf8u8, 0xcfu8, 0xd0u8, 0xf0u8,
+        0xafu8, 0x9eu8, 0x91u8, 0x41u8, 0x40u8, 0xc1u8, 0xc0u8, 0x21u8,
+        0x20u8, 0x81u8, 0xa1u8, 0x73u8, 0xf5u8, 0xd9u8, 0xf7u8, 0x0cu8,
+        0xffu8, 0x01u8, 0x50u8, 0x1bu8, 0x08u8, 0x3du8, 0x0fu8, 0x4au8,
+        0x0du8, 0x38u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8,
+        0x4eu8, 0x44u8, 0xaeu8, 0x42u8, 0x60u8, 0x82u8,
+    ]
+}
+
+priv fn fence_fixture_binary_blob() -> Vec<u8> {
+    [0x00u8, 0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x80u8, 0xffu8, 0xfeu8, 0xc0u8, 0xafu8, 0x01u8, 0x7fu8]
+}
+
+priv fn send_binary_http_response(conn: std.os.Fd, status: u16, ctype: str, body: [u8]) needs { std.sys.Net } {
+    let head = "HTTP/1.1 ${status} OK\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(head.len() + body.len)
+    out.push_str(head)
+    out.push_bytes(body)
+    let _ = try std.sys.Net.send(conn, out.view_of())
+}
+
+priv fn serve_binary_fence_fixture(listener: std.os.Fd, probe_port: u16) needs { std.sys.Net } {
+    let png = fence_fixture_png_2x3()
+    let blob = fence_fixture_binary_blob()
+    let page = "<!doctype html><html><head><style>@font-face{font-family:'FencedBin';src:url('/font.woff2') format('woff2');}body{font-family:'FencedBin',sans-serif;}</style></head><body><p>bin</p><img id=\"ok-img\" src=\"/logo.png\"><img id=\"bad-img\" src=\"/redir-img-rebind\"><img id=\"bad-img-mapped\" src=\"/redir-img-mapped\"><div id=\"blob-hex\">pending</div><script>fetch('/asset.woff2').then(function(r){return r.arrayBuffer()}).then(function(buf){var a=new Uint8Array(buf);var h=[];for(var i=0;i<a.length;i++){h.push(a[i].toString(16).padStart(2,'0'))}document.getElementById('blob-hex').textContent=h.join(',')});</script></body></html>"
+    loop {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let path = request_path(std.text.from_utf8_lossy(req_buf.view_of()))
+        if path == "/binary-page" {
+            let page_bs: [u8] = page
+            send_binary_http_response(conn, 200u16, "text/html; charset=utf-8", page_bs)
+        } else if path == "/logo.png" {
+            send_binary_http_response(conn, 200u16, "image/png", png.view_of())
+        } else if path == "/asset.woff2" || path == "/font.woff2" {
+            send_binary_http_response(conn, 200u16, "font/woff2", blob.view_of())
+        } else if path == "/redir-img-rebind" {
+            let redir = "HTTP/1.1 302 Found\r\nLocation: http://rebind.example.org:${probe_port}/logo.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let rbs: [u8] = redir
+            let _ = try std.sys.Net.send(conn, rbs)
+        } else if path == "/redir-img-mapped" {
+            let redir = "HTTP/1.1 302 Found\r\nLocation: http://[::ffff:127.0.0.1]:${probe_port}/logo.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let rbs: [u8] = redir
+            let _ = try std.sys.Net.send(conn, rbs)
+        } else {
+            let nf: [u8] = "not found"
+            send_binary_http_response(conn, 404u16, "text/plain", nf)
+        }
+        std.sys.Net.close_quiet(move conn)
+        if path == "/shutdown" { break }
+    }
+}
+
+test "cl-699f: fence resource allowlist and binary Content-Type header preservation" {
+    let allowed: Vec<str> = [
+        "Document", "Script", "Stylesheet", "XHR", "Fetch", "Manifest",
+        "TextTrack", "Image", "Font", "Media", "Other",
+    ]
+    for rt in allowed { assert is_fenced_resource(rt) }
+
+    let refused: Vec<str> = [
+        "WebSocket", "EventSource", "Ping", "CSPViolationReport", "SignedExchange", "", "Unknown",
+    ]
+    for rt in refused { assert !is_fenced_resource(rt) }
+
+    let resp = bloodkit.http.ClientResponse {
+        status: 200u16,
+        headers: [
+            bloodkit.http.HttpHeader { name: "content-type", value: " image/png " },
+            bloodkit.http.HttpHeader { name: "content-encoding", value: "gzip" },
+            bloodkit.http.HttpHeader { name: "content-length", value: "86" },
+            bloodkit.http.HttpHeader { name: "access-control-allow-origin", value: "*" },
+        ],
+    }
+    let hdrs = fenced_headers_json(resp)
+    assert hdrs.contains("\"name\":\"Content-Type\",\"value\":\"image/png\"")
+    assert !hdrs.contains("charset=utf-8")
+    assert !hdrs.contains("content-encoding")
+    assert !hdrs.contains("content-length")
+    assert hdrs.contains("access-control-allow-origin")
+
+    let latin1 = bloodkit.http.ClientResponse {
+        status: 200u16,
+        headers: [bloodkit.http.HttpHeader { name: "content-type", value: "text/html; charset=iso-8859-1" }],
+    }
+    assert fenced_headers_json(latin1).contains("\"value\":\"text/html; charset=iso-8859-1\"")
+}
+
+test "cl-699f: fenced Chromium delivers binary PNG, font/blob, and blocks unsafe image redirects" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if discover_browser() is .None {
+            std.sys.Stdio.eprintln("[cdp-fence-bin] skipped: no local Chromium binary installed on this host")
+            return
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let probe = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move probe)
+        let probe_port = std.sys.Net.local_port(probe)?
+        let _nb = std.sys.Net.set_nonblocking(probe, true)?
+        let base = "http://127.0.0.1:${port}"
+        let td = std.r#test.TempDir.with_prefix("bk-cdp-fence-bin-")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        scope {
+            let srv = fork { serve_binary_fence_fixture(listener, probe_port) }
+            let run_res: Option<bool> = try {
+                provide { std.sys.Dns.Memory } {
+                    std.sys.DnsTable.set("rebind.example.org", ["10.0.0.5"])
+                    let opts = BrowserLaunchOpts {
+                        profile_base_dir: td.path(),
+                        profile_name: "fence-bin",
+                        allow_loopback: true,
+                        timeout_ms: 15_000i64,
+                    }
+                    let sess = CdpSession.connect(opts)?
+                    defer CdpSession.close(move sess)
+
+                    let landed = sess.goto("${base}/binary-page")?
+                    assert landed == "${base}/binary-page"
+
+                    // a) Valid 2x3 PNG decoded intact by Chromium (fails if UTF-8 corrupted or Image refused)
+                    let ok_dims = sess.eval_str("var i=document.getElementById('ok-img'); i.complete + ':' + i.naturalWidth + 'x' + i.naturalHeight")?
+                    assert ok_dims == "true:2x3"
+
+                    // b) Binary fetch ArrayBuffer preserves exact raw non-UTF-8 bytes (0x00, 0x89, 0x80, 0xFF, 0xFE)
+                    let hex_got = sess.eval_str("document.getElementById('blob-hex').textContent")?
+                    assert hex_got == "00,89,50,4e,47,80,ff,fe,c0,af,01,7f"
+
+                    // c) Unsafe image redirects (DNS rebind + IPv4-mapped IPv6) blocked by the fence; probe gets 0 hits
+                    let bad1_w = sess.eval_str("String(document.getElementById('bad-img').naturalWidth)")?
+                    let bad2_w = sess.eval_str("String(document.getElementById('bad-img-mapped').naturalWidth)")?
+                    assert bad1_w == "0"
+                    assert bad2_w == "0"
+                    assert sess.fence.blocked >= 2u64
+
+                    let leaked = match move try std.sys.Net.accept(probe) {
+                        .Ok(c) => {
+                            std.sys.Net.close_quiet(move c)
+                            true
+                        }
+                        .Err(_) => false
+                    }
+                    assert !leaked
+                    std.sys.Stdio.eprintln("[cdp-fence-bin] dims=${ok_dims} blob=${hex_got} fetched=${sess.fence.fetched} blocked=${sess.fence.blocked}")
                 }
                 true
             }

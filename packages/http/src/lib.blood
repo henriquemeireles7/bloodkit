@@ -85,6 +85,7 @@ pub struct ClientOptions {
     pub max_redirects: u64 = 5u64
     pub follow_redirects: bool = true
     pub headers: Vec<HttpHeader> = []
+    pub raw_bytes_only: bool = false
 }
 
 @derive(Eq, Show)
@@ -93,6 +94,7 @@ pub struct ClientResponse {
     pub status_text: str = ""
     pub headers: Vec<HttpHeader> = []
     pub body: str = ""
+    pub body_bytes: Vec<u8> = []
     pub final_url: str = ""
     pub redirects_followed: u64 = 0u64
     pub resolved_ip_v4: str = ""

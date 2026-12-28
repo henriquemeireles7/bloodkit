@@ -385,3 +385,171 @@ test "security hardening: CRLF client headers, cross-origin auth/cookie strip on
         }
     }
 }
+
+priv fn sample_binary_png_bytes() -> Vec<u8> {
+    [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x80u8, 0xffu8, 0xfeu8, 0xc0u8, 0xafu8, 0x00u8,
+        0x01u8, 0x49u8, 0x45u8, 0x4eu8, 0x44u8, 0xaeu8, 0x42u8, 0x60u8,
+        0x82u8,
+    ]
+}
+
+priv fn build_raw_http_wire(headers: str, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(headers.len() + body.len + 4u64)
+    out.push_str(headers)
+    out.push_str("\r\n\r\n")
+    out.push_bytes(body)
+    out
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let digits: [u8] = "0123456789abcdef"
+    let hi = (v >> 4u64) & 0xfu64
+    let lo = v & 0xfu64
+    if hi > 0u64 { out.push_byte(digits[hi]) }
+    out.push_byte(digits[lo])
+}
+
+priv fn build_chunked_wire(body: [u8], split: u64) -> std.bytes.Bytes {
+    let a = body[0u64..split]
+    let b = body[split..body.len]
+    let out = std.bytes.Bytes.with_capacity(body.len + 32u64)
+    push_hex_u64(mut out, a.len)
+    out.push_str("\r\n")
+    out.push_bytes(a)
+    out.push_str("\r\n")
+    push_hex_u64(mut out, b.len)
+    out.push_str("\r\n")
+    out.push_bytes(b)
+    out.push_str("\r\n0\r\n\r\n")
+    out
+}
+
+priv fn raw_req_path(req_txt: str) -> str {
+    if !req_txt.starts_with("GET ") { return "" }
+    let rest = req_txt[4u64..req_txt.len()]
+    let end = rest.find(" ") ?? rest.len()
+    rest[0u64..end].clone()
+}
+
+priv fn build_binary_fixture_wire(path: str, payload: [u8]) -> std.bytes.Bytes {
+    if path == "/bin-identity" {
+        return build_raw_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${payload.len}\r\nConnection: close",
+            payload,
+        )
+    }
+    if path == "/bin-chunked" {
+        let chunked = build_chunked_wire(payload, 9u64)
+        return build_raw_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close",
+            chunked.view_of(),
+        )
+    }
+    if path == "/bin-gzip" {
+        let gz = std.compress.gzip.compress(payload)
+        return build_raw_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Encoding: gzip\r\nContent-Length: ${gz.len()}\r\nConnection: close",
+            gz.view_of(),
+        )
+    }
+    let nf: [u8] = "not found"
+    build_raw_http_wire("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close", nf)
+}
+
+priv fn serve_binary_fixture(listener: std.os.Fd, count: u64, payload: [u8]) needs { std.sys.Net } {
+    let served: u64 = 0u64
+    while served < count {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let path = raw_req_path(std.text.from_utf8_lossy(req_buf.view_of()))
+        let wire = build_binary_fixture_wire(path, payload)
+        let _ = try std.sys.Net.send(conn, wire.view_of())
+        std.sys.Net.close_quiet(move conn)
+        served += 1u64
+    }
+}
+
+test "cl-699f: parse_client_response_bytes preserves exact binary bytes across identity, chunked, gzip, and raw_bytes_only" {
+    let expected = sample_binary_png_bytes()
+    // Sanity check: UTF-8 lossy conversion WOULD corrupt these bytes.
+    let lossy = std.text.from_utf8_lossy(expected.view_of())
+    let lossy_bs: [u8] = lossy
+    assert !std.bytes.eq(lossy_bs, expected.view_of())
+
+    // 1. Identity
+    let id_wire = build_raw_http_wire(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: ${expected.len()}",
+        expected.view_of(),
+    )
+    assert parse_client_response_bytes(id_wire.view_of(), 4096u64) is .Ok(r1)
+        && r1.body_bytes == expected
+        && !r1.body.is_empty()
+    assert parse_client_response_bytes_with(id_wire.view_of(), 4096u64, true) is .Ok(r1_raw)
+        && r1_raw.body == ""
+        && r1_raw.body_bytes == expected
+
+    // 2. Chunked
+    let chunked = build_chunked_wire(expected.view_of(), 10u64)
+    let ch_wire = build_raw_http_wire(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked",
+        chunked.view_of(),
+    )
+    assert parse_client_response_bytes(ch_wire.view_of(), 4096u64) is .Ok(r2)
+        && r2.body_bytes == expected
+        && !r2.body.is_empty()
+    assert parse_client_response_bytes_with(ch_wire.view_of(), 4096u64, true) is .Ok(r2_raw)
+        && r2_raw.body == ""
+        && r2_raw.body_bytes == expected
+
+    // 3. Gzip
+    let gz = std.compress.gzip.compress(expected.view_of())
+    let gz_wire = build_raw_http_wire(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Encoding: gzip\r\nContent-Length: ${gz.len()}",
+        gz.view_of(),
+    )
+    assert parse_client_response_bytes(gz_wire.view_of(), 4096u64) is .Ok(r3)
+        && r3.body_bytes == expected
+        && !r3.body.is_empty()
+    assert parse_client_response_bytes_with(gz_wire.view_of(), 4096u64, true) is .Ok(r3_raw)
+        && r3_raw.body == ""
+        && r3_raw.body_bytes == expected
+
+    // 4. Chunked + Gzip
+    let ch_gz = build_chunked_wire(gz.view_of(), 7u64)
+    let ch_gz_wire = build_raw_http_wire(
+        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip",
+        ch_gz.view_of(),
+    )
+    assert parse_client_response_bytes_with(ch_gz_wire.view_of(), 4096u64, true) is .Ok(r4_raw)
+        && r4_raw.body == ""
+        && r4_raw.body_bytes == expected
+}
+
+test "cl-699f: http_get_safe preserves exact binary bytes over loopback identity, chunked, and gzip" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let expected = sample_binary_png_bytes()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork { serve_binary_fixture(listener, 6u64, expected.view_of()) }
+            let paths: Vec<str> = ["/bin-identity", "/bin-chunked", "/bin-gzip"]
+            for p in paths {
+                let url = "http://127.0.0.1:${port}${p}"
+                let r_both = http_get_safe(url, ClientOptions { allow_loopback: true })
+                assert r_both is .Ok(rb) && rb.status == 200u16 && rb.body_bytes == expected && !rb.body.is_empty()
+
+                let r_raw = http_get_safe(url, ClientOptions { allow_loopback: true, raw_bytes_only: true })
+                assert r_raw is .Ok(rr) && rr.status == 200u16 && rr.body == "" && rr.body_bytes == expected
+            }
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
