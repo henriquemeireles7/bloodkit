@@ -52,20 +52,91 @@
       "inputs": [
         "workspace.blood",
         "package.lock",
+        "blood-toolchain.toml",
         "packages/"
       ],
       "timeout_s": 300
     },
     {
-      "id": "blood-test",
-      "cmd": "blood test",
+      "id": "test-core",
+      "cmd": "blood test packages/vault packages/otel-sink packages/proc packages/resilience packages/mcp",
       "inputs": [
         "workspace.blood",
         "package.lock",
+        "blood-toolchain.toml",
+        "packages/vault/",
+        "packages/otel-sink/",
+        "packages/proc/",
+        "packages/resilience/",
+        "packages/mcp/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 5
+    },
+    {
+      "id": "test-storage",
+      "cmd": "blood test packages/sqlite packages/search packages/queue",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/sqlite/",
+        "packages/search/",
+        "packages/queue/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 3
+    },
+    {
+      "id": "test-web",
+      "cmd": "blood test packages/http packages/browser packages/visual packages/extract",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/http/",
+        "packages/browser/",
+        "packages/visual/",
+        "packages/extract/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 4
+    },
+    {
+      "id": "test-crawl",
+      "cmd": "blood test packages/crawl packages/crawl-cli",
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
+        "packages/crawl/",
+        "packages/crawl-cli/",
+        "packages/sqlite/",
+        "packages/http/",
+        "packages/browser/",
+        "packages/visual/",
+        "packages/mcp/",
+        "packages/extract/"
+      ],
+      "timeout_s": 600,
+      "min_tests": 2
+    },
+    {
+      "id": "blood-test",
+      "cmd": "true",
+      "after": [
+        "test-core",
+        "test-storage",
+        "test-web",
+        "test-crawl"
+      ],
+      "inputs": [
+        "workspace.blood",
+        "package.lock",
+        "blood-toolchain.toml",
         "packages/"
       ],
-      "timeout_s": 900,
-      "min_tests": 9
+      "timeout_s": 30
     },
     {
       "id": "bandage",
@@ -87,11 +158,14 @@
       "required": [
         "layer-wall",
         "blood-check",
-        "blood-test",
+        "test-core",
+        "test-storage",
+        "test-web",
+        "test-crawl",
         "bandage",
         "clot-check"
       ],
-      "min_tests": 9
+      "min_tests": 14
     }
   ],
   "merge_queue": {
