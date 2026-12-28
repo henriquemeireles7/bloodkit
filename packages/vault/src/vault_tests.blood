@@ -1,0 +1,135 @@
+namespace bloodkit.vault
+
+test "bootstrap bloodkit.vault package_name" {
+    assert package_name() == "bloodkit.vault"
+}
+
+test "seal_bytes and open_bytes round-trip with AAD" {
+    provide { std.sys.Host } {
+        let pass = "correct-horse-battery-staple"
+        let pt = std.bytes.of_str("top-secret-payload-value-42")
+        let aad = std.bytes.of_str("tenant:demo:v1")
+        let sealed = seal_bytes(pass, pt.view_of(), aad.view_of(), 2_000u32)?
+        assert sealed.len() == pt.len() + 72u64
+        let opened = open_bytes(pass, sealed.view_of(), aad.view_of())?
+        assert std.text.from_utf8(opened)? == "top-secret-payload-value-42"
+
+        // Second seal uses fresh random salt & nonce so ciphertexts differ
+        let sealed2 = seal_bytes(pass, pt.view_of(), aad.view_of(), 2_000u32)?
+        assert sealed != sealed2
+
+        // Base64 text envelope round-trip and wrong-AAD rejection
+        let b64 = seal_text(pass, "hello-vault-b64", "ctx-1")?
+        assert open_text(pass, b64, "ctx-1")? == "hello-vault-b64"
+        assert (try open_text(pass, b64, "ctx-2")).is_err()
+    }
+}
+
+test "open_bytes rejects tampered ciphertext, nonce, tag, AAD, and passphrase" {
+    provide { std.sys.Host } {
+        let pass = "vault-pass-99"
+        let pt = std.bytes.of_str("sensitive-record-alpha")
+        let aad = std.bytes.of_str("scope-a")
+        let sealed = seal_bytes(pass, pt.view_of(), aad.view_of(), 2_000u32)?
+
+        // Tampered ciphertext byte
+        let bad_ct = sealed.clone()
+        bad_ct[42u64] = bad_ct[42u64] ^ 0x01u8
+        assert (try open_bytes(pass, bad_ct.view_of(), aad.view_of())).is_err()
+
+        // Tampered nonce byte
+        let bad_nonce = sealed.clone()
+        bad_nonce[25u64] = bad_nonce[25u64] ^ 0x80u8
+        assert (try open_bytes(pass, bad_nonce.view_of(), aad.view_of())).is_err()
+
+        // Tampered MAC tag byte
+        let bad_tag = sealed.clone()
+        let last = bad_tag.len() - 1u64
+        bad_tag[last] = bad_tag[last] ^ 0xffu8
+        assert (try open_bytes(pass, bad_tag.view_of(), aad.view_of())).is_err()
+
+        // Wrong AAD
+        let wrong_aad = std.bytes.of_str("scope-b")
+        assert (try open_bytes(pass, sealed.view_of(), wrong_aad.view_of())).is_err()
+
+        // Wrong passphrase
+        assert (try open_bytes("wrong-pass", sealed.view_of(), aad.view_of())).is_err()
+    }
+}
+
+test "VaultStore 0600 atomic persistence, list_labels isolation, delete, and traversal rejection" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-vault-")?
+        defer { let _ = try td.close() }
+        let vault_path = std.path.join(td.path(), "secrets.bkv")
+        let secret_val = "ultra-confidential-value-xyz-789"
+
+        let store = open_vault_with_iterations(vault_path, "master-key-1", 2_000u32)?
+        put_secret(mut store, "stripe.key", secret_val)?
+        put_secret(mut store, "db.url", "postgres://internal/app")?
+
+        // Verify 0600 file permissions on disk
+        let st = std.sys.Fs.stat(vault_path)?
+        assert (st.mode & 0x1ffu16) == 0x180u16
+
+        // Verify on-disk ciphertext does NOT contain plaintext secret or label
+        let disk_bytes = std.sys.Fs.read(vault_path)?
+        let disk_lossy = std.text.from_utf8_lossy(disk_bytes.view_of())
+        assert !disk_lossy.contains(secret_val)
+        assert !disk_lossy.contains("postgres://internal/app")
+
+        // Verify list_labels NEVER returns secret values
+        let labels = list_labels(store)
+        assert labels.len() == 2u64
+        assert labels[0u64] == "db.url"
+        assert labels[1u64] == "stripe.key"
+        for lbl in labels {
+            assert !lbl.contains(secret_val)
+        }
+
+        // Re-open from disk with correct passphrase
+        let reloaded = open_vault_with_iterations(vault_path, "master-key-1", 2_000u32)?
+        assert get_secret(reloaded, "stripe.key") == .Some(secret_val)
+        assert delete_secret(mut reloaded, "stripe.key")?
+        assert get_secret(reloaded, "stripe.key") == .None
+
+        // Re-open after delete confirms persistence
+        let reloaded2 = open_vault_with_iterations(vault_path, "master-key-1", 2_000u32)?
+        assert list_labels(reloaded2).len() == 1u64
+
+        // Wrong passphrase fails closed
+        assert (try open_vault_with_iterations(vault_path, "bad-key", 2_000u32)).is_err()
+
+        // Path traversal rejected
+        assert (try open_vault("/tmp/../etc/vault.bkv", "master-key-1")).is_err()
+
+        // Symlink rejected
+        let link_path = std.path.join(td.path(), "link.bkv")
+        std.sys.Fs.symlink(vault_path, link_path)?
+        assert (try open_vault(link_path, "master-key-1")).is_err()
+    }
+}
+
+test "redact_secrets scrubs tokens, keys, emails, and cards while preserving epoch ms timestamps" {
+    let p_sk = "sk_"
+    let p_pk = "pk_"
+    let p_gh = "ghp_"
+    let p_sl = "xoxb-"
+    let p_gl = "glpat-"
+    let p_gg = "AIza"
+    let card_a = "4111"
+    let card_b = "1111"
+    let sample = "ts=1735344000000 auth=Bearer tok_abc123456789 k1=${p_sk}test_0011223344 k2=${p_pk}test_aabbccddee k3=${p_gh}1234567890abcd k4=${p_sl}9876543210-abcd k5=${p_gl}abcdefgh12345 k6=${p_gg}SyDemoKey123456 email=alice.ops@example.com card=${card_a}-${card_b}-${card_b}-${card_b}"
+    let clean = redact_secrets(sample)
+    assert clean.contains("ts=1735344000000")
+    assert clean.contains("Bearer [REDACTED]")
+    assert !clean.contains("tok_abc123456789")
+    assert !clean.contains("0011223344")
+    assert !clean.contains("aabbccddee")
+    assert !clean.contains("1234567890abcd")
+    assert !clean.contains("9876543210")
+    assert !clean.contains("abcdefgh12345")
+    assert !clean.contains("SyDemoKey123456")
+    assert !clean.contains("alice.ops@example.com")
+    assert !clean.contains("${card_a}-${card_b}")
+}

@@ -1,0 +1,147 @@
+namespace bloodkit.otel_sink
+
+test "bootstrap bloodkit.otel_sink package_name" {
+    assert package_name() == "bloodkit.otel_sink"
+}
+
+test "JSONL formatters redact secrets while preserving 13-digit epoch ms timestamps and round-trip" {
+    let p_sk = "sk_"
+    let span = OtelSpan {
+        id: "spn_1",
+        project_id: "eddy",
+        trace_id: "trc_1",
+        service: "api",
+        name: "POST /checkout",
+        status: "ok",
+        duration_ms: 42.5,
+        attrs_json: "{\"auth\":\"Bearer secret_tok_998877\",\"key\":\"${p_sk}live_9988776655\",\"ts\":1735344000123}",
+        ts_ms: 1735344000123i64,
+    }
+    let line = format_span_jsonl(span)
+    assert line.contains("\"schema\":\"freewill.otel.v1\"")
+    assert line.contains("1735344000123")
+    assert !line.contains("secret_tok_998877")
+    assert !line.contains("9988776655")
+    let decoded = parse_span_jsonl(line)?
+    assert decoded.ts_ms == 1735344000123i64
+    assert decoded.duration_ms == 42.5
+
+    let metric = OtelMetric {
+        id: "met_1",
+        project_id: "eddy",
+        service: "api",
+        name: "http_latency",
+        value: 19.25,
+        unit: "ms",
+        labels_json: "{\"owner\":\"bob@example.com\"}",
+        ts_ms: 1735344000456i64,
+    }
+    let mline = format_metric_jsonl(metric)
+    assert mline.contains("1735344000456")
+    assert !mline.contains("bob@example.com")
+    let mdec = parse_metric_jsonl(mline)?
+    assert mdec.value == 19.25
+
+    let err = OtelError {
+        project_id: "eddy",
+        service: "worker",
+        error_type: "AuthFailure",
+        message: "rejected Bearer my_secret_token_xyz at 1735344000789",
+        ts_ms: 1735344000789i64,
+    }
+    let eline = format_error_jsonl(err)
+    assert eline.contains("1735344000789")
+    assert !eline.contains("my_secret_token_xyz")
+    let edec = parse_error_jsonl(eline)?
+    assert edec.fingerprint.starts_with("err_")
+}
+
+test "RotatingSink enforces max_bytes and max_files rotation and rejects traversal" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-otel-")?
+        defer { let _ = try td.close() }
+        let log_path = std.path.join(td.path(), "telemetry.jsonl")
+        let sink = open_sink(log_path, 350u64, 3u64)?
+        let batch: Vec<str> = []
+        let i: u64 = 0u64
+        while i < 12u64 {
+            let sp = OtelSpan {
+                id: "spn_${i}",
+                project_id: "scaly",
+                trace_id: "trc_${i}",
+                service: "render",
+                name: "frame",
+                status: "ok",
+                duration_ms: (i + 1u64).to_f64(),
+                ts_ms: 1735344000000i64 + i.to_i64(),
+            }
+            batch.push(format_span_jsonl(sp))
+            i += 1u64
+        }
+        let n = emit_batch_jsonl(mut sink, batch)?
+        assert n == 12u64
+        assert sink.rotations >= 2u64
+        let active_st = std.sys.Fs.stat(log_path)?
+        assert active_st.len <= 350u64
+        assert std.sys.Fs.exists("${log_path}.1")?
+        assert std.sys.Fs.exists("${log_path}.2")?
+        assert !std.sys.Fs.exists("${log_path}.3")?
+
+        // File-based rollup parses active JSONL file cleanly
+        let file_rollups = compute_rollups_from_file(log_path)?
+        assert file_rollups.len() == 1u64
+        assert file_rollups[0u64].project_id == "scaly"
+        assert file_rollups[0u64].span_count >= 1u64
+
+        // Path traversal rejected
+        assert (try open_sink("/tmp/../evil.jsonl", 512u64, 2u64)).is_err()
+    }
+}
+
+test "compute_rollups computes accurate p50, p95, p99 on 1000 spans and groups error spikes" {
+    let spans: Vec<OtelSpan> = []
+    let i: u64 = 1u64
+    while i <= 1000u64 {
+        // Insert out-of-order to verify O(N log N) sorting
+        let val = ((i * 7919u64) % 1000u64 + 1u64).to_f64()
+        spans.push(OtelSpan {
+            id: "s_${i}",
+            project_id: "stucky",
+            trace_id: "t_${i}",
+            service: "engine",
+            name: "step",
+            status: if i % 100u64 == 0u64 { "error" } else { "ok" },
+            duration_ms: val,
+            ts_ms: 1735344000000i64 + i.to_i64(),
+        })
+        i += 1u64
+    }
+    let rollups = compute_rollups(spans)
+    assert rollups.len() == 1u64
+    let r = rollups[0u64]
+    assert r.span_count == 1000u64
+    assert r.error_count == 10u64
+    assert r.avg_ms == 500.5
+    assert r.p50_ms == 500.5
+    assert r.p95_ms == 950.05
+    assert r.p99_ms == 990.01
+
+    // Error spike grouping
+    let errs: Vec<OtelError> = []
+    let j: i64 = 0i64
+    while j < 6i64 {
+        errs.push(OtelError {
+            project_id: "stucky",
+            service: "engine",
+            error_type: "TimeoutError",
+            message: "upstream timed out",
+            ts_ms: 1735344000000i64 + j * 1000i64,
+        })
+        j += 1i64
+    }
+    let groups = group_error_spikes(errs, 900_000i64, 5u64)
+    assert groups.len() == 1u64
+    assert groups[0u64].count == 6u64
+    assert groups[0u64].recent_window_count == 6u64
+    assert groups[0u64].spike_alert
+}

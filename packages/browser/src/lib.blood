@@ -1,9 +1,208 @@
 namespace bloodkit.browser
 
+pub const CDP_MAX_RESPONSE_BYTES: u64 = 65_536u64
+
+@derive(Eq, Show)
+pub struct BrowserError {
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct DevToolsPortInfo {
+    pub port: u16
+    pub ws_path: str
+}
+
+@derive(Eq, Show)
+pub struct CdpVersionInfo {
+    pub browser: str
+    pub protocol_version: str
+    pub web_socket_debugger_url: str
+}
+
+@derive(Eq, Show)
+pub struct ZeroLeakCommand {
+    pub cdp_json: str
+    pub safe_summary: str
+}
+
 pub fn package_name() -> str {
     "bloodkit.browser"
 }
 
-test "bootstrap bloodkit.browser package_name" {
-    assert package_name() == "bloodkit.browser"
+priv fn browser_err(code: str, message: str) -> BrowserError {
+    BrowserError { code: code.clone(), message: message.clone() }
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() { return false }
+    let st = try std.sys.Fs.stat(path)
+    if st is .Ok(meta) {
+        meta.kind is .File
+    } else {
+        false
+    }
+}
+
+/// Discovers a local Chromium/Chrome/Brave/Edge binary via `BLOODKIT_BROWSER_PATH` or `PATH`.
+pub fn discover_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODKIT_BROWSER_PATH") is .Some(env_path) {
+        let p = env_path.trim()
+        if file_exists(p) { return .Some(p) }
+    }
+    let names: Vec<str> = [
+        "chromium",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium-browser",
+        "brave-browser",
+        "microsoft-edge",
+    ]
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let clean = dir.trim()
+            if !clean.is_empty() { dirs.push(clean) }
+        }
+    }
+    dirs.push("/usr/bin")
+    dirs.push("/usr/local/bin")
+    dirs.push("/snap/bin")
+
+    for name in names {
+        for dir in dirs {
+            let cand = std.path.join(dir, name)
+            if file_exists(cand) {
+                return .Some(cand)
+            }
+        }
+    }
+    .None
+}
+
+/// Builds safe, low-memory loopback-only Chromium launch arguments.
+pub fn low_memory_chromium_args(
+    profile_dir: str,
+    headless: bool,
+    no_sandbox: bool,
+) -> Vec<str> {
+    let args: Vec<str> = []
+    if headless {
+        args.push("--headless=new")
+    }
+    if no_sandbox {
+        args.push("--no-sandbox")
+    }
+    args.push("--remote-debugging-address=127.0.0.1")
+    args.push("--remote-debugging-port=0")
+    args.push("--user-data-dir=${profile_dir}")
+    args.push("--disable-gpu")
+    args.push("--disable-dev-shm-usage")
+    args.push("--no-first-run")
+    args.push("--disable-extensions")
+    args.push("--disable-background-networking")
+    args.push("--renderer-process-limit=2")
+    args
+}
+
+/// Parses Chromium's two-line `DevToolsActivePort` file into port and WebSocket path.
+pub fn parse_devtools_active_port(text: str) -> DevToolsPortInfo fails { BrowserError } {
+    let non_empty: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            non_empty.push(t)
+        }
+    }
+    if non_empty.len() < 2u64 {
+        fail browser_err("invalid_active_port", "DevToolsActivePort requires port and ws_path lines")
+    }
+    let port_res: Option<u64> = try std.num.parse_u64(non_empty[0u64])
+    let .Some(port_u64) = port_res else {
+        fail browser_err("invalid_active_port", "DevToolsActivePort port is not an integer")
+    }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        fail browser_err("invalid_active_port", "DevToolsActivePort port out of range 1..=65535")
+    }
+    let ws_path = non_empty[1u64].clone()
+    if !ws_path.starts_with("/") {
+        fail browser_err("invalid_active_port", "DevToolsActivePort ws_path must start with '/'")
+    }
+    DevToolsPortInfo { port: port_u64.to_u16(), ws_path: ws_path }
+}
+
+priv fn extract_json_str(body: str, key: str) -> str {
+    try {
+        let c = std.json.Cursor.new(body)
+        let f = c.field(key)?
+        f.as_str()?
+    } catch {
+        std.json.Bad { .. } => ""
+    }
+}
+
+/// Parses a raw HTTP/1.1 response from CDP `GET /json/version`.
+pub fn parse_cdp_version_response(http_resp: str) -> CdpVersionInfo fails { BrowserError } {
+    let sep = try { http_resp.find("\r\n\r\n")? } catch { std.NotFound { .. } => 0u64 }
+    if sep == 0u64 {
+        fail browser_err("invalid_http", "CDP response missing HTTP header/body separator")
+    }
+    let head = http_resp[0u64..sep].clone()
+    let body = http_resp[sep + 4u64..http_resp.len()].trim()
+    let lines = head.lines()
+    if lines.is_empty() || !lines[0u64].contains(" 200") {
+        fail browser_err("http_status", "CDP /json/version returned non-200 status")
+    }
+    let browser = extract_json_str(body, "Browser")
+    let proto = extract_json_str(body, "Protocol-Version")
+    let ws_url = extract_json_str(body, "webSocketDebuggerUrl")
+    if ws_url.is_empty() {
+        fail browser_err("missing_ws_url", "CDP /json/version missing webSocketDebuggerUrl")
+    }
+    CdpVersionInfo {
+        browser: browser,
+        protocol_version: proto,
+        web_socket_debugger_url: ws_url,
+    }
+}
+
+/// Probes a local Chromium CDP endpoint (`127.0.0.1:port/json/version`) over native `std.sys.Net`.
+pub fn probe_cdp_version(port: u16) -> CdpVersionInfo needs { std.sys.Net } fails { BrowserError } {
+    if port == 0u16 {
+        fail browser_err("invalid_port", "CDP port must be non-zero")
+    }
+    let addr = std.sys.SocketAddr.localhost(port)
+    let timeout = std.os.Timespec { sec: 2i64, nsec: 0i64 }
+    let conn = try std.sys.Net.connect(addr, .Some(timeout))
+    let .Ok(fd) = conn else {
+        fail browser_err("connect_failed", "failed connecting to loopback CDP port")
+    }
+    let req = "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+    let req_bs = std.bytes.of_str(req)
+    let resp = std.bytes.Bytes.with_capacity(4096u64)
+    let io_res = try {
+        std.sys.Net.send(fd, req_bs.view_of())?
+        while resp.len() < CDP_MAX_RESPONSE_BYTES {
+            let chunk = std.bytes.Bytes.with_capacity(4096u64)
+            let n = std.sys.Net.recv_upto(fd, mut chunk, 4096u64)?
+            if n == 0u64 { break }
+            resp.push_bytes(chunk.view_of())
+        }
+    }
+    std.sys.Net.close_quiet(move fd)
+    if io_res is .Err(_) {
+        fail browser_err("io_error", "failed reading CDP /json/version response")
+    }
+    let txt = std.text.from_utf8_lossy(resp.view_of())
+    parse_cdp_version_response(txt)?
+}
+
+/// Builds a CDP `Input.insertText` command for secret entry without echoing the secret in summaries.
+pub fn zero_leak_fill_command(id: u64, target_ref: str, secret: str) -> ZeroLeakCommand {
+    let escaped = json_escape_str(secret)
+    let params = "{\"text\":\"${escaped}\"}"
+    let cdp = cdp_build_command(id, "Input.insertText", params)
+    let summary = "cdp#${id} Input.insertText target=${target_ref} bytes=${secret.len()} [REDACTED]"
+    ZeroLeakCommand { cdp_json: cdp, safe_summary: summary }
 }

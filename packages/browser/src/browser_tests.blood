@@ -1,0 +1,191 @@
+namespace bloodkit.browser
+
+test "bootstrap bloodkit.browser package_name" {
+    assert package_name() == "bloodkit.browser"
+}
+
+test "low_memory_chromium_args and discover_browser live check" {
+    provide { std.sys.Host } {
+        let args = low_memory_chromium_args("/tmp/prof-a", true, true)
+        assert args.contains("--headless=new")
+        assert args.contains("--no-sandbox")
+        assert args.contains("--remote-debugging-address=127.0.0.1")
+        assert args.contains("--remote-debugging-port=0")
+        assert args.contains("--user-data-dir=/tmp/prof-a")
+        assert args.contains("--renderer-process-limit=2")
+
+        // Live discovery check must not crash regardless of host browser install
+        let found = discover_browser()
+        if found is .Some(p) {
+            assert !p.is_empty()
+        }
+    }
+}
+
+test "parse_devtools_active_port and parse_cdp_version_response" {
+    let info = parse_devtools_active_port("9222\n/devtools/browser/abc-123\n")?
+    assert info.port == 9222u16
+    assert info.ws_path == "/devtools/browser/abc-123"
+    assert (try parse_devtools_active_port("0\n/devtools\n")).is_err()
+    assert (try parse_devtools_active_port("9222\nno-leading-slash\n")).is_err()
+
+    let http = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"Browser\":\"Chrome/132.0\",\"Protocol-Version\":\"1.3\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:9222/devtools/browser/xyz\"}"
+    let ver = parse_cdp_version_response(http)?
+    assert ver.browser == "Chrome/132.0"
+    assert ver.protocol_version == "1.3"
+    assert ver.web_socket_debugger_url == "ws://127.0.0.1:9222/devtools/browser/xyz"
+    assert (try parse_cdp_version_response("HTTP/1.1 500 Err\r\n\r\n{}")).is_err()
+}
+
+test "RFC 6455 WebSocket handshake, accept vector, and 7-bit/16-bit/64-bit frame round-trip" {
+    // Official RFC 6455 section 1.3 test vector
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let expected_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert ws_compute_accept(key) == expected_accept
+    assert ws_verify_accept(key, expected_accept)
+    assert !ws_verify_accept(key, "invalid-accept==")
+
+    let hs = ws_build_handshake("127.0.0.1", 9222u16, "/devtools/page/1", key)
+    assert hs.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")
+    assert hs.contains("Sec-WebSocket-Version: 13")
+
+    // Small (7-bit length) masked round-trip
+    let cmd = cdp_build_command(1u64, "Page.navigate", "{\"url\":\"https://example.com\"}")
+    assert cmd == "{\"id\":1,\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://example.com\"}}"
+    let mask: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
+    let cmd_bs = std.bytes.of_str(cmd)
+    let small_frame = ws_encode_client_frame_with_mask(cmd_bs.view_of(), mask)
+    let dec_small = ws_decode_server_frame(small_frame.view_of())?
+    assert dec_small.fin && dec_small.opcode == WS_OP_TEXT && dec_small.masked
+    assert std.text.from_utf8(dec_small.payload)? == cmd
+
+    // 16-bit length (300 bytes)
+    let med: Vec<u8> = Vec.filled(300u64, 'A')
+    let med_frame = ws_encode_client_frame_with_mask(med.view_of(), mask)
+    let dec_med = ws_decode_server_frame(med_frame.view_of())?
+    assert dec_med.payload.len() == 300u64
+    assert dec_med.consumed == med_frame.len()
+
+    // 64-bit length (70000 bytes)
+    let big: Vec<u8> = Vec.filled(70_000u64, 'Z')
+    let big_frame = ws_encode_client_frame_with_mask(big.view_of(), mask)
+    let dec_big = ws_decode_server_frame(big_frame.view_of())?
+    assert dec_big.payload.len() == 70_000u64
+    assert dec_big.payload[0u64] == 'Z'
+    assert dec_big.payload[69_999u64] == 'Z'
+
+    // Close & Ping server control frames (unmasked)
+    let ping: Vec<u8> = [0x89u8, 0x02u8, 'o', 'k']
+    let dec_ping = ws_decode_server_frame(ping.view_of())?
+    assert dec_ping.opcode == WS_OP_PING && dec_ping.payload.len() == 2u64
+    let close_f: Vec<u8> = [0x88u8, 0x02u8, 0x03u8, 0xe8u8]
+    let dec_close = ws_decode_server_frame(close_f.view_of())?
+    assert dec_close.opcode == WS_OP_CLOSE
+
+    // Truncated frame rejected
+    assert (try ws_decode_server_frame(med_frame.view_of()[0u64..10u64])).is_err()
+}
+
+test "ARIA tree formatting, ref parsing, and bounded LCS snapshot diff" {
+    let nodes: Vec<AriaNode> = [
+        AriaNode { role: "main", name: "Checkout", depth: 0u64 },
+        AriaNode { role: "textbox", name: "Email", depth: 1u64, backend_dom_node_id: 101i64, interactive: true, focused: true },
+        AriaNode { role: "button", name: "Submit", depth: 1u64, backend_dom_node_id: 102i64, interactive: true },
+    ]
+    let full = format_aria_tree(nodes.clone(), false)
+    assert full.lines.len() == 3u64
+    assert full.lines[1u64].contains("- textbox \"Email\" [ref=e1] [focused]")
+    assert full.lines[2u64].contains("- button \"Submit\" [ref=e2]")
+    assert parse_aria_ref("@e2")? == "e2"
+    assert parse_aria_ref("e1")? == "e1"
+    assert (try parse_aria_ref("e0")).is_err()
+    let found = lookup_aria_ref(full.refs.view_of(), "@e2")
+    assert found is .Some(r) && r.backend_dom_node_id == 102i64
+
+    let interactive_only = format_aria_tree(nodes, true)
+    assert interactive_only.lines.len() == 2u64
+
+    let prev: Vec<str> = ["header", "item-1", "item-2", "footer"]
+    let curr: Vec<str> = ["header", "item-1", "item-2-updated", "item-3", "footer"]
+    let delta = diff_snapshots(prev, curr)
+    assert delta.contains("- item-2")
+    assert delta.contains("+ item-2-updated")
+    assert delta.contains("+ item-3")
+    assert delta[0u64].starts_with("... (")
+}
+
+test "Profile isolation, SSRF URL blocking, and zero-leak secret fill" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-prof-")?
+        defer { let _ = try td.close() }
+        let prof = resolve_isolated_profile_dir(td.path(), "tenant_alpha-1")?
+        assert prof.ends_with("/tenant_alpha-1")
+
+        // Reject traversal, slashes, dots, symlinks
+        assert (try resolve_isolated_profile_dir(td.path(), "../escape")).is_err()
+        assert (try resolve_isolated_profile_dir(td.path(), "a/b")).is_err()
+        assert (try resolve_isolated_profile_dir(td.path(), ".hidden")).is_err()
+        let sym = std.path.join(td.path(), "symprof")
+        std.sys.Fs.symlink(td.path(), sym)?
+        assert (try resolve_isolated_profile_dir(td.path(), "symprof")).is_err()
+
+        // SSRF guard checks
+        assert is_safe_navigation_url("https://example.com/pricing", false)
+        assert !is_safe_navigation_url("file:///etc/passwd", true)
+        assert !is_safe_navigation_url("javascript:alert(1)", true)
+        assert !is_safe_navigation_url("data:text/html,<h1>x</h1>", true)
+        assert !is_safe_navigation_url("chrome://settings", true)
+        assert !is_safe_navigation_url("http://169.254.169.254/latest/meta-data/", true)
+        assert !is_safe_navigation_url("http://10.0.0.1/admin", true)
+        assert !is_safe_navigation_url("http://192.168.1.1/", true)
+        assert !is_safe_navigation_url("http://172.16.0.5/", true)
+        assert !is_safe_navigation_url("http://2130706433/", true)
+        assert !is_safe_navigation_url("http://0x7f000001/", true)
+        assert !is_safe_navigation_url("http://0177.0.0.1/", true)
+        assert !is_safe_navigation_url("http://[::ffff:127.0.0.1]/", true)
+        assert !is_safe_navigation_url("http://127.0.0.1:8080/", false)
+        assert is_safe_navigation_url("http://127.0.0.1:8080/", true)
+        assert is_safe_navigation_url("http://[::1]:9222/", true)
+        assert is_safe_navigation_url("http://localhost:3000/", true)
+
+        // Zero-leak fill command
+        let secret = "super-sensitive-password-999"
+        let cmd = zero_leak_fill_command(7u64, "@e1", secret)
+        assert cmd.cdp_json.contains("\"method\":\"Input.insertText\"")
+        assert cmd.cdp_json.contains(secret)
+        assert !cmd.safe_summary.contains(secret)
+        assert cmd.safe_summary.contains("[REDACTED]")
+    }
+}
+
+test "probe_cdp_version over live loopback TCP socket and OS-masked ws_encode_client_frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ver = scope {
+            let srv = fork {
+                let client = std.sys.Net.accept(listener)?
+                defer std.sys.Net.close_quiet(move client)
+                let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                let _ = std.sys.Net.recv_upto(client, mut req_buf, 512u64)?
+                let body = "{\"Browser\":\"HeadlessChrome/132\",\"Protocol-Version\":\"1.3\",\"webSocketDebuggerUrl\":\"ws://127.0.0.1:${port}/devtools/browser/live\"}"
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${body}"
+                let resp_bs = std.bytes.of_str(resp)
+                std.sys.Net.send(client, resp_bs.view_of())?
+            }
+            let r = try probe_cdp_version(port)
+            let _ = std.tasks.Task.join(move srv)
+            r?
+        }
+        assert ver.browser == "HeadlessChrome/132"
+        assert ver.web_socket_debugger_url.contains("/devtools/browser/live")
+
+        // OS-RNG masked WebSocket client frame round-trip
+        let payload = std.bytes.of_str("{\"id\":9,\"method\":\"Runtime.evaluate\",\"params\":{}}")
+        let framed = ws_encode_client_frame(payload.view_of())?
+        let dec = ws_decode_server_frame(framed.view_of())?
+        assert dec.masked && dec.opcode == WS_OP_TEXT
+        assert std.text.from_utf8(dec.payload)? == "{\"id\":9,\"method\":\"Runtime.evaluate\",\"params\":{}}"
+    }
+}

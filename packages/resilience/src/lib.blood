@@ -1,9 +1,202 @@
 namespace bloodkit.resilience
 
+@derive(Eq, Show)
+pub struct ResilienceError {
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct TokenBucket {
+    pub capacity: f64
+    pub refill_per_sec: f64
+    pub tokens: f64
+    pub last_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct SlidingWindow {
+    pub limit: u64
+    pub window_ms: i64
+    priv timestamps: Vec<i64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+@derive(Eq, Show)
+pub struct CircuitBreaker {
+    pub failure_threshold: u32
+    pub recovery_ms: i64
+    pub half_open_successes: u32
+    priv current_state: CircuitState
+    priv consecutive_failures: u32
+    priv consecutive_half_open_ok: u32
+    priv opened_at_ms: i64
+}
+
 pub fn package_name() -> str {
     "bloodkit.resilience"
 }
 
-test "bootstrap bloodkit.resilience package_name" {
-    assert package_name() == "bloodkit.resilience"
+priv fn res_err(code: str, message: str) -> ResilienceError {
+    ResilienceError { code: code.clone(), message: message.clone() }
+}
+
+pub fn TokenBucket.new(capacity: f64, refill_per_sec: f64, now_ms: i64) -> TokenBucket {
+    let cap = if capacity > 0.0 { capacity } else { 1.0 }
+    let rate = if refill_per_sec >= 0.0 { refill_per_sec } else { 0.0 }
+    TokenBucket {
+        capacity: cap,
+        refill_per_sec: rate,
+        tokens: cap,
+        last_ms: now_ms,
+    }
+}
+
+/// Refills tokens based on elapsed time and consumes `cost` if available.
+pub fn TokenBucket.allow(mut b: TokenBucket, now_ms: i64, cost: f64) -> bool {
+    if cost <= 0.0 { return true }
+    if now_ms > b.last_ms {
+        let elapsed_sec = (now_ms - b.last_ms).to_f64() / 1000.0
+        let refilled = b.tokens + elapsed_sec * b.refill_per_sec
+        b.tokens = if refilled > b.capacity { b.capacity } else { refilled }
+        b.last_ms = now_ms
+    }
+    if b.tokens >= cost {
+        b.tokens = b.tokens - cost
+        true
+    } else {
+        false
+    }
+}
+
+pub fn SlidingWindow.new(limit: u64, window_ms: i64) -> SlidingWindow {
+    let win = if window_ms > 0i64 { window_ms } else { 1i64 }
+    SlidingWindow {
+        limit: limit,
+        window_ms: win,
+        timestamps: [],
+    }
+}
+
+/// Prunes expired timestamps and records `now_ms` if under the window limit.
+pub fn SlidingWindow.check_and_record(mut w: SlidingWindow, now_ms: i64) -> bool {
+    let cutoff = now_ms - w.window_ms
+    let kept: Vec<i64> = []
+    for ts in w.timestamps {
+        if ts > cutoff {
+            kept.push(ts)
+        }
+    }
+    w.timestamps = move kept
+    if w.timestamps.len() >= w.limit {
+        return false
+    }
+    w.timestamps.push(now_ms)
+    true
+}
+
+pub fn SlidingWindow.current_count(w: SlidingWindow) -> u64 {
+    w.timestamps.len()
+}
+
+pub fn CircuitBreaker.new(
+    failure_threshold: u32,
+    recovery_ms: i64,
+    half_open_successes: u32,
+) -> CircuitBreaker {
+    let f_thresh = if failure_threshold > 0u32 { failure_threshold } else { 1u32 }
+    let rec = if recovery_ms > 0i64 { recovery_ms } else { 1000i64 }
+    let ho = if half_open_successes > 0u32 { half_open_successes } else { 1u32 }
+    CircuitBreaker {
+        failure_threshold: f_thresh,
+        recovery_ms: rec,
+        half_open_successes: ho,
+        current_state: .Closed,
+        consecutive_failures: 0u32,
+        consecutive_half_open_ok: 0u32,
+        opened_at_ms: 0i64,
+    }
+}
+
+pub fn CircuitBreaker.state(cb: CircuitBreaker) -> CircuitState {
+    cb.current_state
+}
+
+pub fn CircuitBreaker.allow_request(mut cb: CircuitBreaker, now_ms: i64) -> bool {
+    match cb.current_state {
+        .Closed => true
+        .HalfOpen => true
+        .Open => {
+            if now_ms >= cb.opened_at_ms + cb.recovery_ms {
+                cb.current_state = .HalfOpen
+                cb.consecutive_half_open_ok = 0u32
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
+pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker) {
+    match cb.current_state {
+        .Closed => {
+            cb.consecutive_failures = 0u32
+        }
+        .HalfOpen => {
+            cb.consecutive_half_open_ok += 1u32
+            if cb.consecutive_half_open_ok >= cb.half_open_successes {
+                cb.current_state = .Closed
+                cb.consecutive_failures = 0u32
+                cb.consecutive_half_open_ok = 0u32
+            }
+        }
+        .Open => ()
+    }
+}
+
+pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: i64) {
+    match cb.current_state {
+        .Closed => {
+            cb.consecutive_failures += 1u32
+            if cb.consecutive_failures >= cb.failure_threshold {
+                cb.current_state = .Open
+                cb.opened_at_ms = now_ms
+            }
+        }
+        .HalfOpen => {
+            cb.current_state = .Open
+            cb.opened_at_ms = now_ms
+            cb.consecutive_half_open_ok = 0u32
+        }
+        .Open => {
+            cb.opened_at_ms = now_ms
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Computes deterministic exponential backoff with equal jitter strictly bounded by `[cap/2, cap]`.
+pub fn backoff_delay_ms(attempt: u32, base_ms: u64, max_ms: u64, seed: u64) -> u64 {
+    if max_ms == 0u64 || base_ms == 0u64 { return 0u64 }
+    let shift: u64 = if attempt > 30u32 { 30u64 } else { attempt.to_u64() }
+    let raw = if base_ms > (max_ms >> shift) { max_ms } else { base_ms << shift }
+    let cap = if raw > max_ms { max_ms } else { raw }
+    let half = cap / 2u64
+    let span = cap - half + 1u64
+    let mixed = splitmix64(seed ^ (attempt.to_u64() * 0x9E37_79B1u64))
+    half + (mixed % span)
 }

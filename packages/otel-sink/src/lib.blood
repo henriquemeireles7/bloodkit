@@ -1,9 +1,272 @@
 namespace bloodkit.otel_sink
 
+pub const OTEL_SCHEMA_VERSION: str = "freewill.otel.v1"
+
+@derive(Eq, Show)
+pub struct OtelSinkError {
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelSpan {
+    pub schema: str = "freewill.otel.v1"
+    pub kind: str = "span"
+    pub id: str
+    pub project_id: str
+    pub trace_id: str
+    pub parent_span_id: str = ""
+    pub service: str
+    pub name: str
+    pub status: str = "ok"
+    pub duration_ms: f64 = 0.0
+    pub attrs_json: str = "{}"
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelMetric {
+    pub schema: str = "freewill.otel.v1"
+    pub kind: str = "metric"
+    pub id: str
+    pub project_id: str
+    pub service: str
+    pub name: str
+    pub value: f64 = 0.0
+    pub unit: str = ""
+    pub labels_json: str = "{}"
+    pub ts_ms: i64 = 0i64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct OtelError {
+    pub schema: str = "freewill.otel.v1"
+    pub kind: str = "error"
+    pub project_id: str
+    pub service: str
+    pub error_type: str
+    pub message: str
+    pub fingerprint: str = ""
+    pub ts_ms: i64 = 0i64
+}
+
+pub struct RotatingSink {
+    pub path: str
+    pub max_bytes: u64
+    pub max_files: u64
+    pub total_written: u64
+    pub rotations: u64
+}
+
 pub fn package_name() -> str {
     "bloodkit.otel_sink"
 }
 
-test "bootstrap bloodkit.otel_sink package_name" {
-    assert package_name() == "bloodkit.otel_sink"
+priv fn sink_err(code: str, message: str) -> OtelSinkError {
+    OtelSinkError { code: code.clone(), message: message.clone() }
+}
+
+priv fn scrub(s: str) -> str {
+    bloodkit.vault.redact_secrets(s)
+}
+
+priv fn safe_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) { v } else { 0.0 }
+}
+
+/// Formats an `OtelSpan` as a single `freewill.otel.v1` JSONL line with secrets redacted.
+pub fn format_span_jsonl(span: OtelSpan) -> str {
+    let clean = OtelSpan {
+        schema: OTEL_SCHEMA_VERSION,
+        kind: "span",
+        id: scrub(span.id),
+        project_id: scrub(span.project_id),
+        trace_id: scrub(span.trace_id),
+        parent_span_id: scrub(span.parent_span_id),
+        service: scrub(span.service),
+        name: scrub(span.name),
+        status: scrub(span.status),
+        duration_ms: safe_f64(span.duration_ms),
+        attrs_json: scrub(span.attrs_json),
+        ts_ms: span.ts_ms,
+    }
+    std.json.encode(clean)
+}
+
+/// Formats an `OtelMetric` as a single `freewill.otel.v1` JSONL line with secrets redacted.
+pub fn format_metric_jsonl(metric: OtelMetric) -> str {
+    let clean = OtelMetric {
+        schema: OTEL_SCHEMA_VERSION,
+        kind: "metric",
+        id: scrub(metric.id),
+        project_id: scrub(metric.project_id),
+        service: scrub(metric.service),
+        name: scrub(metric.name),
+        value: safe_f64(metric.value),
+        unit: scrub(metric.unit),
+        labels_json: scrub(metric.labels_json),
+        ts_ms: metric.ts_ms,
+    }
+    std.json.encode(clean)
+}
+
+/// Formats an `OtelError` as a single `freewill.otel.v1` JSONL line with secrets redacted.
+pub fn format_error_jsonl(err: OtelError) -> str {
+    let clean_msg = scrub(err.message)
+    let clean_svc = scrub(err.service)
+    let clean_type = scrub(err.error_type)
+    let clean_proj = scrub(err.project_id)
+    let fp = if err.fingerprint.trim().is_empty() {
+        compute_error_fingerprint(clean_proj, clean_svc, clean_type, clean_msg)
+    } else {
+        scrub(err.fingerprint)
+    }
+    let clean = OtelError {
+        schema: OTEL_SCHEMA_VERSION,
+        kind: "error",
+        project_id: clean_proj,
+        service: clean_svc,
+        error_type: clean_type,
+        message: clean_msg,
+        fingerprint: fp,
+        ts_ms: err.ts_ms,
+    }
+    std.json.encode(clean)
+}
+
+pub fn parse_span_jsonl(line: str) -> OtelSpan fails { OtelSinkError } {
+    let r = try std.json.decode<OtelSpan>(line)
+    let .Ok(s) = r else {
+        fail sink_err("bad_json", "failed to decode OtelSpan JSONL")
+    }
+    s
+}
+
+pub fn parse_metric_jsonl(line: str) -> OtelMetric fails { OtelSinkError } {
+    let r = try std.json.decode<OtelMetric>(line)
+    let .Ok(m) = r else {
+        fail sink_err("bad_json", "failed to decode OtelMetric JSONL")
+    }
+    m
+}
+
+pub fn parse_error_jsonl(line: str) -> OtelError fails { OtelSinkError } {
+    let r = try std.json.decode<OtelError>(line)
+    let .Ok(e) = r else {
+        fail sink_err("bad_json", "failed to decode OtelError JSONL")
+    }
+    e
+}
+
+priv fn validate_sink_path(path: str) needs { std.sys.Fs } fails { OtelSinkError } {
+    let r = try bloodkit.vault.validate_vault_path(path)
+    if r is .Err(e) {
+        fail sink_err(e.code, e.message)
+    }
+}
+
+/// Opens a size-rotating JSONL telemetry sink with atomic log rotation.
+pub fn open_sink(
+    path: str,
+    max_bytes: u64,
+    max_files: u64,
+) -> RotatingSink needs { std.sys.Fs } fails { OtelSinkError } {
+    validate_sink_path(path)?
+    if max_bytes < 64u64 {
+        fail sink_err("invalid_config", "max_bytes must be at least 64")
+    }
+    if max_files < 1u64 || max_files > 64u64 {
+        fail sink_err("invalid_config", "max_files must be in 1..=64")
+    }
+    let parent_res = try std.path.parent(path)
+    if parent_res is .Ok(dir) {
+        if !dir.is_empty() && dir != "." {
+            let mk = try std.sys.Fs.make_dir_all(dir)
+            if mk is .Err(_) {
+                fail sink_err("io_error", "failed creating sink directory")
+            }
+        }
+    }
+    RotatingSink {
+        path: path.clone(),
+        max_bytes: max_bytes,
+        max_files: max_files,
+        total_written: 0u64,
+        rotations: 0u64,
+    }
+}
+
+priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
+    let st = try std.sys.Fs.stat(path)
+    if st is .Ok(meta) { meta.len } else { 0u64 }
+}
+
+priv fn rotate_files(mut sink: RotatingSink) needs { std.sys.Fs } fails { OtelSinkError } {
+    if sink.max_files == 1u64 {
+        let _ = try std.sys.Fs.remove(sink.path)
+        sink.rotations += 1u64
+        return
+    }
+    let oldest = "${sink.path}.${sink.max_files - 1u64}"
+    let _ = try std.sys.Fs.remove(oldest)
+    let idx = sink.max_files - 1u64
+    while idx > 1u64 {
+        let src = "${sink.path}.${idx - 1u64}"
+        let dst = "${sink.path}.${idx}"
+        let ex = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
+        if ex {
+            let rn = try std.sys.Fs.rename(src, dst)
+            if rn is .Err(_) {
+                fail sink_err("io_error", "failed rotating archived telemetry file")
+            }
+        }
+        idx -= 1u64
+    }
+    let active_ex = try { std.sys.Fs.exists(sink.path)? } catch { std.sys.IoError { .. } => false }
+    if active_ex {
+        let rn = try std.sys.Fs.rename(sink.path, "${sink.path}.1")
+        if rn is .Err(_) {
+            fail sink_err("io_error", "failed rotating active telemetry file")
+        }
+    }
+    sink.rotations += 1u64
+}
+
+priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { OtelSinkError } {
+    let fd_res = try std.sys.Fs.open(path, .Append)
+    let .Ok(fd) = fd_res else {
+        fail sink_err("io_error", "failed opening telemetry sink for append")
+    }
+    let wr = try std.sys.Fs.write_all(fd, data)
+    let cl = try std.sys.Fs.close(move fd)
+    if wr is .Err(_) || cl is .Err(_) {
+        fail sink_err("io_error", "failed appending telemetry line")
+    }
+}
+
+/// Emits one JSONL record line (appending trailing newline), rotating atomically if needed.
+pub fn emit_jsonl(mut sink: RotatingSink, line: str) needs { std.sys.Fs } fails { OtelSinkError } {
+    let sanitized = line.replace("\r", " ").replace("\n", " ")
+    let payload = std.bytes.Bytes.with_capacity(sanitized.len() + 1u64)
+    payload.push_str(sanitized)
+    payload.push_byte('\n')
+    let cur = file_size_or_zero(sink.path)
+    if cur > 0u64 && cur + payload.len() > sink.max_bytes {
+        rotate_files(mut sink)?
+    }
+    append_bytes(sink.path, payload.view_of())?
+    sink.total_written += payload.len()
+}
+
+/// Emits a batch of JSONL lines with size-based rotation across chunks.
+pub fn emit_batch_jsonl(
+    mut sink: RotatingSink,
+    lines: Vec<str>,
+) -> u64 needs { std.sys.Fs } fails { OtelSinkError } {
+    let written: u64 = 0u64
+    for line in lines {
+        emit_jsonl(mut sink, line)?
+        written += 1u64
+    }
+    written
 }

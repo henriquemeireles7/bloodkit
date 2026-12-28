@@ -1,0 +1,231 @@
+namespace bloodkit.otel_sink
+
+@derive(std.Json, Eq, Show)
+pub struct LatencyRollup {
+    pub project_id: str
+    pub service: str
+    pub span_count: u64 = 0u64
+    pub error_count: u64 = 0u64
+    pub avg_ms: f64 = 0.0
+    pub p50_ms: f64 = 0.0
+    pub p95_ms: f64 = 0.0
+    pub p99_ms: f64 = 0.0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ErrorSpikeGroup {
+    pub fingerprint: str
+    pub project_id: str
+    pub service: str
+    pub error_type: str
+    pub message: str
+    pub count: u64 = 0u64
+    pub recent_window_count: u64 = 0u64
+    pub spike_alert: bool = false
+    pub first_seen_ms: i64 = 0i64
+    pub last_seen_ms: i64 = 0i64
+}
+
+priv struct SpanBucket {
+    project_id: str
+    service: str
+    durations: Vec<f64>
+    error_count: u64
+    sum_ms: f64
+}
+
+priv struct ErrorAcc {
+    fingerprint: str
+    project_id: str
+    service: str
+    error_type: str
+    message: str
+    timestamps: Vec<i64>
+    first_seen_ms: i64
+    last_seen_ms: i64
+}
+
+priv fn round4(v: f64) -> f64 {
+    if !std.f64.is_finite(v) { return 0.0 }
+    let scaled = v * 10000.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    rounded.to_f64() / 10000.0
+}
+
+priv fn cmp_f64_asc(a: f64, b: f64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn percentile_sorted(xs: [f64], p: f64) -> f64 {
+    if xs.len == 0u64 { return 0.0 }
+    if xs.len == 1u64 { return round4(xs[0u64]) }
+    let last = (xs.len - 1u64).to_f64()
+    let pos = std.f64.clamp(p, 0.0, 1.0) * last
+    let lo = std.f64.floor(pos).to_u64()
+    let hi = std.f64.ceil(pos).to_u64()
+    if lo == hi || hi >= xs.len {
+        return round4(xs[lo])
+    }
+    let frac = pos - lo.to_f64()
+    round4(xs[lo] + frac * (xs[hi] - xs[lo]))
+}
+
+priv fn bytes_to_hex_short(data: [u8], hex_chars: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(hex_chars)
+    for b in data {
+        if out.len() >= hex_chars { break }
+        out.push_byte(digits.byte((b >> 4u8).to_u64()))
+        if out.len() >= hex_chars { break }
+        out.push_byte(digits.byte((b & 0x0fu8).to_u64()))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn compute_error_fingerprint(
+    project_id: str,
+    service: str,
+    error_type: str,
+    message: str,
+) -> str {
+    let raw = std.bytes.of_str("${project_id}|${service}|${error_type}|${message}")
+    let d = std.crypto.sha256(raw.view_of())
+    "err_${bytes_to_hex_short(d, 16u64)}"
+}
+
+priv fn is_error_status(status: str) -> bool {
+    status == "error" || status == "ERROR" || status == "failed" || status == "FAILED"
+}
+
+/// Computes per-`(project_id, service)` latency rollups (count, avg, p50, p95, p99) using O(N log N) sort.
+pub fn compute_rollups(spans: Vec<OtelSpan>) -> Vec<LatencyRollup> {
+    let buckets: Map<str, SpanBucket> = Map.new()
+    for sp in spans {
+        let key = "${sp.project_id}\t${sp.service}"
+        let dur = if std.f64.is_finite(sp.duration_ms) && sp.duration_ms >= 0.0 { sp.duration_ms } else { 0.0 }
+        let err_inc: u64 = if is_error_status(sp.status) { 1u64 } else { 0u64 }
+        if buckets.remove(key) is .Some(existing) {
+            let b = existing
+            b.durations.push(dur)
+            b.error_count += err_inc
+            b.sum_ms += dur
+            buckets.insert(move key, move b)
+        } else {
+            let durs: Vec<f64> = [dur]
+            buckets.insert(move key, SpanBucket {
+                project_id: sp.project_id.clone(),
+                service: sp.service.clone(),
+                durations: move durs,
+                error_count: err_inc,
+                sum_ms: dur,
+            })
+        }
+    }
+    let keys: Vec<str> = []
+    for k in buckets.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<LatencyRollup> = []
+    for k in keys {
+        if buckets.remove(k) is .Some(b) {
+            let durs = b.durations
+            durs.sort_by(cmp_f64_asc)
+            let cnt = durs.len()
+            let avg = if cnt > 0u64 { round4(b.sum_ms / cnt.to_f64()) } else { 0.0 }
+            out.push(LatencyRollup {
+                project_id: b.project_id,
+                service: b.service,
+                span_count: cnt,
+                error_count: b.error_count,
+                avg_ms: avg,
+                p50_ms: percentile_sorted(durs.view_of(), 0.50),
+                p95_ms: percentile_sorted(durs.view_of(), 0.95),
+                p99_ms: percentile_sorted(durs.view_of(), 0.99),
+            })
+        }
+    }
+    out
+}
+
+/// Reads a JSONL telemetry file and computes latency rollups for all span records.
+pub fn compute_rollups_from_file(path: str) -> Vec<LatencyRollup> needs { std.sys.Fs } fails { OtelSinkError } {
+    let txt_res: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(content) = txt_res else {
+        fail sink_err("io_error", "failed to read telemetry JSONL file")
+    }
+    let spans: Vec<OtelSpan> = []
+    for line in content.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || !trimmed.contains("\"kind\":\"span\"") {
+            continue
+        }
+        if (try parse_span_jsonl(trimmed)) is .Ok(sp) {
+            spans.push(move sp)
+        }
+    }
+    compute_rollups(spans)
+}
+
+/// Groups errors by fingerprint and flags spike alerts when `recent_window_count >= threshold`.
+pub fn group_error_spikes(
+    errors: Vec<OtelError>,
+    window_ms: i64,
+    threshold: u64,
+) -> Vec<ErrorSpikeGroup> {
+    let accs: Map<str, ErrorAcc> = Map.new()
+    for err in errors {
+        let fp = if err.fingerprint.trim().is_empty() {
+            compute_error_fingerprint(err.project_id, err.service, err.error_type, err.message)
+        } else {
+            err.fingerprint.clone()
+        }
+        if accs.remove(fp) is .Some(existing) {
+            let a = existing
+            a.timestamps.push(err.ts_ms)
+            if err.ts_ms < a.first_seen_ms { a.first_seen_ms = err.ts_ms }
+            if err.ts_ms > a.last_seen_ms { a.last_seen_ms = err.ts_ms }
+            accs.insert(fp.clone(), move a)
+        } else {
+            let ts_list: Vec<i64> = [err.ts_ms]
+            accs.insert(fp.clone(), ErrorAcc {
+                fingerprint: fp,
+                project_id: err.project_id.clone(),
+                service: err.service.clone(),
+                error_type: err.error_type.clone(),
+                message: err.message.clone(),
+                timestamps: move ts_list,
+                first_seen_ms: err.ts_ms,
+                last_seen_ms: err.ts_ms,
+            })
+        }
+    }
+    let keys: Vec<str> = []
+    for k in accs.keys_view() {
+        keys.push(k.clone())
+    }
+    keys.sort()
+    let out: Vec<ErrorSpikeGroup> = []
+    for k in keys {
+        if accs.remove(k) is .Some(a) {
+            let cutoff = a.last_seen_ms - window_ms
+            let recent: u64 = 0u64
+            for ts in a.timestamps {
+                if ts >= cutoff { recent += 1u64 }
+            }
+            out.push(ErrorSpikeGroup {
+                fingerprint: a.fingerprint,
+                project_id: a.project_id,
+                service: a.service,
+                error_type: a.error_type,
+                message: a.message,
+                count: a.timestamps.len(),
+                recent_window_count: recent,
+                spike_alert: recent >= threshold,
+                first_seen_ms: a.first_seen_ms,
+                last_seen_ms: a.last_seen_ms,
+            })
+        }
+    }
+    out
+}

@@ -1,0 +1,192 @@
+namespace bloodkit.browser
+
+const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const MAX_WS_PAYLOAD_BYTES: u64 = 16_777_216u64
+
+pub const WS_OP_CONTINUATION: u8 = 0x00u8
+pub const WS_OP_TEXT: u8 = 0x01u8
+pub const WS_OP_BINARY: u8 = 0x02u8
+pub const WS_OP_CLOSE: u8 = 0x08u8
+pub const WS_OP_PING: u8 = 0x09u8
+pub const WS_OP_PONG: u8 = 0x0Au8
+
+@derive(Eq, Show)
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: u8
+    pub masked: bool
+    pub payload: Vec<u8>
+    pub consumed: u64
+}
+
+pub fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Builds an RFC 6455 HTTP/1.1 WebSocket Upgrade handshake request.
+pub fn ws_build_handshake(host: str, port: u16, path: str, key_b64: str) -> str {
+    let clean_path = if path.starts_with("/") { path.clone() } else { "/${path}" }
+    "GET ${clean_path} HTTP/1.1\r\nHost: ${host}:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${key_b64}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+}
+
+/// Computes the expected RFC 6455 `Sec-WebSocket-Accept` value via SHA-1 + Base64.
+pub fn ws_compute_accept(key_b64: str) -> str {
+    let concat = std.bytes.of_str("${key_b64.trim()}${WS_GUID}")
+    let digest = std.crypto.sha1(concat.view_of())
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// Verifies `Sec-WebSocket-Accept` against `key_b64` in constant time.
+pub fn ws_verify_accept(key_b64: str, accept_header: str) -> bool {
+    let expected = std.bytes.of_str(ws_compute_accept(key_b64))
+    let actual = std.bytes.of_str(accept_header.trim())
+    std.crypto.ct_eq(expected.view_of(), actual.view_of())
+}
+
+/// Encodes a masked RFC 6455 client text frame with an explicit 4-byte masking key.
+pub fn ws_encode_client_frame_with_mask(payload: [u8], mask_key: [u8; 4]) -> Vec<u8> {
+    let n = payload.len
+    let extra = if n < 126u64 { 0u64 } else if n <= 65535u64 { 2u64 } else { 8u64 }
+    let out = std.bytes.Bytes.with_capacity(2u64 + extra + 4u64 + n)
+    out.push_byte(0x80u8 | WS_OP_TEXT)
+    if n < 126u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(mask_key)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(payload[i] ^ mask_key[i & 3u64])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a masked RFC 6455 client text frame using OS cryptographic randomness.
+pub fn ws_encode_client_frame(payload: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BrowserError } {
+    let r = try std.sys.Random.bytes(4u64)
+    let .Ok(bs) = r else {
+        fail browser_err("rng_failed", "failed generating WebSocket mask bytes")
+    }
+    let mask: [u8; 4] = [bs[0u64], bs[1u64], bs[2u64], bs[3u64]]
+    ws_encode_client_frame_with_mask(payload, mask)
+}
+
+priv fn decode_ws_length(bytes: [u8], len7: u8) -> (u64, u64) fails { BrowserError } {
+    if len7 < 126u8 {
+        return (len7.to_u64(), 2u64)
+    }
+    if len7 == 126u8 {
+        if bytes.len < 4u64 {
+            fail browser_err("ws_truncated", "truncated 16-bit WebSocket length")
+        }
+        let n = (bytes[2u64].to_u64() << 8u64) | bytes[3u64].to_u64()
+        return (n, 4u64)
+    }
+    if bytes.len < 10u64 {
+        fail browser_err("ws_truncated", "truncated 64-bit WebSocket length")
+    }
+    if (bytes[2u64] & 0x80u8) != 0u8 {
+        fail browser_err("ws_bad_len", "64-bit WebSocket length MSB must be zero")
+    }
+    let n: u64 = 0u64
+    let i: u64 = 2u64
+    while i < 10u64 {
+        n = (n << 8u64) | bytes[i].to_u64()
+        i += 1u64
+    }
+    (n, 10u64)
+}
+
+priv fn is_valid_ws_opcode(op: u8) -> bool {
+    op == WS_OP_CONTINUATION
+        || op == WS_OP_TEXT
+        || op == WS_OP_BINARY
+        || op == WS_OP_CLOSE
+        || op == WS_OP_PING
+        || op == WS_OP_PONG
+}
+
+/// Decodes an RFC 6455 WebSocket frame (7-bit, 16-bit, and 64-bit lengths; close/ping/pong/text/binary).
+pub fn ws_decode_server_frame(bytes: [u8]) -> WsFrame fails { BrowserError } {
+    if bytes.len < 2u64 {
+        fail browser_err("ws_truncated", "WebSocket frame shorter than 2 bytes")
+    }
+    let b0 = bytes[0u64]
+    let b1 = bytes[1u64]
+    if (b0 & 0x70u8) != 0u8 {
+        fail browser_err("ws_rsv", "WebSocket reserved bits must be zero")
+    }
+    let fin = (b0 & 0x80u8) != 0u8
+    let opcode = b0 & 0x0Fu8
+    if !is_valid_ws_opcode(opcode) {
+        fail browser_err("ws_opcode", "unsupported WebSocket opcode")
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    let (plen, mut_off) = decode_ws_length(bytes, b1 & 0x7Fu8)?
+    if plen > MAX_WS_PAYLOAD_BYTES {
+        fail browser_err("ws_too_large", "WebSocket payload exceeds maximum frame limit")
+    }
+    let off = mut_off
+    let mask_key: [u8; 4] = [0u8; 4]
+    if masked {
+        if off + 4u64 > bytes.len {
+            fail browser_err("ws_truncated", "truncated WebSocket mask key")
+        }
+        mask_key[0u64] = bytes[off]
+        mask_key[1u64] = bytes[off + 1u64]
+        mask_key[2u64] = bytes[off + 2u64]
+        mask_key[3u64] = bytes[off + 3u64]
+        off += 4u64
+    }
+    if off + plen > bytes.len {
+        fail browser_err("ws_truncated", "truncated WebSocket payload")
+    }
+    let out = std.bytes.Bytes.with_capacity(plen)
+    let i: u64 = 0u64
+    while i < plen {
+        let raw = bytes[off + i]
+        out.push_byte(if masked { raw ^ mask_key[i & 3u64] } else { raw })
+        i += 1u64
+    }
+    WsFrame {
+        fin: fin,
+        opcode: opcode,
+        masked: masked,
+        payload: std.bytes.Bytes.into_vec(move out),
+        consumed: off + plen,
+    }
+}
+
+/// Builds a CDP JSON-RPC command payload `{"id":N,"method":"...","params":...}`.
+pub fn cdp_build_command(id: u64, method: str, params_json: str) -> str {
+    let clean_method = json_escape_str(method)
+    let clean_params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
+    "{\"id\":${id},\"method\":\"${clean_method}\",\"params\":${clean_params}}"
+}

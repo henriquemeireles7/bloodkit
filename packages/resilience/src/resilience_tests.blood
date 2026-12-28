@@ -1,0 +1,121 @@
+namespace bloodkit.resilience
+
+test "bootstrap bloodkit.resilience package_name" {
+    assert package_name() == "bloodkit.resilience"
+}
+
+test "TokenBucket burst, exhaustion, and refill" {
+    let b = TokenBucket.new(3.0, 2.0, 1000i64)
+    assert b.allow(1000i64, 1.0)
+    assert b.allow(1000i64, 2.0)
+    assert !b.allow(1000i64, 1.0)
+    // After 500ms at 2 tokens/sec -> +1.0 token
+    assert b.allow(1500i64, 1.0)
+    assert !b.allow(1500i64, 0.5)
+    // After 10s -> capped at capacity 3.0
+    assert b.allow(11500i64, 3.0)
+    assert !b.allow(11500i64, 0.1)
+}
+
+test "SlidingWindow enforces limit and slides over time" {
+    let w = SlidingWindow.new(2u64, 1000i64)
+    assert w.check_and_record(100i64)
+    assert w.check_and_record(500i64)
+    assert !w.check_and_record(900i64)
+    assert w.current_count() == 2u64
+    // At 1100ms, timestamp 100ms expires (1100 - 1000 = 100)
+    assert w.check_and_record(1100i64)
+}
+
+test "CircuitBreaker Closed -> Open -> HalfOpen -> Closed lifecycle" {
+    let cb = CircuitBreaker.new(2u32, 5000i64, 2u32)
+    assert cb.state() == .Closed
+    assert cb.allow_request(1000i64)
+    cb.record_failure(1000i64)
+    assert cb.state() == .Closed
+    cb.record_failure(1200i64)
+    assert cb.state() == .Open
+    assert !cb.allow_request(4000i64)
+    // After recovery_ms (1200 + 5000 = 6200) -> HalfOpen
+    assert cb.allow_request(6200i64)
+    assert cb.state() == .HalfOpen
+    // Failure in HalfOpen immediately re-opens
+    cb.record_failure(6300i64)
+    assert cb.state() == .Open
+    assert !cb.allow_request(10000i64)
+    // Recover again and succeed twice to close
+    assert cb.allow_request(11300i64)
+    assert cb.state() == .HalfOpen
+    cb.record_success()
+    assert cb.state() == .HalfOpen
+    cb.record_success()
+    assert cb.state() == .Closed
+}
+
+test "backoff_delay_ms obeys exponential bounds and deterministic jitter" {
+    let d0 = backoff_delay_ms(0u32, 100u64, 5000u64, 42u64)
+    assert d0 >= 50u64 && d0 <= 100u64
+    assert d0 == backoff_delay_ms(0u32, 100u64, 5000u64, 42u64)
+
+    let d3 = backoff_delay_ms(3u32, 100u64, 5000u64, 42u64)
+    assert d3 >= 400u64 && d3 <= 800u64
+
+    let d_cap = backoff_delay_ms(20u32, 100u64, 5000u64, 42u64)
+    assert d_cap >= 2500u64 && d_cap <= 5000u64
+}
+
+test "ResilienceStore durable SQLite idempotency and sliding-window quota across restarts" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-resil-")?
+        defer { let _ = try td.close() }
+        let db_path = std.path.join(td.path(), "resilience.db")
+
+        {
+            let s1 = ResilienceStore.open(db_path)?
+            defer ResilienceStore.close(move s1)
+            let c1 = claim_idempotency_key(mut s1, "wh_evt_1", "stripe", 10_000i64, 1_000i64)?
+            assert c1 == .Claimed
+            let c_inflight = claim_idempotency_key(mut s1, "wh_evt_1", "stripe", 10_000i64, 2_000i64)?
+            assert c_inflight == .InFlight
+            assert complete_idempotency_key(mut s1, "wh_evt_1", "stripe", "{\"paid\":true}", 2_500i64)?
+
+            let q1 = check_persistent_quota(mut s1, "tenant:eddy:api", 2u64, 60_000i64, 10_000i64)?
+            assert q1.allowed && q1.count == 1u64
+            let q2 = check_persistent_quota(mut s1, "tenant:eddy:api", 2u64, 60_000i64, 20_000i64)?
+            assert q2.allowed && q2.count == 2u64
+        }
+
+        // Re-open same SQLite file to verify persistence across process restarts
+        {
+            let s2 = ResilienceStore.open(db_path)?
+            defer ResilienceStore.close(move s2)
+            let c_dup = claim_idempotency_key(mut s2, "wh_evt_1", "stripe", 10_000i64, 5_000i64)?
+            assert c_dup == .Duplicate { response_json: "{\"paid\":true}" }
+
+            // Quota still full after restart
+            let q3 = check_persistent_quota(mut s2, "tenant:eddy:api", 2u64, 60_000i64, 30_000i64)?
+            assert !q3.allowed && q3.count == 2u64 && q3.retry_after_ms == 40_000i64
+
+            // After window slides past 10_000 + 60_000 = 70_000, quota opens again
+            let q4 = check_persistent_quota(mut s2, "tenant:eddy:api", 2u64, 60_000i64, 71_000i64)?
+            assert q4.allowed && q4.count == 2u64
+
+            // Expiry + prune allows re-claiming key
+            let pruned = prune_expired(mut s2, 15_000i64)?
+            assert pruned == 1i64
+            let c_again = claim_idempotency_key(mut s2, "wh_evt_1", "stripe", 10_000i64, 16_000i64)?
+            assert c_again == .Claimed
+
+            // Invalid arguments fail closed
+            assert (try claim_idempotency_key(mut s2, "", "stripe", 1000i64, 1000i64)).is_err()
+            assert (try check_persistent_quota(mut s2, "", 5u64, 1000i64, 1000i64)).is_err()
+        }
+
+        // In-memory store with random SipKey works cleanly too
+        {
+            let mem = ResilienceStore.open(":memory:")?
+            defer ResilienceStore.close(move mem)
+            assert claim_idempotency_key(mut mem, "k1", "s1", 5000i64, 100i64)? == .Claimed
+        }
+    }
+}

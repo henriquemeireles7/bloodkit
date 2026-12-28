@@ -1,0 +1,207 @@
+namespace bloodkit.browser
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_valid_profile_slug(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 { return false }
+    let first = name.byte(0u64)
+    let first_ok = (first >= 'a' && first <= 'z')
+        || (first >= 'A' && first <= 'Z')
+        || (first >= '0' && first <= '9')
+    if !first_ok { return false }
+    let i: u64 = 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-'
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_traversal_or_nul(path: str) -> bool {
+    if path.trim().is_empty() { return true }
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 0u8 { return true }
+        i += 1u64
+    }
+    for seg in path.split("/") {
+        if seg == ".." { return true }
+    }
+    path.contains("\\..") || path.contains("..\\")
+}
+
+/// Resolves an isolated browser profile directory under `base_dir`, rejecting slugs with traversal/slashes/symlinks.
+pub fn resolve_isolated_profile_dir(
+    base_dir: str,
+    profile_name: str,
+) -> str needs { std.sys.Fs } fails { BrowserError } {
+    if has_traversal_or_nul(base_dir) {
+        fail browser_err("invalid_base_dir", "profile base_dir contains invalid traversal or NUL")
+    }
+    if !is_valid_profile_slug(profile_name) {
+        fail browser_err("invalid_profile", "profile_name must match [A-Za-z0-9][A-Za-z0-9_-]{0,63}")
+    }
+    let base_st = try std.sys.Fs.lstat(base_dir)
+    if base_st is .Ok(meta) {
+        if meta.kind is .Symlink {
+            fail browser_err("symlink_rejected", "profile base_dir must not be a symlink")
+        }
+    }
+    let joined = std.path.join(base_dir, profile_name)
+    let target_st = try std.sys.Fs.lstat(joined)
+    if target_st is .Ok(meta) {
+        if meta.kind is .Symlink {
+            fail browser_err("symlink_rejected", "profile target dir must not be a symlink")
+        }
+    }
+    joined
+}
+
+priv fn extract_url_authority(rest: str) -> str {
+    let end = rest.len()
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    rest[0u64..end].clone()
+}
+
+priv fn strip_host_port(authority: str) -> Option<str> {
+    if authority.is_empty() || authority.contains("@") { return .None }
+    if authority.starts_with("[") {
+        let close = try { authority.find("]")? } catch { std.NotFound { .. } => return .None }
+        return .Some(authority[1u64..close].clone())
+    }
+    let colon = try { authority.find(":")? } catch { std.NotFound { .. } => authority.len() }
+    let host = authority[0u64..colon].clone()
+    if host.is_empty() { .None } else { .Some(host) }
+}
+
+priv fn is_all_hex_or_x(s: str) -> bool {
+    if s.is_empty() { return false }
+    let start: u64 = if s.starts_with("0x") { 2u64 } else { 0u64 }
+    if start >= s.len() { return false }
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_numeric_ipv4_like(host: str) -> bool {
+    let parts = host.split(".")
+    if parts.is_empty() || parts.len() > 4u64 { return false }
+    for part in parts {
+        if !is_all_hex_or_x(part) { return false }
+    }
+    true
+}
+
+priv fn is_blocked_ipv4_quad(a: u64, b: u64, allow_loopback: bool) -> bool {
+    if a == 127u64 { return !allow_loopback }
+    if a == 0u64 || a == 10u64 { return true }
+    if a == 100u64 && b >= 64u64 && b <= 127u64 { return true }
+    if a == 169u64 && b == 254u64 { return true }
+    if a == 172u64 && b >= 16u64 && b <= 31u64 { return true }
+    if a == 192u64 && b == 168u64 { return true }
+    if a >= 224u64 { return true }
+    false
+}
+
+priv fn check_ipv4_host(host: str, allow_loopback: bool) -> bool {
+    let parts = host.split(".")
+    if parts.len() != 4u64 {
+        // Reject shorthand/decimal/hex/octal alternate IPv4 encodings (e.g. 2130706433, 0x7f000001, 127.1)
+        return false
+    }
+    let octets: Vec<u64> = []
+    for part in parts {
+        // Reject leading-zero octal ambiguity (e.g. 0177.0.0.1) and hex
+        if part.is_empty() || (part.len() > 1u64 && part.byte(0u64) == '0') || part.starts_with("0x") {
+            return false
+        }
+        let n = try { std.num.parse_u64(part)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        if n > 255u64 { return false }
+        octets.push(n)
+    }
+    if allow_loopback && octets[0u64] == 127u64 && octets[1u64] == 0u64 && octets[2u64] == 0u64 && octets[3u64] == 1u64 {
+        return true
+    }
+    !is_blocked_ipv4_quad(octets[0u64], octets[1u64], false)
+}
+
+priv fn check_ipv6_host(host: str, allow_loopback: bool) -> bool {
+    if host == "::1" || host == "0:0:0:0:0:0:0:1" {
+        return allow_loopback
+    }
+    if host == "::" || host.starts_with("::ffff:") || host.starts_with("fe8") || host.starts_with("fe9") || host.starts_with("fea") || host.starts_with("feb") {
+        return false
+    }
+    if host.starts_with("fc") || host.starts_with("fd") || host.starts_with("ff") || host.starts_with("0:") {
+        return false
+    }
+    true
+}
+
+priv fn has_control_or_space(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates that a browser navigation URL is safe against SSRF, dangerous schemes,
+/// cloud metadata endpoints, private CIDRs, and alternate IPv4/IPv6 encodings.
+pub fn is_safe_navigation_url(url: str, allow_loopback: bool) -> bool {
+    let trimmed = url.trim()
+    if trimmed.is_empty() || has_control_or_space(trimmed) { return false }
+    let lower = ascii_lower_str(trimmed)
+    let rest = if lower.starts_with("https://") {
+        lower[8u64..lower.len()].clone()
+    } else if lower.starts_with("http://") {
+        lower[7u64..lower.len()].clone()
+    } else {
+        return false
+    }
+    let authority = extract_url_authority(rest)
+    let .Some(raw_host) = strip_host_port(authority) else { return false }
+    let host = if raw_host.ends_with(".") { raw_host[0u64..raw_host.len() - 1u64].clone() } else { raw_host }
+    if host.is_empty() { return false }
+
+    if host == "localhost" { return allow_loopback }
+    if host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") || host == "metadata.google.internal" {
+        return false
+    }
+    if host.contains(":") {
+        return check_ipv6_host(host, allow_loopback)
+    }
+    if is_numeric_ipv4_like(host) {
+        return check_ipv4_host(host, allow_loopback)
+    }
+    true
+}
