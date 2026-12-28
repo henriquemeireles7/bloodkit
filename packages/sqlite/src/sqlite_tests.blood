@@ -143,3 +143,197 @@ test "live temp-DB: FTS5 table creation, escaping and full-text search" {
         assert fts5_search_rowids(mut db, "docs_fts", "\"unclosed (NEAR: *^", 10i64) is .Ok(_)
     }
 }
+
+test "red-team: readonly SQL guard blocks comment, quote, catalog, TVF, control, NUL and truncation bypasses" {
+    // Valid queries including escaped quotes, -- without trailing newline, and trailing semicolon
+    assert is_safe_readonly_sql("SELECT 'it''s fine; DELETE FROM x' -- no trailing newline")
+    assert is_safe_readonly_sql("VALUES (1, 'ok'), (2, 'fine')")
+    assert is_safe_readonly_sql("SELECT \"name\" FROM docs WHERE body = 'hello' /* comment */; -- trailing")
+
+    // NUL bytes inside strings, comments, and identifiers must be rejected
+    assert !is_safe_readonly_sql("SELECT 'ok\0hidden'")
+    assert !is_safe_readonly_sql("SELECT 1 -- comment\0")
+    assert !is_safe_readonly_sql("SELECT /* \0 */ 1")
+    assert !is_safe_readonly_sql("SELECT \"col\0\" FROM docs")
+
+    // Control characters and non-ASCII whitespace smuggling
+    assert !is_safe_readonly_sql("SELECT\x0b1")
+    assert !is_safe_readonly_sql("SELECT 1\x01")
+    let nbsp_buf = std.bytes.Bytes.new()
+    nbsp_buf.push_str("SELECT")
+    nbsp_buf.push_byte(0xc2u8)
+    nbsp_buf.push_byte(0xa0u8)
+    nbsp_buf.push_str("1")
+    assert !is_safe_readonly_sql(std.bytes.Bytes.into_str_lossy(move nbsp_buf))
+
+    // Quoted first keyword, leading punctuation/strings, trailing tokens after semicolon
+    assert !is_safe_readonly_sql("\"SELECT\" 1")
+    assert !is_safe_readonly_sql("`SELECT` 1")
+    assert !is_safe_readonly_sql("[SELECT] 1")
+    assert !is_safe_readonly_sql("'x' SELECT 1")
+    assert !is_safe_readonly_sql("(SELECT 1)")
+    assert !is_safe_readonly_sql("SELECT 1; 'trailing'")
+    assert !is_safe_readonly_sql("SELECT 1; ()")
+    assert !is_safe_readonly_sql("SELECT 1;;")
+
+    // Nested / unterminated block comments and escaped quote edge cases
+    assert !is_safe_readonly_sql("SELECT 1 /* outer /* inner */ DELETE FROM docs */")
+    assert !is_safe_readonly_sql("/*/")
+    assert !is_safe_readonly_sql("SELECT \"unterminated")
+    assert !is_safe_readonly_sql("SELECT [unterminated")
+    assert !is_safe_readonly_sql("SELECT `unterminated")
+
+    // WITH CTE write payloads, EXPLAIN, VACUUM, REINDEX, DETACH, ATTACH
+    assert !is_safe_readonly_sql("WITH c AS (SELECT 1) INSERT INTO docs VALUES (1,'a','b')")
+    assert !is_safe_readonly_sql("WITH c AS (SELECT 1) UPDATE docs SET title='x'")
+    assert !is_safe_readonly_sql("WITH c AS (SELECT 1) DELETE FROM docs")
+    assert !is_safe_readonly_sql("WITH c AS (SELECT 1) REPLACE INTO docs VALUES (1,'a','b')")
+    assert !is_safe_readonly_sql("EXPLAIN DELETE FROM docs")
+    assert !is_safe_readonly_sql("EXPLAIN SELECT 1")
+    assert !is_safe_readonly_sql("VACUUM")
+    assert !is_safe_readonly_sql("REINDEX")
+    assert !is_safe_readonly_sql("DETACH DATABASE main")
+
+    // System catalogs, TVFs, dangerous SQLite functions (bare and quoted)
+    assert !is_safe_readonly_sql("SELECT * FROM sqlite_master")
+    assert !is_safe_readonly_sql("SELECT * FROM \"sqlite_schema\"")
+    assert !is_safe_readonly_sql("SELECT * FROM [sqlite_temp_master]")
+    assert !is_safe_readonly_sql("SELECT * FROM `sqlite_temp_schema`")
+    assert !is_safe_readonly_sql("SELECT * FROM sqlite_dbpage")
+    assert !is_safe_readonly_sql("SELECT fts3_tokenizer('simple')")
+    assert !is_safe_readonly_sql("SELECT fts5('delete-all')")
+    assert !is_safe_readonly_sql("SELECT readfile('/etc/passwd')")
+    assert !is_safe_readonly_sql("SELECT writefile('/tmp/pwn', 'x')")
+    assert !is_safe_readonly_sql("SELECT sqlite_compileoption_used('FTS5')")
+    assert !is_safe_readonly_sql("SELECT [pragma_table_info]('docs')")
+    assert !is_safe_readonly_sql("SELECT * FROM pragma_extremely_long_function_name_over_32_bytes()")
+
+    // Overly long (>32 byte) first keyword cannot spoof SELECT via buffer truncation
+    assert !is_safe_readonly_sql("select_extra_long_identifier_over_32_bytes_abc 1")
+    // Escaped quote inside quoted identifier
+    assert is_safe_readonly_sql("SELECT \"a\"\"b\" FROM docs")
+}
+
+test "red-team: FTS5 injection, NUL/control chars, empty/punct queries, token cap and non-positive limits" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let cols: Vec<str> = ["title", "body"]
+        assert fts5_create_table(mut db, "notes_fts", cols.view_of(), "", "") is .Ok(_)
+        assert fts5_create_table(mut db, "bad_rowid", cols.view_of(), "", "id") is .Err(_)
+
+        let stats = BusyStats {}
+        let rows: Vec<Vec<bsqlite.OwnedVal>> = [
+            [sql_int(1i64), sql_text("Secret"), sql_text("alpha beta gamma")],
+            [sql_int(2i64), sql_text("Other"), sql_text("delta epsilon")],
+        ]
+        let _ = batch_insert_in_tx(mut db, "INSERT INTO notes_fts (rowid, title, body) VALUES (?1, ?2, ?3)", rows.view_of(), mut stats)?
+
+        // Injection payloads: column filter, NEAR, NOT, AND, OR, ^, *, unbalanced quotes, NUL/ctrl
+        assert fts5_escape_query("title:alpha^ OR NOT * \0\x01\r\n") == "\"title\" \"alpha\" \"OR\" \"NOT\""
+        assert fts5_escape_query("   ***\"\"^:\0\r\n  ") == ""
+        assert fts5_search_rowids(mut db, "notes_fts", "   ***\"\"^:\0\r\n  ", 10i64) is .Ok(empty_res) && empty_res.is_empty()
+        assert fts5_search_rowids(mut db, "notes_fts", "title:alpha OR delta", 10i64) is .Ok(_)
+
+        // Non-positive limits return 0 rows cleanly instead of surprising default rows
+        assert fts5_search_rowids(mut db, "notes_fts", "alpha", 0i64) is .Ok(z) && z.is_empty()
+        assert fts5_search_rowids(mut db, "notes_fts", "alpha", -5i64) is .Ok(neg) && neg.is_empty()
+
+        // Token cap prevents FTS5 expression-depth DoS on huge inputs
+        let many = std.bytes.Bytes.new()
+        let k: u64 = 0u64
+        while k < 120u64 {
+            many.push_str("tok ")
+            k += 1u64
+        }
+        let escaped_many = fts5_escape_query(std.bytes.Bytes.into_str_lossy(move many))
+        // 64 tokens of "\"tok\"" separated by spaces = 64*5 + 63 = 383 bytes
+        assert escaped_many.len() == 383u64
+    }
+}
+
+priv fn expect_open_wal_fails(path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match move try open_wal_db(path) {
+        .Ok(d) => {
+            bsqlite.Database.close(move d)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+test "red-team: migration ordering/dup/bounds, partial rollback, batch arity, backoff and bad paths" {
+    provide { std.sys.Host } {
+        // Backoff bounds: negative and large attempts never overflow/trap
+        assert busy_backoff_ms(-10i64) == 1i64
+        assert busy_backoff_ms(0i64) == 1i64
+        assert busy_backoff_ms(5i64) == 32i64
+        assert busy_backoff_ms(6i64) == 50i64
+        assert busy_backoff_ms(100_000i64) == 50i64
+
+        // Empty and NUL paths rejected; :memory: works
+        assert expect_open_wal_fails("")
+        assert expect_open_wal_fails("   ")
+        assert expect_open_wal_fails("/tmp/bad\0.db")
+        let db = open_wal_db(":memory:")?
+        defer bsqlite.Database.close(move db)
+
+        // Invalid migration lists rejected before touching user_version
+        let zero_m: Vec<Migration> = [Migration { version: 0i64, sql: "SELECT 1" }]
+        assert (try apply_migrations(mut db, zero_m.view_of())).is_err()
+        let neg_m: Vec<Migration> = [Migration { version: -1i64, sql: "SELECT 1" }]
+        assert (try apply_migrations(mut db, neg_m.view_of())).is_err()
+        let ooo_m: Vec<Migration> = [
+            Migration { version: 2i64, sql: "SELECT 1" },
+            Migration { version: 1i64, sql: "SELECT 1" },
+        ]
+        assert (try apply_migrations(mut db, ooo_m.view_of())).is_err()
+        let dup_m: Vec<Migration> = [
+            Migration { version: 1i64, sql: "SELECT 1" },
+            Migration { version: 1i64, sql: "SELECT 1" },
+        ]
+        assert (try apply_migrations(mut db, dup_m.view_of())).is_err()
+        let huge_m: Vec<Migration> = [Migration { version: 3_000_000_000i64, sql: "SELECT 1" }]
+        assert (try apply_migrations(mut db, huge_m.view_of())).is_err()
+        assert current_user_version(mut db)? == 0i64
+
+        // Partial migration failure rolls back table creation AND preserves user_version = 0
+        let partial_fail: Vec<Migration> = [
+            Migration { version: 1i64, sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)" },
+            Migration { version: 2i64, sql: "THIS IS INVALID SQL SYNTAX" },
+        ]
+        assert (try apply_migrations(mut db, partial_fail.view_of())).is_err()
+        assert current_user_version(mut db)? == 0i64
+        assert (try db.query("SELECT * FROM items")).is_err()
+
+        // Valid migration succeeds cleanly
+        let ok_m: Vec<Migration> = [
+            Migration { version: 1i64, sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)" },
+        ]
+        assert apply_migrations(mut db, ok_m.view_of())? == 1u64
+        assert current_user_version(mut db)? == 1i64
+
+        // batch_insert_in_tx arity mismatch rolls back completely & increments rollbacks
+        let stats = BusyStats {}
+        let bad_rows: Vec<Vec<bsqlite.OwnedVal>> = [
+            [sql_int(1i64), sql_text("ok")],
+            [sql_int(2i64)],
+        ]
+        assert (try batch_insert_in_tx(mut db, "INSERT INTO items (id, val) VALUES (?1, ?2)", bad_rows.view_of(), mut stats)).is_err()
+        assert stats.rollbacks == 1u64
+        assert stats.transactions == 0u64
+        assert stats.rows_affected == 0u64
+        let cnt = db.query("SELECT COUNT(*) FROM items")?
+        assert row_i64(cnt.rows[0u64], 0u64) == 0i64
+
+        // Invalid prepare SQL in batch_insert_in_tx rolls back cleanly (no stuck transaction)
+        let one_row: Vec<Vec<bsqlite.OwnedVal>> = [[sql_int(1i64), sql_text("ok")]]
+        assert (try batch_insert_in_tx(mut db, "INSERT INTO missing_tbl VALUES (?1, ?2)", one_row.view_of(), mut stats)).is_err()
+        assert stats.rollbacks == 2u64
+        // Subsequent valid batch succeeds (proves DB is not left in an open transaction)
+        assert batch_insert_in_tx(mut db, "INSERT INTO items (id, val) VALUES (?1, ?2)", one_row.view_of(), mut stats)? == 1u64
+        assert stats.transactions == 1u64
+        assert stats.rows_affected == 1u64
+    }
+}

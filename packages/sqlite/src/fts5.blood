@@ -13,16 +13,19 @@ priv fn is_fts5_term_char(b: u8) -> bool {
         || b >= 128u8
 }
 
+const MAX_FTS5_TOKENS: u64 = 64u64
+
 /// Escapes arbitrary user input into safe double-quoted FTS5 tokens so operators
 /// (`NEAR`, `AND`, `OR`, `NOT`, `*`, `^`, `:`, quotes, parens) can never break
 /// FTS5 parsing or inject unintended boolean expressions.
 pub fn fts5_escape_query(raw: str) -> str {
     let bs: [u8] = raw
     let n = bs.len
-    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let cap_hint = if n > 4096u64 { 4096u64 } else { n + 16u64 }
+    let out = std.bytes.Bytes.with_capacity(cap_hint)
     let i: u64 = 0u64
     let token_count: u64 = 0u64
-    while i < n {
+    while i < n && token_count < MAX_FTS5_TOKENS {
         while i < n && !is_fts5_term_char(bs[i]) { i += 1u64 }
         if i >= n { break }
         let start = i
@@ -69,6 +72,7 @@ pub fn fts5_create_table(
             "CREATE VIRTUAL TABLE IF NOT EXISTS ${table_name} USING fts5(${cols_sql}, content='${content_table}')"
         }
     } else {
+        if !content_rowid.is_empty() { return .Err("content_rowid requires content_table") }
         "CREATE VIRTUAL TABLE IF NOT EXISTS ${table_name} USING fts5(${cols_sql})"
     }
     match try db.exec(ddl) {
@@ -106,9 +110,10 @@ pub fn fts5_search_rowids(
     limit: i64,
 ) -> Result<Vec<i64>, str> needs { std.sys.Fs } {
     if !is_safe_ident(table_name) { return .Err("unsafe FTS5 table identifier") }
+    if limit <= 0i64 { return .Ok([]) }
     let escaped = fts5_escape_query(user_query)
     if escaped.is_empty() { return .Ok([]) }
-    let cap = if limit <= 0i64 { 20i64 } else if limit > 1000i64 { 1000i64 } else { limit }
+    let cap = if limit > 1000i64 { 1000i64 } else { limit }
     let sql_buf = std.bytes.Bytes.with_capacity(table_name.len() * 2u64 + 48u64)
     sql_buf.push_str("SELECT rowid FROM ")
     sql_buf.push_str(table_name)
@@ -117,8 +122,9 @@ pub fn fts5_search_rowids(
     sql_buf.push_str(" MATCH ?1 LIMIT ?2")
     let sql = std.bytes.Bytes.into_str_lossy(move sql_buf)
     let st_res = try db.prepare(sql)
-    let .Ok(st) = move st_res else {
-        return .Err("failed preparing FTS5 query")
+    let st = match move st_res {
+        .Ok(s) => move s
+        .Err(e) => return .Err(bsqlite.error_text(e))
     }
     let res = try step_rowids(mut db, mut st, escaped, cap)
     finish_statement_quiet(move st, mut db)

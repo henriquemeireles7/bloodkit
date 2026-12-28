@@ -19,6 +19,21 @@ priv fn lower_b(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
+@inline
+priv fn is_sql_ident_char(b: u8) -> bool {
+    is_ident_char(b) || b >= 128u8
+}
+
+@inline
+priv fn is_sql_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+@inline
+priv fn is_forbidden_ctrl(b: u8) -> bool {
+    (b < 32u8 && !is_sql_space(b)) || b == 127u8
+}
+
 /// Validates a strict unquoted SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 128 bytes).
 pub fn is_safe_ident(name: str) -> bool {
     let bs: [u8] = name
@@ -61,7 +76,7 @@ priv fn skip_single_quoted(bs: [u8], start: u64) -> Option<u64> {
 }
 
 @inline
-priv fn tok_eq(buf: [u8; 24], len: u64, lit: str) -> bool {
+priv fn tok_eq(buf: [u8; 32], len: u64, lit: str) -> bool {
     let lb: [u8] = lit
     if len != lb.len { return false }
     let i: u64 = 0u64
@@ -73,55 +88,78 @@ priv fn tok_eq(buf: [u8; 24], len: u64, lit: str) -> bool {
 }
 
 @inline
-priv fn tok_starts_pragma_us(buf: [u8; 24], len: u64) -> bool {
-    if len < 7u64 { return false }
-    buf[0u64] == 'p' && buf[1u64] == 'r' && buf[2u64] == 'a'
-        && buf[3u64] == 'g' && buf[4u64] == 'm' && buf[5u64] == 'a' && buf[6u64] == '_'
+priv fn tok_starts_prefix(buf: [u8; 32], len: u64, prefix: str) -> bool {
+    let pb: [u8] = prefix
+    if len < pb.len { return false }
+    let i: u64 = 0u64
+    while i < pb.len {
+        if buf[i] != pb[i] { return false }
+        i += 1u64
+    }
+    true
 }
 
-priv fn is_forbidden_tok_buf(buf: [u8; 24], len: u64, overflowed: bool) -> bool {
+priv fn is_forbidden_sqlite_sys(buf: [u8; 32], len: u64, overflowed: bool) -> bool {
+    if overflowed { return false }
+    tok_eq(buf, len, "sqlite_master")
+        || tok_eq(buf, len, "sqlite_schema")
+        || tok_eq(buf, len, "sqlite_temp_master")
+        || tok_eq(buf, len, "sqlite_temp_schema")
+        || tok_eq(buf, len, "sqlite_dbpage")
+        || tok_eq(buf, len, "sqlite_dbdata")
+        || tok_eq(buf, len, "sqlite_dbptr")
+        || tok_eq(buf, len, "sqlite_stmt")
+        || tok_eq(buf, len, "sqlite_btreeinfo")
+        || tok_eq(buf, len, "sqlite_compileoption_get")
+        || tok_eq(buf, len, "sqlite_compileoption_used")
+}
+
+priv fn is_forbidden_tok_buf(buf: [u8; 32], len: u64, overflowed: bool) -> bool {
     if len == 0u64 { return false }
-    if tok_starts_pragma_us(buf, len) { return true }
-    if overflowed || len < 4u64 || len > 14u64 { return false }
+    if tok_starts_prefix(buf, len, "pragma_") { return true }
+    if overflowed || len < 4u64 || len > 25u64 { return false }
     match buf[0u64] {
         'a' => tok_eq(buf, len, "attach") || tok_eq(buf, len, "alter") || tok_eq(buf, len, "analyze")
         'b' => tok_eq(buf, len, "begin")
         'c' => tok_eq(buf, len, "create") || tok_eq(buf, len, "commit")
         'd' => tok_eq(buf, len, "delete") || tok_eq(buf, len, "drop") || tok_eq(buf, len, "detach")
+        'e' => tok_eq(buf, len, "explain") || tok_eq(buf, len, "edit")
+        'f' => tok_eq(buf, len, "fts5") || tok_eq(buf, len, "fts5_source_id") || tok_eq(buf, len, "fts3_tokenizer")
         'i' => tok_eq(buf, len, "insert")
         'l' => tok_eq(buf, len, "load_extension")
         'p' => tok_eq(buf, len, "pragma")
-        'r' => tok_eq(buf, len, "replace") || tok_eq(buf, len, "reindex") || tok_eq(buf, len, "rollback") || tok_eq(buf, len, "release")
-        's' => tok_eq(buf, len, "savepoint")
+        'r' => tok_eq(buf, len, "replace") || tok_eq(buf, len, "reindex") || tok_eq(buf, len, "rollback") || tok_eq(buf, len, "release") || tok_eq(buf, len, "readfile")
+        's' => tok_eq(buf, len, "savepoint") || is_forbidden_sqlite_sys(buf, len, overflowed)
         't' => tok_eq(buf, len, "trigger")
         'u' => tok_eq(buf, len, "update")
         'v' => tok_eq(buf, len, "vacuum")
+        'w' => tok_eq(buf, len, "writefile")
         _ => false
     }
 }
 
-priv fn is_allowed_first_tok(buf: [u8; 24], len: u64, overflowed: bool) -> bool {
+priv fn is_allowed_first_tok(buf: [u8; 32], len: u64, overflowed: bool) -> bool {
     if overflowed { return false }
     tok_eq(buf, len, "select") || tok_eq(buf, len, "with") || tok_eq(buf, len, "values")
 }
 
-priv fn scan_quoted_ident_buf(bs: [u8], start: u64) -> Option<(u64, [u8; 24], u64, bool)> {
+priv fn scan_quoted_ident_buf(bs: [u8], start: u64) -> Option<(u64, [u8; 32], u64, bool)> {
     let n = bs.len
     let open_ch = bs[start]
     let close_ch: u8 = if open_ch == '[' { ']' } else { open_ch }
-    let buf: [u8; 24] = [0u8; 24]
+    let buf: [u8; 32] = [0u8; 32]
     let blen: u64 = 0u64
     let overflowed = false
     let i = start + 1u64
     while i < n {
         let c = bs[i]
         if c != close_ch {
-            if blen < 24u64 { buf[blen] = lower_b(c); blen += 1u64 } else { overflowed = true }
+            if blen < 32u64 { buf[blen] = lower_b(c); blen += 1u64 } else { overflowed = true }
             i += 1u64
             continue
         }
         if close_ch != ']' && i + 1u64 < n && bs[i + 1u64] == close_ch {
-            if blen < 24u64 { buf[blen] = lower_b(c); blen += 1u64 } else { overflowed = true }
+            if blen < 32u64 { buf[blen] = lower_b(c); blen += 1u64 } else { overflowed = true }
             i += 2u64
             continue
         }
@@ -130,34 +168,62 @@ priv fn scan_quoted_ident_buf(bs: [u8], start: u64) -> Option<(u64, [u8; 24], u6
     .None
 }
 
-priv fn scan_bare_word_buf(bs: [u8], start: u64) -> (u64, [u8; 24], u64, bool) {
+priv fn scan_bare_word_buf(bs: [u8], start: u64) -> (u64, [u8; 32], u64, bool) {
     let n = bs.len
-    let buf: [u8; 24] = [0u8; 24]
+    let buf: [u8; 32] = [0u8; 32]
     let blen: u64 = 0u64
     let overflowed = false
     let i = start
-    while i < n && is_ident_char(bs[i]) {
-        if blen < 24u64 { buf[blen] = lower_b(bs[i]); blen += 1u64 } else { overflowed = true }
+    while i < n && is_sql_ident_char(bs[i]) {
+        if blen < 32u64 { buf[blen] = lower_b(bs[i]); blen += 1u64 } else { overflowed = true }
         i += 1u64
     }
     (i, buf, blen, overflowed)
 }
 
 priv fn check_word_token(
-    buf: [u8; 24],
+    buf: [u8; 32],
     blen: u64,
     overflowed: bool,
+    quoted: bool,
     token_count: u64,
     seen_semi: bool,
 ) -> Result<bool, str> {
     if seen_semi { return .Err("multi-statement SQL is blocked") }
-    if token_count == 0u64 && !is_allowed_first_tok(buf, blen, overflowed) {
+    if token_count == 0u64 && (quoted || !is_allowed_first_tok(buf, blen, overflowed)) {
         return .Err("only SELECT, WITH, or VALUES statements are permitted")
     }
     if is_forbidden_tok_buf(buf, blen, overflowed) {
         return .Err("forbidden SQL keyword or function")
     }
     .Ok(true)
+}
+
+priv fn step_nonword_token(
+    bs: [u8],
+    i: u64,
+    mut token_count: u64,
+    mut seen_semi: bool,
+) -> Result<u64, str> {
+    let b = bs[i]
+    if is_sql_space(b) { return .Ok(i + 1u64) }
+    if is_forbidden_ctrl(b) { return .Err("control byte in SQL") }
+    if b == '\'' {
+        if seen_semi { return .Err("multi-statement SQL is blocked") }
+        if token_count == 0u64 { return .Err("only SELECT, WITH, or VALUES statements are permitted") }
+        let .Some(next) = skip_single_quoted(bs, i) else { return .Err("unterminated string literal") }
+        token_count += 1u64
+        return .Ok(next)
+    }
+    if b == ';' {
+        if token_count == 0u64 { return .Err("only SELECT, WITH, or VALUES statements are permitted") }
+        if seen_semi { return .Err("multiple semicolons not allowed") }
+        seen_semi = true
+        return .Ok(i + 1u64)
+    }
+    if seen_semi { return .Err("multi-statement SQL is blocked") }
+    if token_count == 0u64 { return .Err("only SELECT, WITH, or VALUES statements are permitted") }
+    .Ok(i + 1u64)
 }
 
 priv fn step_sql_token(
@@ -168,7 +234,6 @@ priv fn step_sql_token(
 ) -> Result<u64, str> {
     let n = bs.len
     let b = bs[i]
-    if b == 0u8 { return .Err("NUL byte in SQL") }
     if b == '-' && i + 1u64 < n && bs[i + 1u64] == '-' {
         return .Ok(skip_line_comment(bs, i))
     }
@@ -176,38 +241,31 @@ priv fn step_sql_token(
         let .Some(next) = skip_block_comment(bs, i) else { return .Err("unterminated block comment") }
         return .Ok(next)
     }
-    if b == '\'' {
-        let .Some(next) = skip_single_quoted(bs, i) else { return .Err("unterminated string literal") }
-        return .Ok(next)
-    }
     if b == '"' || b == '`' || b == '[' {
         let .Some((next, buf, blen, ov)) = scan_quoted_ident_buf(bs, i) else {
             return .Err("unterminated quoted identifier")
         }
-        let _ = check_word_token(buf, blen, ov, token_count, seen_semi)?
+        let _ = check_word_token(buf, blen, ov, true, token_count, seen_semi)?
         token_count += 1u64
         return .Ok(next)
     }
-    if is_ident_char(b) {
+    if is_sql_ident_char(b) {
         let (next, buf, blen, ov) = scan_bare_word_buf(bs, i)
-        let _ = check_word_token(buf, blen, ov, token_count, seen_semi)?
+        let _ = check_word_token(buf, blen, ov, false, token_count, seen_semi)?
         token_count += 1u64
         return .Ok(next)
     }
-    if b == ';' {
-        if token_count == 0u64 { return .Err("only SELECT, WITH, or VALUES statements are permitted") }
-        if seen_semi { return .Err("multiple semicolons not allowed") }
-        seen_semi = true
-    }
-    .Ok(i + 1u64)
+    step_nonword_token(bs, i, mut token_count, mut seen_semi)
 }
 
 /// Validates that `sql` is a single, read-only query (`SELECT`, `WITH`, or `VALUES`),
-/// blocking `pragma_*` TVFs, `load_extension`, `attach`, multi-statement `;`, and all write DML/DDL.
+/// blocking `pragma_*` TVFs, system catalog/TVF abuse, `load_extension`, `attach`,
+/// NUL/control bytes, multi-statement `;`, and all write DML/DDL.
 pub fn validate_readonly_sql(sql: str) -> Result<bool, str> {
     let bs: [u8] = sql
     let n = bs.len
     if n == 0u64 { return .Err("empty SQL statement") }
+    if std.bytes.rfind_byte(bs, 0u8).is_some() { return .Err("NUL byte in SQL") }
     let i: u64 = 0u64
     let token_count: u64 = 0u64
     let seen_semi = false

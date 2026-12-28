@@ -1,6 +1,7 @@
 namespace bloodkit.vault
 
 const REDACTED_MARKER: str = "[REDACTED]"
+const MAX_PEM_SCAN_BYTES: u64 = 16_384u64
 
 @inline
 priv fn is_ascii_digit(b: u8) -> bool {
@@ -8,27 +9,38 @@ priv fn is_ascii_digit(b: u8) -> bool {
 }
 
 @inline
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+@inline
 priv fn is_token_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '_' || b == '-' || b == '.' || b == '+' || b == '/' || b == '='
+    is_ascii_alnum(b) || b == '_' || b == '-' || b == '.' || b == '+' || b == '/' || b == '='
+}
+
+@inline
+priv fn is_key_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-'
+}
+
+@inline
+priv fn is_b64url_char(b: u8) -> bool {
+    is_ascii_alnum(b) || b == '_' || b == '-' || b == '='
 }
 
 @inline
 priv fn is_email_local_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
+    is_ascii_alnum(b) || b == '.' || b == '_' || b == '%' || b == '+' || b == '-'
 }
 
 @inline
 priv fn is_domain_char(b: u8) -> bool {
-    (b >= 'a' && b <= 'z')
-        || (b >= 'A' && b <= 'Z')
-        || (b >= '0' && b <= '9')
-        || b == '-' || b == '.'
+    is_ascii_alnum(b) || b == '-' || b == '.'
 }
 
 @inline
@@ -64,59 +76,262 @@ priv fn starts_with_exact(bs: [u8], pos: u64, needle: str) -> bool {
 priv fn is_boundary_before(bs: [u8], pos: u64) -> bool {
     if pos == 0u64 { return true }
     let prev = bs[pos - 1u64]
-    !((prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') || (prev >= '0' && prev <= '9') || prev == '_')
+    !(is_ascii_alnum(prev) || prev == '_')
 }
 
-priv fn match_bearer_end(bs: [u8], pos: u64) -> u64 {
-    if !is_boundary_before(bs, pos) { return pos }
-    if !starts_with_ci(bs, pos, "bearer ") { return pos }
+@inline
+priv fn is_token_boundary_before(bs: [u8], pos: u64, allow_underscore: bool) -> bool {
+    if pos == 0u64 { return true }
+    let prev = bs[pos - 1u64]
+    if allow_underscore { !is_ascii_alnum(prev) } else { !(is_ascii_alnum(prev) || prev == '_') }
+}
+
+@inline
+priv fn is_header_boundary_before(bs: [u8], pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    let prev = bs[pos - 1u64]
+    !(is_ascii_alnum(prev) || prev == '_' || prev == '-')
+}
+
+@inline
+priv fn is_param_val_stop(b: u8) -> bool {
+    b <= 32u8 || b == 127u8 || b == '"' || b == '\'' || b == ',' || b == ';'
+        || b == '&' || b == '#' || b == '}' || b == ']' || b == ')' || b == '<' || b == '>' || b == '\\'
+}
+
+priv fn match_header_name_len(bs: [u8], pos: u64) -> (u64, bool) {
+    let b0 = to_lower_byte(bs[pos])
+    if b0 == 'x' {
+        if !is_header_boundary_before(bs, pos) { return (0u64, false) }
+        if starts_with_ci(bs, pos, "x-goog-api-key") { return (14u64, false) }
+        if starts_with_ci(bs, pos, "xi-api-key") { return (10u64, false) }
+        if starts_with_ci(bs, pos, "x-api-key") { return (9u64, false) }
+        return (0u64, false)
+    }
+    if b0 == 'a' {
+        if !is_header_boundary_before(bs, pos) { return (0u64, false) }
+        if starts_with_ci(bs, pos, "api-key") || starts_with_ci(bs, pos, "api_key") { return (7u64, false) }
+        if starts_with_ci(bs, pos, "apikey") { return (6u64, false) }
+        return (0u64, false)
+    }
+    if b0 == 'k' && pos > 0u64 && (bs[pos - 1u64] == '?' || bs[pos - 1u64] == '&') {
+        if starts_with_ci(bs, pos, "key=") { return (3u64, true) }
+    }
+    (0u64, false)
+}
+
+priv fn match_header_or_query_secret(bs: [u8], pos: u64) -> (u64, u64, str) {
+    let (nlen, eq_only) = match_header_name_len(bs, pos)
+    if nlen == 0u64 { return (pos, pos, "") }
     let n = bs.len
-    let i = pos + 7u64
-    while i < n && bs[i] == ' ' {
+    let i = pos + nlen
+    if !eq_only && i < n && (bs[i] == '"' || bs[i] == '\'') {
+        i += 1u64
+    }
+    while !eq_only && i < n && (bs[i] == ' ' || bs[i] == '\t') {
+        i += 1u64
+    }
+    if i >= n { return (pos, pos, "") }
+    let sep = bs[i]
+    if eq_only {
+        if sep != '=' { return (pos, pos, "") }
+    } else if sep != ':' && sep != '=' {
+        return (pos, pos, "")
+    }
+    i += 1u64
+    while i < n && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+    if i < n && (bs[i] == '"' || bs[i] == '\'') { i += 1u64 }
+    if starts_with_ci(bs, i, "[redacted]") { return (pos, pos, "") }
+    let val_start = i
+    while i < n && !is_param_val_stop(bs[i]) { i += 1u64 }
+    if i - val_start >= 4u64 { (val_start, i, REDACTED_MARKER) } else { (pos, pos, "") }
+}
+
+priv fn match_auth_header(bs: [u8], pos: u64) -> (u64, str) {
+    if !is_boundary_before(bs, pos) { return (pos, "") }
+    let (prefix_len, repl) = if starts_with_ci(bs, pos, "bearer ") || starts_with_ci(bs, pos, "bearer\t") {
+        (7u64, "Bearer [REDACTED]")
+    } else if starts_with_ci(bs, pos, "basic ") || starts_with_ci(bs, pos, "basic\t") {
+        (6u64, "Basic [REDACTED]")
+    } else {
+        return (pos, "")
+    }
+    let n = bs.len
+    let i = pos + prefix_len
+    while i < n && (bs[i] == ' ' || bs[i] == '\t') {
         i += 1u64
     }
     let tok_start = i
     while i < n && is_token_char(bs[i]) {
         i += 1u64
     }
-    if i - tok_start >= 6u64 { i } else { pos }
+    if i - tok_start >= 6u64 { (i, repl) } else { (pos, "") }
 }
 
-priv fn scan_prefixed_token(bs: [u8], pos: u64, plen: u64) -> u64 {
+priv fn scan_prefixed_token(bs: [u8], pos: u64, plen: u64, min_tail: u64) -> u64 {
     let n = bs.len
     let end = pos + plen
-    while end < n && is_token_char(bs[end]) {
+    while end < n && is_key_char(bs[end]) {
         end += 1u64
     }
-    if end - (pos + plen) >= 6u64 { end } else { pos }
+    if end - (pos + plen) >= min_tail { end } else { pos }
+}
+
+priv fn key_prefix_rule_s(bs: [u8], pos: u64) -> (u64, u64, bool) {
+    if starts_with_exact(bs, pos, "sk-svcacct-") { (11u64, 6u64, true) }
+    else if starts_with_exact(bs, pos, "sk-admin-") { (9u64, 6u64, true) }
+    else if starts_with_exact(bs, pos, "sk-proj-") { (8u64, 6u64, true) }
+    else if starts_with_exact(bs, pos, "sk-ant-") { (7u64, 6u64, true) }
+    else if starts_with_exact(bs, pos, "sk-or-") { (6u64, 6u64, true) }
+    else if starts_with_exact(bs, pos, "sk_live_") || starts_with_exact(bs, pos, "sk_test_") { (8u64, 6u64, true) }
+    else if starts_with_exact(bs, pos, "sk_") { (3u64, 6u64, false) }
+    else if starts_with_exact(bs, pos, "sk-") { (3u64, 6u64, true) }
+    else { (0u64, 0u64, false) }
+}
+
+priv fn key_prefix_rule_g(bs: [u8], pos: u64) -> (u64, u64, bool) {
+    if starts_with_exact(bs, pos, "github_pat_") { (11u64, 6u64, true) }
+    else if starts_with_exact(bs, pos, "glpat-") { (6u64, 6u64, true) }
+    else if starts_with_exact(bs, pos, "ghp_")
+        || starts_with_exact(bs, pos, "gho_")
+        || starts_with_exact(bs, pos, "ghu_")
+        || starts_with_exact(bs, pos, "ghs_")
+        || starts_with_exact(bs, pos, "ghr_") { (4u64, 6u64, true) }
+    else { (0u64, 0u64, false) }
+}
+
+priv fn key_prefix_rule_x(bs: [u8], pos: u64) -> (u64, u64, bool) {
+    if starts_with_exact(bs, pos, "xoxb-")
+        || starts_with_exact(bs, pos, "xoxp-")
+        || starts_with_exact(bs, pos, "xoxa-")
+        || starts_with_exact(bs, pos, "xoxr-")
+        || starts_with_exact(bs, pos, "xoxs-")
+        || starts_with_exact(bs, pos, "xoxe-")
+        || starts_with_exact(bs, pos, "xapp-") { (5u64, 6u64, true) }
+    else { (0u64, 0u64, false) }
+}
+
+priv fn key_prefix_rule_other(bs: [u8], pos: u64, b0: u8) -> (u64, u64, bool) {
+    match b0 {
+        'p' => {
+            if starts_with_exact(bs, pos, "pk_live_") || starts_with_exact(bs, pos, "pk_test_") { (8u64, 6u64, true) }
+            else if starts_with_exact(bs, pos, "pk_") { (3u64, 6u64, false) }
+            else { (0u64, 0u64, false) }
+        }
+        'r' => {
+            if starts_with_exact(bs, pos, "rk_live_") || starts_with_exact(bs, pos, "rk_test_") { (8u64, 6u64, true) }
+            else if starts_with_exact(bs, pos, "rk_") { (3u64, 6u64, false) }
+            else { (0u64, 0u64, false) }
+        }
+        'A' => {
+            if starts_with_exact(bs, pos, "AIza")
+                || starts_with_exact(bs, pos, "AKIA")
+                || starts_with_exact(bs, pos, "ASIA") { (4u64, 6u64, true) }
+            else { (0u64, 0u64, false) }
+        }
+        'w' => if starts_with_exact(bs, pos, "whsec_") { (6u64, 6u64, true) } else { (0u64, 0u64, false) }
+        _ => (0u64, 0u64, false)
+    }
 }
 
 priv fn match_prefixed_key_end(bs: [u8], pos: u64, b0: u8) -> u64 {
-    if !is_boundary_before(bs, pos) { return pos }
-    let plen: u64 = match b0 {
-        's' => {
-            if starts_with_exact(bs, pos, "sk-proj-") { 8u64 }
-            else if starts_with_exact(bs, pos, "sk-ant-") { 7u64 }
-            else if starts_with_exact(bs, pos, "sk_") { 3u64 }
-            else { 0u64 }
-        }
-        'p' => if starts_with_exact(bs, pos, "pk_") { 3u64 } else { 0u64 }
-        'g' => {
-            if starts_with_exact(bs, pos, "ghp_") { 4u64 }
-            else if starts_with_exact(bs, pos, "glpat-") { 6u64 }
-            else { 0u64 }
-        }
-        'x' => if starts_with_exact(bs, pos, "xoxb-") { 5u64 } else { 0u64 }
-        'A' => {
-            if starts_with_exact(bs, pos, "AIza") || starts_with_exact(bs, pos, "AKIA") { 4u64 }
-            else { 0u64 }
-        }
-        'w' => if starts_with_exact(bs, pos, "whsec_") { 6u64 } else { 0u64 }
-        'r' => if starts_with_exact(bs, pos, "rk_") { 3u64 } else { 0u64 }
-        _ => 0u64
+    let (plen, min_tail, allow_us) = match b0 {
+        's' => key_prefix_rule_s(bs, pos)
+        'g' => key_prefix_rule_g(bs, pos)
+        'x' => key_prefix_rule_x(bs, pos)
+        _ => key_prefix_rule_other(bs, pos, b0)
     }
-    if plen == 0u64 { return pos }
-    scan_prefixed_token(bs, pos, plen)
+    if plen == 0u64 || !is_token_boundary_before(bs, pos, allow_us) { return pos }
+    scan_prefixed_token(bs, pos, plen, min_tail)
+}
+
+priv fn match_jwt_end(bs: [u8], pos: u64) -> u64 {
+    if !is_boundary_before(bs, pos) { return pos }
+    if !starts_with_exact(bs, pos, "eyJ") { return pos }
+    let n = bs.len
+    let i = pos + 3u64
+    while i < n && is_b64url_char(bs[i]) { i += 1u64 }
+    if i - pos < 10u64 || i >= n || bs[i] != '.' { return pos }
+    let s2 = i + 1u64
+    i = s2
+    while i < n && is_b64url_char(bs[i]) { i += 1u64 }
+    if i - s2 < 6u64 || i >= n || bs[i] != '.' { return pos }
+    let s3 = i + 1u64
+    i = s3
+    while i < n && is_b64url_char(bs[i]) { i += 1u64 }
+    i
+}
+
+priv fn find_pem_header_end(bs: [u8], start: u64) -> Option<u64> {
+    let limit = std.num.min(bs.len, start + 80u64)
+    let i = start
+    let saw_priv = false
+    while i + 5u64 <= limit {
+        if starts_with_exact(bs, i, "PRIVATE KEY") {
+            saw_priv = true
+            i += 11u64
+            continue
+        }
+        if starts_with_exact(bs, i, "-----") {
+            return if saw_priv { .Some(i + 5u64) } else { .None }
+        }
+        if bs[i] == '\n' || bs[i] == '\r' || bs[i] == '"' { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_pem_body_fallback(bs: [u8], start: u64, limit: u64) -> u64 {
+    let i = start
+    while i < limit {
+        let b = bs[i]
+        if is_token_char(b) || b == '\n' || b == '\r' || b == ' ' || b == '\t' {
+            i += 1u64
+        } else if b == '\\' && i + 1u64 < limit && (bs[i + 1u64] == 'n' || bs[i + 1u64] == 'r') {
+            i += 2u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn match_pem_end(bs: [u8], pos: u64) -> u64 {
+    if !starts_with_exact(bs, pos, "-----BEGIN ") { return pos }
+    let .Some(body_start) = find_pem_header_end(bs, pos + 11u64) else { return pos }
+    let limit = std.num.min(bs.len, pos + MAX_PEM_SCAN_BYTES)
+    let i = body_start
+    while i + 9u64 <= limit {
+        if bs[i] == '-' && starts_with_exact(bs, i, "-----END ") {
+            let .Some(end_pos) = find_pem_header_end(bs, i + 9u64) else { break }
+            return end_pos
+        }
+        i += 1u64
+    }
+    scan_pem_body_fallback(bs, body_start, limit)
+}
+
+@inline
+priv fn is_url_userinfo_char(b: u8) -> bool {
+    b > 0x20u8 && b < 0x7fu8
+        && b != '/' && b != '?' && b != '#' && b != '@'
+        && b != '"' && b != '\'' && b != '<' && b != '>' && b != '\\'
+}
+
+priv fn match_url_cred_end(bs: [u8], pos: u64) -> u64 {
+    if pos == 0u64 || pos + 4u64 >= bs.len { return pos }
+    if bs[pos] != ':' || bs[pos + 1u64] != '/' || bs[pos + 2u64] != '/' { return pos }
+    let prev = bs[pos - 1u64]
+    if !(is_ascii_alnum(prev) || prev == '+' || prev == '-' || prev == '.') { return pos }
+    let n = bs.len
+    let i = pos + 3u64
+    while i < n && is_url_userinfo_char(bs[i]) {
+        i += 1u64
+    }
+    if i == pos + 3u64 || i + 1u64 >= n || bs[i] != '@' { return pos }
+    let h = bs[i + 1u64]
+    if !(is_ascii_alnum(h) || h == '[' || h == '-' || h == '_') { return pos }
+    i + 1u64
 }
 
 priv fn match_email_end(bs: [u8], pos: u64) -> u64 {
@@ -131,18 +346,24 @@ priv fn match_email_end(bs: [u8], pos: u64) -> u64 {
     if i == pos || i >= n || bs[i] != '@' { return pos }
     let dom_start = i + 1u64
     let j = dom_start
-    let has_dot = false
-    let last_dot: u64 = 0u64
     while j < n && is_domain_char(bs[j]) {
-        if bs[j] == '.' {
-            has_dot = true
-            last_dot = j
-        }
         j += 1u64
     }
-    if !has_dot || last_dot <= dom_start || j - last_dot < 3u64 {
-        return pos
+    while j > dom_start && (bs[j - 1u64] == '.' || bs[j - 1u64] == '-') {
+        j -= 1u64
     }
+    let k = dom_start
+    let has_dot = false
+    let last_dot: u64 = 0u64
+    while k < j {
+        if bs[k] == '.' {
+            if k == dom_start || bs[k - 1u64] == '.' { return pos }
+            has_dot = true
+            last_dot = k
+        }
+        k += 1u64
+    }
+    if !has_dot || j - last_dot < 3u64 { return pos }
     j
 }
 
@@ -174,59 +395,87 @@ priv fn match_card_end(bs: [u8], pos: u64) -> u64 {
     if pos > 0u64 && is_ascii_digit(bs[pos - 1u64]) { return pos }
     let digits: [u8; 20] = [0u8; 20]
     let dlen: u64 = 0u64
+    let sep: u8 = 0u8
     let i = pos
-    let last_digit_end = pos
+    let best_end: u64 = pos
     while i < n && dlen < 20u64 {
         let b = bs[i]
         if is_ascii_digit(b) {
             digits[dlen] = b - '0'
             dlen += 1u64
-            last_digit_end = i + 1u64
             i += 1u64
+            let at_boundary = i >= n || !is_ascii_digit(bs[i])
+            if at_boundary && dlen >= 13u64 && dlen <= 19u64 && luhn_valid_arr(digits, dlen) {
+                best_end = i
+            }
         } else if (b == ' ' || b == '-') && i + 1u64 < n && is_ascii_digit(bs[i + 1u64]) {
+            if sep == 0u8 { sep = b }
+            if b != sep { break }
             i += 1u64
         } else {
             break
         }
     }
-    if dlen < 13u64 || dlen > 19u64 { return pos }
-    if last_digit_end < n && is_ascii_digit(bs[last_digit_end]) { return pos }
-    if !luhn_valid_arr(digits, dlen) { return pos }
-    last_digit_end
+    best_end
 }
 
-priv fn match_secret_at(bs: [u8], pos: u64, has_at: bool) -> (u64, str) {
-    let b = bs[pos]
+priv fn match_token_or_card_at(bs: [u8], pos: u64, b: u8) -> (u64, u64, str) {
     if b == 'B' || b == 'b' {
-        let b_end = match_bearer_end(bs, pos)
-        if b_end > pos { return (b_end, "Bearer [REDACTED]") }
+        let (a_end, a_repl) = match_auth_header(bs, pos)
+        if a_end > pos { return (pos, a_end, a_repl) }
+    } else if b == 'e' {
+        let j_end = match_jwt_end(bs, pos)
+        if j_end > pos { return (pos, j_end, REDACTED_MARKER) }
     } else if b == 's' || b == 'p' || b == 'g' || b == 'x' || b == 'A' || b == 'w' || b == 'r' {
         let k_end = match_prefixed_key_end(bs, pos, b)
-        if k_end > pos { return (k_end, REDACTED_MARKER) }
+        if k_end > pos { return (pos, k_end, REDACTED_MARKER) }
     } else if b >= '3' && b <= '6' {
         let c_end = match_card_end(bs, pos)
-        if c_end > pos { return (c_end, REDACTED_MARKER) }
+        if c_end > pos { return (pos, c_end, REDACTED_MARKER) }
+    }
+    (pos, pos, "")
+}
+
+priv fn match_secret_at(bs: [u8], pos: u64, has_at: bool) -> (u64, u64, str) {
+    let b = bs[pos]
+    if b == 'x' || b == 'X' || b == 'a' || b == 'A' || b == 'k' || b == 'K' {
+        let (hs, he, hrepl) = match_header_or_query_secret(bs, pos)
+        if he > hs { return (hs, he, hrepl) }
+    }
+    if b == '-' {
+        let p_end = match_pem_end(bs, pos)
+        if p_end > pos { return (pos, p_end, REDACTED_MARKER) }
+    } else if b == ':' && has_at {
+        let u_end = match_url_cred_end(bs, pos)
+        if u_end > pos { return (pos, u_end, "://[REDACTED]@") }
+    } else {
+        let (ts, te, trepl) = match_token_or_card_at(bs, pos, b)
+        if te > ts { return (ts, te, trepl) }
     }
     if has_at {
         let e_end = match_email_end(bs, pos)
-        if e_end > pos { return (e_end, REDACTED_MARKER) }
+        if e_end > pos { return (pos, e_end, REDACTED_MARKER) }
     }
-    (pos, "")
+    (pos, pos, "")
 }
 
-/// Scrubs Bearer tokens, API keys (`sk_`/`pk_`/`ghp_`/`xoxb-`/`glpat-`/`AIza`),
-/// email addresses, and Luhn-valid payment card numbers while preserving 13-digit epoch ms timestamps.
+/// Scrubs Bearer/Basic auth headers, API key headers/query params (`x-api-key`, `x-goog-api-key`,
+/// `api-key`, `key=`, `api_key=`, `apikey=`), prefixed API keys (OpenAI/OpenRouter/Anthropic/
+/// Stripe/GitHub/GitLab/Slack/AWS/Google), JWTs, PEM private keys, URL credentials, emails,
+/// and Luhn-valid payment cards while preserving 13-digit epoch ms timestamps.
 pub fn redact_secrets(text: str) -> str {
     let bs: [u8] = text
     let n = bs.len
     if n < 5u64 { return text.clone() }
     let has_at = std.bytes.rfind_byte(bs, '@').is_some()
     let i: u64 = 0u64
+    let first_start: u64 = 0u64
     let first_end: u64 = 0u64
     let first_repl = ""
     while i < n {
-        let (end, repl) = match_secret_at(bs, i, has_at)
-        if end > i {
+        let (start, end, repl) = match_secret_at(bs, i, has_at)
+        if end > start {
+            first_start = start
             first_end = end
             first_repl = repl
             break
@@ -237,14 +486,14 @@ pub fn redact_secrets(text: str) -> str {
         return text.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n)
-    if i > 0u64 { out.push_bytes(bs[0u64..i]) }
+    if first_start > 0u64 { out.push_bytes(bs[0u64..first_start]) }
     out.push_str(first_repl)
     i = first_end
     let copy_from = i
     while i < n {
-        let (end, repl) = match_secret_at(bs, i, has_at)
-        if end > i {
-            if i > copy_from { out.push_bytes(bs[copy_from..i]) }
+        let (start, end, repl) = match_secret_at(bs, i, has_at)
+        if end > start {
+            if start > copy_from { out.push_bytes(bs[copy_from..start]) }
             out.push_str(repl)
             i = end
             copy_from = i

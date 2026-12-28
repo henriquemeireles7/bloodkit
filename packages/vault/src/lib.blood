@@ -1,7 +1,8 @@
 namespace bloodkit.vault
 
-pub const DEFAULT_KDF_ITERATIONS: u32 = 10_000u32
+pub const DEFAULT_KDF_ITERATIONS: u32 = 100_000u32
 pub const MIN_KDF_ITERATIONS: u32 = 1_000u32
+pub const MAX_KDF_ITERATIONS: u32 = 2_000_000u32
 pub const VAULT_FILE_MODE: u32 = 0x180u32
 
 const ENVELOPE_MAGIC_0: u8 = 'B'
@@ -11,6 +12,7 @@ const ENVELOPE_MAGIC_3: u8 = '1'
 const HEADER_LEN: u64 = 40u64
 const TAG_LEN: u64 = 32u64
 const MIN_SEALED_LEN: u64 = 72u64
+const MAX_VAULT_FILE_BYTES: u64 = 67_108_864u64
 const VAULT_AAD: str = "bloodkit.vault.store.v1"
 
 @derive(Eq, Show)
@@ -55,6 +57,9 @@ pub fn derive_keys(passphrase: str, salt: [u8], iterations: u32) -> DerivedKeys 
     }
     if iterations < MIN_KDF_ITERATIONS {
         fail make_err("weak_kdf", "vault KDF iterations below minimum")
+    }
+    if iterations > MAX_KDF_ITERATIONS {
+        fail make_err("excessive_kdf", "vault KDF iterations above maximum")
     }
     let pw: [u8] = passphrase
     let raw = try std.crypto.pbkdf2_hmac_sha256(pw, salt, iterations, 64u64)
@@ -111,6 +116,11 @@ priv fn ctr_sha256_xor_into(enc_key: [u8; 32], nonce: [u8], input: [u8], mut dst
             dst[dst_off + pos + j] = input[pos + j] ^ ks[j]
             j += 1u64
         }
+    }
+    let z: u64 = 0u64
+    while z < 52u64 {
+        block_in[z] = 0u8
+        z += 1u64
     }
 }
 
@@ -243,7 +253,25 @@ pub fn open_text(passphrase: str, encoded: str, aad: str) -> str fails { VaultEr
     s
 }
 
-/// Rejects empty paths, NUL bytes, `..` traversal segments, and existing symlinks.
+priv fn check_ancestor_symlinks(path: str) needs { std.sys.Fs } fails { VaultError } {
+    let bs: [u8] = path
+    let n = bs.len
+    let i: u64 = 1u64
+    while i < n {
+        if bs[i] == '/' {
+            let prefix = path[0u64..i].clone()
+            if prefix != "/tmp" && prefix != "/var" && prefix != "/etc" {
+                let pst = try std.sys.Fs.lstat(prefix)
+                if pst is .Ok(pmeta) && pmeta.kind is .Symlink {
+                    fail make_err("symlink_rejected", "vault path ancestor must not be a symlink")
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Rejects empty paths, NUL bytes, `..` traversal segments, and existing or ancestor symlinks.
 pub fn validate_vault_path(path: str) needs { std.sys.Fs } fails { VaultError } {
     if path.trim().is_empty() {
         fail make_err("invalid_path", "vault path must not be empty")
@@ -265,10 +293,14 @@ pub fn validate_vault_path(path: str) needs { std.sys.Fs } fails { VaultError } 
         }
         i += 1u64
     }
+    check_ancestor_symlinks(path)?
     let st = try std.sys.Fs.lstat(path)
     if st is .Ok(meta) {
         if meta.kind is .Symlink {
             fail make_err("symlink_rejected", "vault path must not be a symlink")
+        }
+        if !(meta.kind is .File) {
+            fail make_err("invalid_path", "vault path must be a regular file")
         }
     }
 }
@@ -317,6 +349,9 @@ priv fn decode_entries(data: [u8]) -> Map<str, str> fails { VaultError } {
         fail make_err("corrupt_payload", "vault payload missing entry count")
     }
     let count = std.bytes.load_u32_be(data, 0u64).to_u64()
+    if count > (data.len - 4u64) / 8u64 {
+        fail make_err("corrupt_payload", "vault entry count exceeds payload capacity")
+    }
     let pos: u64 = 4u64
     let out: Map<str, str> = Map.new()
     let i: u64 = 0u64
@@ -334,6 +369,7 @@ priv fn decode_entries(data: [u8]) -> Map<str, str> fails { VaultError } {
         let vr = try std.text.from_utf8_slice(data[pos..pos + vlen])
         let .Ok(v) = vr else { fail make_err("corrupt_payload", "invalid value utf8") }
         pos += vlen
+        if out.lookup(k).is_some() { fail make_err("corrupt_payload", "duplicate vault key") }
         out.insert(move k, move v)
         i += 1u64
     }
@@ -401,14 +437,29 @@ pub fn open_vault_with_iterations(
     if iterations < MIN_KDF_ITERATIONS {
         fail make_err("weak_kdf", "vault KDF iterations below minimum")
     }
-    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if !exists {
-        return VaultStore {
-            path: path.clone(),
-            passphrase: passphrase.clone(),
-            iterations: iterations,
-            entries: Map.new(),
+    if iterations > MAX_KDF_ITERATIONS {
+        fail make_err("excessive_kdf", "vault KDF iterations above maximum")
+    }
+    let st_res = try std.sys.Fs.lstat(path)
+    let meta = match st_res {
+        .Ok(m) => m
+        .Err(_) => {
+            return VaultStore {
+                path: path.clone(),
+                passphrase: passphrase.clone(),
+                iterations: iterations,
+                entries: Map.new(),
+            }
         }
+    }
+    if meta.kind is .Symlink {
+        fail make_err("symlink_rejected", "vault path must not be a symlink")
+    }
+    if !(meta.kind is .File) {
+        fail make_err("invalid_path", "vault path must be a regular file")
+    }
+    if meta.len > MAX_VAULT_FILE_BYTES {
+        fail make_err("file_too_large", "vault file exceeds maximum size")
     }
     let rd = try std.sys.Fs.read(path)
     let .Ok(sealed) = rd else {
@@ -431,8 +482,16 @@ pub fn put_secret(
     value: str,
 ) needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     validate_label(label)?
+    let prev = store.entries.lookup(label)
     store.entries.insert(label.clone(), value.clone())
-    persist_store(store)?
+    let res = try persist_store(store)
+    if res is .Err(e) {
+        match prev {
+            .Some(old_val) => { store.entries.insert(label.clone(), old_val) }
+            .None => { let _ = store.entries.remove(label) }
+        }
+        fail e
+    }
 }
 
 pub fn get_secret(store: VaultStore, label: str) -> Option<str> {
@@ -454,8 +513,12 @@ pub fn delete_secret(
     label: str,
 ) -> bool needs { std.sys.Fs, std.sys.Random } fails { VaultError } {
     let removed = store.entries.remove(label)
-    if removed is .Some(_) {
-        persist_store(store)?
+    if removed is .Some(old_val) {
+        let res = try persist_store(store)
+        if res is .Err(e) {
+            store.entries.insert(label.clone(), old_val)
+            fail e
+        }
         return true
     }
     false

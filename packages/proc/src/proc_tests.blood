@@ -98,3 +98,173 @@ test "live subprocess: allowlisted echo/true, bounded output cap, blocked shell,
         assert read_pid_rss_kb(std.sys.Process.pid()) > 0u64
     }
 }
+
+test "red-team proc: validate_command blocks wrappers, case variants, path spoofing, padding, backslashes, and control chars" {
+    let pol = ProcPolicy {
+        allowed_bins: [
+            "echo", "SH", "/BIN/BASH", "./bash", "/usr/bin/python3", "python3.12",
+            "perl", "awk", "gawk", "xargs", "find", "ruby", "node",
+            "powershell.exe", "C:\\Windows\\cmd.exe", "foo\\sh",
+            "zsh", "dash", "fish", "ksh", "csh", "tcsh", "exec", "eval",
+            "busybox", "script", "timeout", "stdbuf", "nice", "ionice",
+            "/usr/bin/timeout", "./nice", "STDBUF", "IONICE", "SCRIPT", "BUSYBOX",
+        ],
+        allowed_subcommands: [],
+        allow_leading_dash_args: false,
+    }
+    // Unconditionally blocked shells/interpreters/wrappers across case, paths, and backslashes
+    assert is_blocked_shell_bin("foo\\sh")
+    assert is_blocked_shell_bin("C:\\Windows\\System32\\cmd.exe")
+    assert is_blocked_shell_bin("PYTHON3.11")
+    assert is_blocked_shell_bin("AWK")
+    assert is_blocked_shell_bin("FIND")
+    assert validate_command(pol, "SH", ["hi"]) is .Err(_)
+    assert validate_command(pol, "/BIN/BASH", ["hi"]) is .Err(_)
+    assert validate_command(pol, "./bash", ["hi"]) is .Err(_)
+    assert validate_command(pol, "/usr/bin/python3", ["hi"]) is .Err(_)
+    assert validate_command(pol, "python3.12", ["hi"]) is .Err(_)
+    assert validate_command(pol, "perl", ["hi"]) is .Err(_)
+    assert validate_command(pol, "awk", ["hi"]) is .Err(_)
+    assert validate_command(pol, "gawk", ["hi"]) is .Err(_)
+    assert validate_command(pol, "xargs", ["hi"]) is .Err(_)
+    assert validate_command(pol, "find", ["hi"]) is .Err(_)
+    assert validate_command(pol, "ruby", ["hi"]) is .Err(_)
+    assert validate_command(pol, "node", ["hi"]) is .Err(_)
+    assert validate_command(pol, "powershell.exe", ["hi"]) is .Err(_)
+    assert validate_command(pol, "C:\\Windows\\cmd.exe", ["hi"]) is .Err(_)
+    assert validate_command(pol, "foo\\sh", ["hi"]) is .Err(_)
+    assert validate_command(pol, "zsh", ["hi"]) is .Err(_)
+    assert validate_command(pol, "dash", ["hi"]) is .Err(_)
+    assert validate_command(pol, "fish", ["hi"]) is .Err(_)
+    assert validate_command(pol, "ksh", ["hi"]) is .Err(_)
+    assert validate_command(pol, "csh", ["hi"]) is .Err(_)
+    assert validate_command(pol, "tcsh", ["hi"]) is .Err(_)
+    assert validate_command(pol, "exec", ["hi"]) is .Err(_)
+    assert validate_command(pol, "eval", ["hi"]) is .Err(_)
+    assert validate_command(pol, "busybox", ["hi"]) is .Err(_)
+    assert validate_command(pol, "script", ["hi"]) is .Err(_)
+    assert validate_command(pol, "timeout", ["hi"]) is .Err(_)
+    assert validate_command(pol, "stdbuf", ["hi"]) is .Err(_)
+    assert validate_command(pol, "nice", ["hi"]) is .Err(_)
+    assert validate_command(pol, "ionice", ["hi"]) is .Err(_)
+    assert validate_command(pol, "/usr/bin/timeout", ["hi"]) is .Err(_)
+    assert validate_command(pol, "./nice", ["hi"]) is .Err(_)
+    assert validate_command(pol, "STDBUF", ["hi"]) is .Err(_)
+    assert validate_command(pol, "IONICE", ["hi"]) is .Err(_)
+    assert validate_command(pol, "SCRIPT", ["hi"]) is .Err(_)
+    assert validate_command(pol, "BUSYBOX", ["hi"]) is .Err(_)
+
+    // Path spoofing: bare "echo" in allowed_bins must NOT authorize arbitrary paths to an "echo" binary
+    assert validate_command(pol, "/tmp/evil/echo", ["hi"]) is .Err(_)
+    assert validate_command(pol, "./echo", ["hi"]) is .Err(_)
+    assert validate_command(pol, "echo/", ["hi"]) is .Err(_)
+
+    // Whitespace, NUL, and control-char padded executables must be rejected (not silently trimmed)
+    assert validate_command(pol, "", ["hi"]) is .Err(_)
+    assert validate_command(pol, "   ", ["hi"]) is .Err(_)
+    assert validate_command(pol, " echo", ["hi"]) is .Err(_)
+    assert validate_command(pol, "echo ", ["hi"]) is .Err(_)
+    assert validate_command(pol, "\techo", ["hi"]) is .Err(_)
+    assert validate_command(pol, "echo\n", ["hi"]) is .Err(_)
+    assert validate_command(pol, "\x00echo", ["hi"]) is .Err(_)
+    assert validate_command(pol, "echo\x00", ["hi"]) is .Err(_)
+    assert validate_command(pol, "echo\x1b", ["hi"]) is .Err(_)
+
+    // Control chars in args and unsafe cwd rejected
+    assert validate_command(pol, "echo", ["ok\x1b[31m"]) is .Err(_)
+    assert validate_command(pol, "echo", ["ok\x00x"]) is .Err(_)
+    let bad_cwd_ws = ProcPolicy { allowed_bins: ["echo"], cwd: "   " }
+    let bad_cwd_trav = ProcPolicy { allowed_bins: ["echo"], cwd: "/tmp/../etc" }
+    let bad_cwd_nul = ProcPolicy { allowed_bins: ["echo"], cwd: "/tmp\x00" }
+    assert validate_command(bad_cwd_ws, "echo", ["hi"]) is .Err(_)
+    assert validate_command(bad_cwd_trav, "echo", ["hi"]) is .Err(_)
+    assert validate_command(bad_cwd_nul, "echo", ["hi"]) is .Err(_)
+
+    // Subcommand allowlist + flag smuggling rejected
+    let sub_pol = ProcPolicy { allowed_bins: ["git"], allowed_subcommands: ["status"] }
+    assert validate_command(sub_pol, "git", []) is .Err(_)
+    assert validate_command(sub_pol, "git", ["status", "--exec=id"]) is .Err(_)
+    assert validate_command(sub_pol, "git", ["--", "status"]) is .Err(_)
+}
+
+test "red-team proc: env scrubber blocks runtime/shell/git/TLS injection, exact secrets, and malformed keys/values" {
+    let hostile: Vec<(str, str)> = [
+        ("PATH", "/usr/bin:/bin"),
+        ("LANG", "C.UTF-8"),
+        ("LD_PRELOAD", "/tmp/evil.so"),
+        ("LD_LIBRARY_PATH", "/tmp/lib"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib"),
+        ("BASH_ENV", "/tmp/bash_env"),
+        ("ENV", "/tmp/sh_env"),
+        ("IFS", "/"),
+        ("PYTHONPATH", "/tmp/py"),
+        ("NODE_OPTIONS", "--require=/tmp/pwn.js"),
+        ("PERL5OPT", "-Mevil"),
+        ("RUBYOPT", "-revil"),
+        ("PROMPT_COMMAND", "id"),
+        ("prompt_command", "id"),
+        ("PYTHONSTARTUP", "/tmp/p.py"),
+        ("PYTHONHOME", "/tmp/py"),
+        ("PERL5LIB", "/tmp/pl"),
+        ("RUBYLIB", "/tmp/rb"),
+        ("NODE_PATH", "/tmp/nd"),
+        ("NODE_EXTRA_CA_CERTS", "/tmp/ca.pem"),
+        ("GIT_SSH_COMMAND", "sh -c id"),
+        ("git_exec_path", "/tmp/git"),
+        ("GIT_EXTERNAL_DIFF", "/tmp/diff"),
+        ("GIT_ASKPASS", "/tmp/ask"),
+        ("GIT_TEMPLATE_DIR", "/tmp/tpl"),
+        ("GIT_CONFIG_PARAMETERS", "'core.sshCommand=id'"),
+        ("GIT_PROXY_COMMAND", "/tmp/proxy"),
+        ("SSLKEYLOGFILE", "/tmp/keys.log"),
+        ("SSH_ASKPASS", "/tmp/ask"),
+        ("SUDO_ASKPASS", "/tmp/ask"),
+        ("SHELLOPTS", "xtrace"),
+        ("PS4", "$(id)"),
+        ("ZDOTDIR", "/tmp/z"),
+        ("GCONV_PATH", "/tmp/gconv"),
+        ("GLIBC_TUNABLES", "glibc.malloc.check=1"),
+        ("HOSTALIASES", "/tmp/hosts"),
+        ("JAVA_TOOL_OPTIONS", "-javaagent:/tmp/a.jar"),
+        ("_JAVA_OPTIONS", "-javaagent:/tmp/a.jar"),
+        ("JDK_JAVA_OPTIONS", "-javaagent:/tmp/a.jar"),
+        ("BASH_XTRACEFD", "3"),
+        ("SECRET", "v"),
+        ("TOKEN", "v"),
+        ("PASSWORD", "v"),
+        ("PASSWD", "v"),
+        ("APIKEY", "v"),
+        ("DATABASE_URL", "postgres://u:p@h/db"),
+        ("REDIS_URL", "redis://:p@h"),
+        // Malformed key smuggling via '=' / whitespace / NUL / control chars and NUL value
+        ("MY_SECRET=injected", "ignored"),
+        ("SAFE=1", "2"),
+        (" PATH", "/evil"),
+        ("SAFE\x00KEY", "1"),
+        ("SAFE\nKEY", "1"),
+        ("", "1"),
+        ("SAFE_NUL_VAL", "abc\x00def"),
+    ]
+    let kept = filter_env_pairs(hostile.view_of())
+    assert kept.len() == 2u64
+    assert kept[0u64] == "PATH=/usr/bin:/bin"
+    assert kept[1u64] == "LANG=C.UTF-8"
+}
+
+test "red-team proc: timeout overflow clamping, /proc u64 overflow saturation, empty prefix, and pid 0" {
+    provide { std.sys.Host } {
+        // Overflowing digit string saturates instead of panicking; empty prefix returns 0
+        assert parse_proc_status_kb("VmRSS:\t999999999999999999999999999999 kB\n", "VmRSS:") == 18_446_744_073_709_551_615u64
+        assert parse_proc_status_kb("VmRSS:\t1234 kB\n", "") == 0u64
+        assert read_pid_mem_info(0u32) is .Err(_)
+
+        // Extreme timeout_ms clamps safely without overflowing t_ms * 1_000_000
+        let pol = ProcPolicy { allowed_bins: ["true"], timeout_ms: 18_446_744_073_709_551_615u64 }
+        let res = run_sandboxed(pol, "true", [])
+        assert res.ok && res.exit_code == 0i32
+
+        // UTF-8 multi-byte truncation preserves valid char boundary
+        let (cut, truncated) = truncate_output_utf8("abécd", 3u64)
+        assert truncated && cut == "ab"
+    }
+}

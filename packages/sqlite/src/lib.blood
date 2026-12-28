@@ -71,7 +71,7 @@ pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
     if idx >= row.vals.len() { return 0i64 }
     match row.vals[idx] {
         .Int(n) => n
-        .Real(f) => f.to_i64()
+        .Real(f) => if std.f64.is_finite(f) { f.to_i64() } else { 0i64 }
         .Text(bs) => {
             let s = std.text.from_utf8_lossy(bs.view_of())
             try { std.num.parse_i64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0i64 }
@@ -178,6 +178,13 @@ pub fn open_memory_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, s
 /// Opens a file-backed (or `:memory:`) SQLite DB with random SipKey, WAL mode,
 /// synchronous=NORMAL, temp_store=MEMORY, foreign_keys=ON, busy_timeout=5000, and live UTC wall clock.
 pub fn open_wal_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if path.trim().is_empty() {
+        fail bsqlite.Error.Usage
+    }
+    let pb: [u8] = path
+    if std.bytes.rfind_byte(pb, 0u8).is_some() {
+        fail bsqlite.Error.Usage
+    }
     if path == ":memory:" {
         return open_memory_db()?
     }
@@ -199,7 +206,7 @@ pub fn open_wal_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Cl
 }
 
 pub fn busy_backoff_ms(attempt: i64) -> i64 {
-    if attempt < 6i64 { 1i64 << attempt } else { 50i64 }
+    if attempt <= 0i64 { 1i64 } else if attempt < 6i64 { 1i64 << attempt } else { 50i64 }
 }
 
 priv fn sleep_busy_backoff(mut stats: BusyStats, attempt: i64) needs { std.sys.Clock } {
@@ -217,7 +224,7 @@ pub fn open_wal_db_retry(
 ) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let limit = if max_tries <= 0i64 { DEFAULT_BUSY_MAX_TRIES } else { max_tries }
     let attempt = 0i64
-    while attempt < limit {
+    while attempt + 1i64 < limit {
         match move try open_wal_db(path) {
             .Ok(db) => return move db
             .Err(.Busy) => sleep_busy_backoff(mut stats, attempt)
@@ -232,42 +239,51 @@ pub fn open_wal_db_retry(
 // Fast user_version Migration Runner
 // ---------------------------------------------------------------------------
 
+const MAX_USER_VERSION: i64 = 2_147_483_647i64
+
 pub fn current_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
     let rs = db.query("PRAGMA user_version")?
     if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
 }
 
-priv fn latest_migration_version(migrations: [Migration]) -> i64 {
-    let max_v = 0i64
+priv fn validate_migrations(migrations: [Migration]) -> i64 fails { bsqlite.Error } {
+    let prev = 0i64
     for m in migrations {
-        if m.version > max_v { max_v = m.version }
+        if m.version <= 0i64 || m.version > MAX_USER_VERSION || m.version <= prev {
+            fail bsqlite.Error.Usage
+        }
+        prev = m.version
     }
-    max_v
+    prev
 }
 
 /// Applies pending monotonically-versioned migrations in a single transaction.
-/// Fast-paths in 1 read (`PRAGMA user_version`) with zero write locks when up to date.
+/// Fast-paths in 1 read (`PRAGMA user_version`) with zero write locks when up to date,
+/// and re-checks `user_version` inside `BEGIN IMMEDIATE` to prevent concurrent double-apply.
 pub fn apply_migrations(
     mut db: bsqlite.Database,
     migrations: [Migration],
 ) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
     if migrations.is_empty() { return 0u64 }
-    let latest = latest_migration_version(migrations)
+    let latest = validate_migrations(migrations)?
     let cur = current_user_version(mut db)?
     if cur >= latest { return 0u64 }
     let _ = db.exec("BEGIN IMMEDIATE")?
     let applied = 0u64
     let run_res = try {
-        let highest = cur
-        for m in migrations {
-            if m.version <= cur { continue }
-            if !m.sql.trim().is_empty() {
-                let _ = db.exec(m.sql)?
+        let locked_cur = current_user_version(mut db)?
+        if locked_cur < latest {
+            let highest = locked_cur
+            for m in migrations {
+                if m.version <= locked_cur { continue }
+                if !m.sql.trim().is_empty() {
+                    let _ = db.exec(m.sql)?
+                }
+                highest = m.version
+                applied += 1u64
             }
-            if m.version > highest { highest = m.version }
-            applied += 1u64
+            let _ = db.exec("PRAGMA user_version = ${highest}")?
         }
-        let _ = db.exec("PRAGMA user_version = ${highest}")?
         let _ = db.exec("COMMIT")?
     }
     if run_res is .Err(e) {
@@ -288,7 +304,7 @@ priv fn begin_immediate_retry(
 ) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let limit = if max_tries <= 0i64 { DEFAULT_BUSY_MAX_TRIES } else { max_tries }
     let attempt = 0i64
-    while attempt < limit {
+    while attempt + 1i64 < limit {
         match try db.exec("BEGIN IMMEDIATE") {
             .Ok(_) => return
             .Err(.Busy) => sleep_busy_backoff(mut stats, attempt)
@@ -363,10 +379,13 @@ pub fn batch_insert_in_tx(
     if rows.is_empty() { return 0u64 }
     begin_immediate_retry(mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
     let st_res = try db.prepare(insert_sql)
-    let .Ok(st) = move st_res else {
-        let _rb = try db.exec("ROLLBACK")
-        stats.rollbacks += 1u64
-        fail bsqlite.Error.Usage
+    let st = match move st_res {
+        .Ok(s) => move s
+        .Err(e) => {
+            let _rb = try db.exec("ROLLBACK")
+            stats.rollbacks += 1u64
+            fail e
+        }
     }
     let batch_res = try {
         let n = exec_prepared_rows(mut db, mut st, rows)?

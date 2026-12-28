@@ -149,6 +149,9 @@ pub fn parse_span_jsonl(line: str) -> OtelSpan fails { OtelSinkError } {
     let .Ok(s) = r else {
         fail sink_err("bad_json", "failed to decode OtelSpan JSONL")
     }
+    if s.kind != "span" {
+        fail sink_err("wrong_kind", "JSONL record kind is not span")
+    }
     s
 }
 
@@ -156,6 +159,9 @@ pub fn parse_metric_jsonl(line: str) -> OtelMetric fails { OtelSinkError } {
     let r = try std.json.decode<OtelMetric>(line)
     let .Ok(m) = r else {
         fail sink_err("bad_json", "failed to decode OtelMetric JSONL")
+    }
+    if m.kind != "metric" {
+        fail sink_err("wrong_kind", "JSONL record kind is not metric")
     }
     m
 }
@@ -165,6 +171,9 @@ pub fn parse_error_jsonl(line: str) -> OtelError fails { OtelSinkError } {
     let .Ok(e) = r else {
         fail sink_err("bad_json", "failed to decode OtelError JSONL")
     }
+    if e.kind != "error" {
+        fail sink_err("wrong_kind", "JSONL record kind is not error")
+    }
     e
 }
 
@@ -172,6 +181,18 @@ priv fn validate_sink_path(path: str) needs { std.sys.Fs } fails { OtelSinkError
     let r = try bloodkit.vault.validate_vault_path(path)
     if r is .Err(e) {
         fail sink_err(e.code, e.message)
+    }
+}
+
+priv fn check_regular_or_missing(path: str) needs { std.sys.Fs } fails { OtelSinkError } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok(meta) {
+        if meta.kind is .Symlink {
+            fail sink_err("symlink_rejected", "telemetry sink path must not be a symlink")
+        }
+        if !(meta.kind is .File) {
+            fail sink_err("invalid_path", "telemetry sink path must be a regular file")
+        }
     }
 }
 
@@ -206,25 +227,38 @@ pub fn open_sink(
     }
 }
 
-priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
-    let st = try std.sys.Fs.stat(path)
-    if st is .Ok(meta) { meta.len } else { 0u64 }
+priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } fails { OtelSinkError } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok(meta) {
+        if meta.kind is .Symlink {
+            fail sink_err("symlink_rejected", "telemetry sink path must not be a symlink")
+        }
+        if !(meta.kind is .File) {
+            fail sink_err("invalid_path", "telemetry sink path must be a regular file")
+        }
+        return meta.len
+    }
+    0u64
 }
 
 priv fn rotate_files(mut sink: RotatingSink) needs { std.sys.Fs } fails { OtelSinkError } {
+    check_regular_or_missing(sink.path)?
     if sink.max_files == 1u64 {
         let _ = try std.sys.Fs.remove(sink.path)
         sink.rotations += 1u64
         return
     }
     let oldest = "${sink.path}.${sink.max_files - 1u64}"
+    check_regular_or_missing(oldest)?
     let _ = try std.sys.Fs.remove(oldest)
     let idx = sink.max_files - 1u64
     while idx > 1u64 {
         let src = "${sink.path}.${idx - 1u64}"
         let dst = "${sink.path}.${idx}"
-        let ex = try { std.sys.Fs.exists(src)? } catch { std.sys.IoError { .. } => false }
-        if ex {
+        check_regular_or_missing(src)?
+        check_regular_or_missing(dst)?
+        let st = try std.sys.Fs.lstat(src)
+        if st is .Ok(_) {
             let rn = try std.sys.Fs.rename(src, dst)
             if rn is .Err(_) {
                 fail sink_err("io_error", "failed rotating archived telemetry file")
@@ -232,9 +266,11 @@ priv fn rotate_files(mut sink: RotatingSink) needs { std.sys.Fs } fails { OtelSi
         }
         idx -= 1u64
     }
-    let active_ex = try { std.sys.Fs.exists(sink.path)? } catch { std.sys.IoError { .. } => false }
-    if active_ex {
-        let rn = try std.sys.Fs.rename(sink.path, "${sink.path}.1")
+    let active_st = try std.sys.Fs.lstat(sink.path)
+    if active_st is .Ok(_) {
+        let dst1 = "${sink.path}.1"
+        check_regular_or_missing(dst1)?
+        let rn = try std.sys.Fs.rename(sink.path, dst1)
         if rn is .Err(_) {
             fail sink_err("io_error", "failed rotating active telemetry file")
         }
@@ -242,7 +278,7 @@ priv fn rotate_files(mut sink: RotatingSink) needs { std.sys.Fs } fails { OtelSi
     sink.rotations += 1u64
 }
 
-priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { OtelSinkError } {
+priv fn append_bytes_direct(path: str, data: [u8]) needs { std.sys.Fs } fails { OtelSinkError } {
     let fd_res = try std.sys.Fs.open(path, .Append)
     let .Ok(fd) = move fd_res else {
         fail sink_err("io_error", "failed opening telemetry sink for append")
@@ -254,10 +290,28 @@ priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { OtelSin
     }
 }
 
+priv fn append_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { OtelSinkError } {
+    check_regular_or_missing(path)?
+    append_bytes_direct(path, data)?
+}
+
+@inline
+priv fn is_bad_jsonl_byte(b: u8) -> bool {
+    (b < 0x20u8 && b != '\t') || b == 0x7fu8
+}
+
 priv fn push_sanitized_line(mut out: std.bytes.Bytes, line: str) {
     let bs: [u8] = line
-    let has_nl = std.bytes.rfind_byte(bs, '\n').is_some() || std.bytes.rfind_byte(bs, '\r').is_some()
-    if !has_nl {
+    let needs_scrub = false
+    let k: u64 = 0u64
+    while k < bs.len {
+        if is_bad_jsonl_byte(bs[k]) {
+            needs_scrub = true
+            break
+        }
+        k += 1u64
+    }
+    if !needs_scrub {
         out.push_bytes(bs)
         out.push_byte('\n')
         return
@@ -265,21 +319,28 @@ priv fn push_sanitized_line(mut out: std.bytes.Bytes, line: str) {
     let i: u64 = 0u64
     while i < bs.len {
         let b = bs[i]
-        out.push_byte(if b == '\r' || b == '\n' { ' ' } else { b })
+        out.push_byte(if is_bad_jsonl_byte(b) { ' ' } else { b })
         i += 1u64
     }
     out.push_byte('\n')
+}
+
+@inline
+priv fn exceeds_limit(used: u64, add: u64, max_bytes: u64) -> bool {
+    used >= max_bytes || add > max_bytes - used
 }
 
 /// Emits one JSONL record line (appending trailing newline), rotating atomically if needed.
 pub fn emit_jsonl(mut sink: RotatingSink, line: str) needs { std.sys.Fs } fails { OtelSinkError } {
     let payload = std.bytes.Bytes.with_capacity(line.len() + 1u64)
     push_sanitized_line(mut payload, line)
-    let cur = file_size_or_zero(sink.path)
-    if cur > 0u64 && cur + payload.len() > sink.max_bytes {
+    let cur = file_size_or_zero(sink.path)?
+    if cur > 0u64 && exceeds_limit(cur, payload.len(), sink.max_bytes) {
         rotate_files(mut sink)?
+        append_bytes(sink.path, payload.view_of())?
+    } else {
+        append_bytes_direct(sink.path, payload.view_of())?
     }
-    append_bytes(sink.path, payload.view_of())?
     sink.total_written += payload.len()
 }
 
@@ -289,13 +350,15 @@ pub fn emit_batch_jsonl(
     lines: Vec<str>,
 ) -> u64 needs { std.sys.Fs } fails { OtelSinkError } {
     if lines.is_empty() { return 0u64 }
-    let cur = file_size_or_zero(sink.path)
-    let cap_hint = std.num.min(sink.max_bytes, lines.len() * 256u64 + 64u64)
+    let cur = file_size_or_zero(sink.path)?
+    let raw_hint = if lines.len() > 4096u64 { 1_048_576u64 } else { lines.len() * 256u64 + 64u64 }
+    let cap_hint = std.num.min(sink.max_bytes, std.num.min(raw_hint, 1_048_576u64))
     let chunk = std.bytes.Bytes.with_capacity(cap_hint)
     let written: u64 = 0u64
     for line in lines {
         let line_len = line.len() + 1u64
-        if cur + chunk.len() > 0u64 && cur + chunk.len() + line_len > sink.max_bytes {
+        let used = cur + chunk.len()
+        if used > 0u64 && exceeds_limit(used, line_len, sink.max_bytes) {
             if !chunk.is_empty() {
                 append_bytes(sink.path, chunk.view_of())?
                 sink.total_written += chunk.len()

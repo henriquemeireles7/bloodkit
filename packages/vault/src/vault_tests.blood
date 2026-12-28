@@ -133,3 +133,218 @@ test "redact_secrets scrubs tokens, keys, emails, and cards while preserving epo
     assert !clean.contains("alice.ops@example.com")
     assert !clean.contains("${card_a}-${card_b}")
 }
+
+test "red-team: envelope edge cases, KDF DoS cap, empty plaintext/passphrase, header tamper, and zero-leak errors" {
+    provide { std.sys.Host } {
+        let pass = "secret-passphrase-must-never-leak-9876"
+        let aad = std.bytes.of_str("ctx")
+
+        // Empty plaintext round-trip succeeds cleanly
+        let empty_pt: Vec<u8> = []
+        let sealed_empty = seal_bytes(pass, empty_pt.view_of(), aad.view_of(), MIN_KDF_ITERATIONS)?
+        assert sealed_empty.len() == 72u64
+        let opened_empty = open_bytes(pass, sealed_empty.view_of(), aad.view_of())?
+        assert opened_empty.is_empty()
+
+        // Empty passphrase rejected and never leaks in error message
+        let err_empty = try seal_bytes("", empty_pt.view_of(), aad.view_of(), MIN_KDF_ITERATIONS)
+        assert err_empty is .Err(e0) && e0.code == "empty_passphrase"
+
+        // Weak and excessive KDF iterations rejected (prevents 4B-iteration CPU DoS!)
+        assert (try seal_bytes(pass, empty_pt.view_of(), aad.view_of(), 999u32)) is .Err(e1) && e1.code == "weak_kdf"
+        assert (try seal_bytes(pass, empty_pt.view_of(), aad.view_of(), MAX_KDF_ITERATIONS + 1u32)) is .Err(e2) && e2.code == "excessive_kdf"
+
+        // Forged envelope claiming 0xFFFFFFFF iterations fails instantly without DoS
+        let dos_env = sealed_empty.clone()
+        dos_env[4u64] = 0xffu8
+        dos_env[5u64] = 0xffu8
+        dos_env[6u64] = 0xffu8
+        dos_env[7u64] = 0xffu8
+        let dos_res = try open_bytes(pass, dos_env.view_of(), aad.view_of())
+        assert dos_res is .Err(e3) && e3.code == "excessive_kdf" && !e3.message.contains(pass)
+
+        // Tampered iterations (still within bounds) fails MAC verification (iterations covered by MAC)
+        let bad_iter = sealed_empty.clone()
+        bad_iter[7u64] = bad_iter[7u64] ^ 0x01u8
+        assert (try open_bytes(pass, bad_iter.view_of(), aad.view_of())) is .Err(e4) && e4.code == "auth_failed"
+
+        // Tampered salt fails MAC verification
+        let bad_salt = sealed_empty.clone()
+        bad_salt[10u64] = bad_salt[10u64] ^ 0x01u8
+        assert (try open_bytes(pass, bad_salt.view_of(), aad.view_of())) is .Err(e5) && e5.code == "auth_failed"
+
+        // Truncated (0 bytes, 71 bytes) and corrupted magic rejected
+        let empty_env: Vec<u8> = []
+        assert (try open_bytes(pass, empty_env.view_of(), aad.view_of())) is .Err(e6) && e6.code == "truncated_envelope"
+        assert (try open_bytes(pass, sealed_empty.view_of()[0u64..71u64], aad.view_of())) is .Err(e7) && e7.code == "truncated_envelope"
+        let bad_magic = sealed_empty.clone()
+        bad_magic[3u64] = '2'
+        assert (try open_bytes(pass, bad_magic.view_of(), aad.view_of())) is .Err(e8) && e8.code == "bad_magic"
+
+        // Wrong passphrase error never echoes passphrase
+        assert (try open_bytes(pass, bad_salt.view_of(), aad.view_of())) is .Err(e9) && !e9.message.contains(pass)
+    }
+}
+
+test "red-team: VaultStore rejects directories, dangling symlinks, and rolls back memory on persist failure" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-vault-rt-")?
+        defer { let _ = try td.close() }
+
+        // Directory path rejected
+        assert (try open_vault(td.path(), "pass-1")).is_err()
+
+        // Dangling symlink rejected
+        let dangling = std.path.join(td.path(), "dangling.bkv")
+        std.sys.Fs.symlink(std.path.join(td.path(), "nonexistent.bkv"), dangling)?
+        assert (try open_vault(dangling, "pass-1")) is .Err(es) && es.code == "symlink_rejected"
+
+        // Ancestor symlink directory rejected (prevents directory-swap TOCTOU)
+        let real_dir = std.path.join(td.path(), "real_dir")
+        std.sys.Fs.make_dir_all(real_dir)?
+        let sym_dir = std.path.join(td.path(), "sym_dir")
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+        assert (try open_vault(std.path.join(sym_dir, "nested.bkv"), "pass-1")) is .Err(ea) && ea.code == "symlink_rejected"
+
+        // NUL byte in path rejected
+        assert (try open_vault("/tmp/bad\0.bkv", "pass-1")).is_err()
+
+        // Persist failure rolls back in-memory state for put_secret and delete_secret
+        let vault_path = std.path.join(td.path(), "rollback.bkv")
+        let store = open_vault_with_iterations(vault_path, "pass-1", MIN_KDF_ITERATIONS)?
+        put_secret(mut store, "k1", "v1")?
+        // Replace on-disk file with a symlink to force persist_store failure
+        std.sys.Fs.remove(vault_path)?
+        std.sys.Fs.symlink(std.path.join(td.path(), "target.bkv"), vault_path)?
+
+        assert (try put_secret(mut store, "k2", "v2")).is_err()
+        assert get_secret(store, "k2") == .None
+        assert (try put_secret(mut store, "k1", "v1_changed")).is_err()
+        assert get_secret(store, "k1") == .Some("v1")
+        assert (try delete_secret(mut store, "k1")).is_err()
+        assert get_secret(store, "k1") == .Some("v1")
+    }
+}
+
+test "red-team: redact_secrets catches Basic auth, AWS ASIA, GitHub/Stripe/OpenAI/Anthropic, JWT, PEM, URL creds, cards+digits, sentence emails" {
+    let basic_val = "dXNlcjpwYXNzMTIz"
+    let p_asia = "ASIA"
+    let p_gho = "gho_"
+    let p_gpat = "github_pat_"
+    let p_sk_live = "sk_live_"
+    let p_rk_live = "rk_live_"
+    let p_sk_ant = "sk-ant-"
+    let p_sk_leg = "sk-"
+    let jwt_h = "eyJhbGciOiJIUzI1NiJ9"
+    let jwt_p = "eyJzdWIiOiJ1c2VyXzEyMyJ9"
+    let jwt_s = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    let pem_begin = "-----BEGIN RSA "
+    let pem_end = "-----END RSA "
+    let c1 = "4111"
+    let c2 = "1111"
+
+    // Basic auth, Bearer with tab, AWS ASIA, GitHub gho_/github_pat_, Stripe sk_live_/rk_live_, Anthropic, OpenAI legacy
+    let s1 = "Authorization: Basic ${basic_val} | Bearer\ttab_tok_987654 | ${p_asia}1234567890ABCDEF | ${p_gho}abcdef123456 | ${p_gpat}11AAAAAA_bbbccc | ${p_sk_live}9988776655 | ${p_rk_live}1122334455 | ${p_sk_ant}api03_secret999 | ${p_sk_leg}1234567890abcdefghij"
+    let r1 = redact_secrets(s1)
+    assert r1.contains("Basic [REDACTED]")
+    assert r1.contains("Bearer [REDACTED]")
+    assert !r1.contains(basic_val)
+    assert !r1.contains("tab_tok_987654")
+    assert !r1.contains("1234567890ABCDEF")
+    assert !r1.contains("abcdef123456")
+    assert !r1.contains("11AAAAAA_bbbccc")
+    assert !r1.contains("9988776655")
+    assert !r1.contains("1122334455")
+    assert !r1.contains("api03_secret999")
+    assert !r1.contains("1234567890abcdefghij")
+
+    // JWT redaction
+    let jwt_sample = "token=${jwt_h}.${jwt_p}.${jwt_s} ok"
+    let r_jwt = redact_secrets(jwt_sample)
+    assert r_jwt == "token=[REDACTED] ok"
+
+    // PEM multi-line AND JSON-escaped \n private keys
+    let pem_ml = "before ${pem_begin}PRIVATE KEY-----\nMIIEpAIBAAKCAQEA12345\n${pem_end}PRIVATE KEY----- after"
+    assert redact_secrets(pem_ml) == "before [REDACTED] after"
+    let pem_esc = "{\"k\":\"${pem_begin}PRIVATE KEY-----\\nMIIEpAIBAAKCAQEA12345\\n${pem_end}PRIVATE KEY-----\"}"
+    assert redact_secrets(pem_esc) == "{\"k\":\"[REDACTED]\"}"
+
+    // URLs with embedded credentials (including localhost without dot and password-only redis URL)
+    let u1 = "postgres://admin:s3cr3tPass@localhost:5432/app redis://:r3d1sPass@redis:6379 https://alice:pw99@example.com/path postgres://internal/app"
+    let ru1 = redact_secrets(u1)
+    assert !ru1.contains("s3cr3tPass")
+    assert !ru1.contains("r3d1sPass")
+    assert !ru1.contains("pw99")
+    assert ru1.contains("postgres://[REDACTED]@localhost:5432/app")
+    assert ru1.contains("redis://[REDACTED]@redis:6379")
+    assert ru1.contains("https://[REDACTED]@example.com/path")
+    assert ru1.contains("postgres://internal/app")
+
+    // Credit card followed by space + HTTP status/year must still be redacted; 20-digit non-card preserved
+    let cc1 = redact_secrets("paid ${c1}-${c2}-${c2}-${c2} 200")
+    assert cc1 == "paid [REDACTED] 200"
+    let cc2 = redact_secrets("paid ${c1} ${c2} ${c2} ${c2} 2026")
+    assert cc2 == "paid [REDACTED] 2026"
+    let id20 = "id=41111111111111119999"
+    assert redact_secrets(id20) == id20
+
+    // Email followed by sentence-ending period must still be redacted while keeping the period
+    assert redact_secrets("Sent to alice@example.com.") == "Sent to [REDACTED]."
+
+    // Adjacent/overlapping secrets and exact buffer-boundary secrets
+    assert redact_secrets("${c1}${c2}${c2}${c2}") == "[REDACTED]"
+    assert redact_secrets("${p_sk_live}11111111,${p_sk_live}22222222") == "[REDACTED],[REDACTED]"
+    assert redact_secrets("Bearer ${p_sk_live}99998888") == "Bearer [REDACTED]"
+    assert redact_secrets("alice@example.com,bob@example.com") == "[REDACTED],[REDACTED]"
+}
+
+test "red-team: Slack/GitHub full prefixes, underscore-prefixed sk-/AIza, OpenRouter/generic sk-, API headers and query params" {
+    // cl-4388: all Slack (xoxa/xoxp/xoxs/xoxe/xoxb) & GitHub (ghp/gho/ghu/ghs/ghr/github_pat) prefixes
+    let sl_a = "xoxa-"; let sl_p = "xoxp-"; let sl_s = "xoxs-"; let sl_e = "xoxe-"; let sl_b = "xoxb-"
+    let gh_p = "ghp_"; let gh_o = "gho_"; let gh_u = "ghu_"; let gh_s = "ghs_"; let gh_r = "ghr_"; let gh_pat = "github_pat_"
+    let s_4388 = "${sl_a}11111111 ${sl_p}22222222 ${sl_s}33333333 ${sl_e}44444444 ${sl_b}55555555 ${gh_p}aaaaaa11 ${gh_o}bbbbbb22 ${gh_u}cccccc33 ${gh_s}dddddd44 ${gh_r}eeeeee55 ${gh_pat}ffffff66"
+    let r_4388 = redact_secrets(s_4388)
+    assert !r_4388.contains("11111111") && !r_4388.contains("22222222") && !r_4388.contains("33333333")
+    assert !r_4388.contains("44444444") && !r_4388.contains("55555555")
+    assert !r_4388.contains("aaaaaa11") && !r_4388.contains("bbbbbb22") && !r_4388.contains("cccccc33")
+    assert !r_4388.contains("dddddd44") && !r_4388.contains("eeeeee55") && !r_4388.contains("ffffff66")
+
+    // cl-97d6: Authorization: Basic, Google AIza, and underscore-prefixed sk- / sk_live_ / sk_test_ tokens
+    let p_sk = "sk-"; let p_skl = "sk_live_"; let p_skt = "sk_test_"; let p_gg = "AIza"
+    let s_97d6 = "Authorization: Basic dXNlcjpwYXNzMTIz unknown_${p_sk}proj-abc98765 unknown_${p_sk}raw12345 unknown_${p_skl}99887766 unknown_${p_skt}55443322 pref_${p_gg}SyDemoFakeKey9988 my_pk_users_id idx_rk_orders"
+    let r_97d6 = redact_secrets(s_97d6)
+    assert r_97d6.contains("Authorization: Basic [REDACTED]")
+    assert !r_97d6.contains("dXNlcjpwYXNzMTIz")
+    assert !r_97d6.contains("abc98765")
+    assert !r_97d6.contains("raw12345")
+    assert !r_97d6.contains("99887766")
+    assert !r_97d6.contains("55443322")
+    assert !r_97d6.contains("SyDemoFakeKey9988")
+    // Non-secret code identifiers with _pk_ / _rk_ must not false-positive
+    assert r_97d6.contains("my_pk_users_id")
+    assert r_97d6.contains("idx_rk_orders")
+
+    // cl-c4d9: OpenRouter sk-or-, generic sk-, x-api-key / x-goog-api-key / api-key headers, and key=/api_key=/apikey= params
+    let p_or = "sk-or-"
+    let s_c4d9 = "err ${p_or}v1-alpha998877665544 ${p_sk}deepseek998877665544 x-api-key: secret123 x-goog-api-key: secret456 api-key: secret789 url?key=secret999"
+    let r_c4d9 = redact_secrets(s_c4d9)
+    assert !r_c4d9.contains("alpha998877665544")
+    assert !r_c4d9.contains("deepseek998877665544")
+    assert !r_c4d9.contains("secret123")
+    assert !r_c4d9.contains("secret456")
+    assert !r_c4d9.contains("secret789")
+    assert !r_c4d9.contains("secret999")
+    assert r_c4d9.contains("x-api-key: [REDACTED]")
+    assert r_c4d9.contains("x-goog-api-key: [REDACTED]")
+    assert r_c4d9.contains("api-key: [REDACTED]")
+    assert r_c4d9.contains("url?key=[REDACTED]")
+
+    // Case-insensitive headers, JSON headers, &key= / api_key= / apikey= params, and idempotency
+    let s_hdr = "X-API-Key: HdrVal111 X-Goog-Api-Key: HdrVal222 \"api-key\": \"HdrVal333\" https://api.test/v1?a=1&key=QryVal444&b=2&api_key=QryVal555&apikey=QryVal666"
+    let r_hdr = redact_secrets(s_hdr)
+    assert !r_hdr.contains("HdrVal111") && !r_hdr.contains("HdrVal222") && !r_hdr.contains("HdrVal333")
+    assert !r_hdr.contains("QryVal444") && !r_hdr.contains("QryVal555") && !r_hdr.contains("QryVal666")
+    assert r_hdr.contains("&b=2")
+    assert redact_secrets(r_hdr) == r_hdr
+    assert redact_secrets(r_c4d9) == r_c4d9
+}
