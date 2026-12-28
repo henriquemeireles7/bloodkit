@@ -249,3 +249,83 @@ test "Phase 2 BrowserPool: warm Chromium reuse across 2 pages (launches==1, reus
         }
     }
 }
+
+priv fn serve_eval_cap_counting_loop(listener: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let html_ec = "<!doctype html><html><head><title>BloodKit Eval And Capture</title><style>body{background:#0f172a;color:#f8fafc;padding:24px;font-family:sans-serif;}</style></head><body><main><h1>Single Navigation Eval + Capture</h1></main></body></html>"
+    let hits: u64 = 0u64
+    loop {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 1024u64)
+        let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+        let is_shutdown = req_txt.starts_with("GET /shutdown ")
+        if req_txt.starts_with("GET /eval-cap ") {
+            hits += 1u64
+        }
+        let body = if is_shutdown { "bye" } else { html_ec }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let resp_bs: [u8] = resp
+        let _ = try std.sys.Net.send(conn, resp_bs)
+        std.sys.Net.close_quiet(move conn)
+        if is_shutdown { break }
+    }
+    hits
+}
+
+test "cl-6d10: BrowserPool.eval_and_capture evaluates and screenshots in one navigation and fails fast on SSRF/viewport" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if discover_browser().is_none() {
+            std.sys.Stdio.eprintln("[cl-6d10-browser] skipped: no local Chromium binary installed on this host")
+            return
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let td = std.r#test.TempDir.with_prefix("bk-cdp-cl6d10-")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        scope {
+            let srv = fork { serve_eval_cap_counting_loop(listener) }
+            let run_res: Option<bool> = try {
+                let pool = BrowserPool.new(BrowserLaunchOpts {
+                    profile_base_dir: td.path(),
+                    profile_name: "eval_and_capture",
+                    headless: true,
+                    no_sandbox: true,
+                    allow_loopback: true,
+                    timeout_ms: 15_000i64,
+                })
+                defer BrowserPool.close(move pool)
+
+                // Guardrails must fail BEFORE launching Chromium (launches == 0)
+                let ssrf_err = try pool.eval_and_capture("http://169.254.169.254/", "document.title", true, 1280u32, 800u32, false)
+                assert ssrf_err is .Err(BrowserError { code: "ssrf_blocked", .. })
+                let vp_err = try pool.eval_and_capture("http://127.0.0.1:${port}/eval-cap", "document.title", true, 0u32, 0u32, false)
+                assert vp_err is .Err(BrowserError { code: "invalid_viewport", .. })
+                assert pool.stats().launches == 0u64
+
+                let t0 = std.sys.Clock.now()
+                let page = pool.eval_and_capture("http://127.0.0.1:${port}/eval-cap", "document.title", true, 1280u32, 800u32, false)?
+                let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+                assert page.final_url.contains("/eval-cap")
+                assert page.eval_value == "BloodKit Eval And Capture"
+                let info = bloodkit.visual.inspect_png_bytes(page.png.view_of())?
+                assert info.width == 1280u32 && info.height == 800u32
+
+                let st = pool.stats()
+                assert st.pages_served == 1u64
+                assert st.launches == 1u64
+                assert st.reuses == 0u64
+                std.sys.Stdio.eprintln("[cl-6d10-browser] eval_title=\"${page.eval_value}\" png=${info.width}x${info.height} (${page.png.len()}B) elapsed=${elapsed_ms}ms launches=${st.launches} pages_served=${st.pages_served}")
+                true
+            }
+            signal_http_shutdown(port)
+            let hits = std.tasks.Task.join(move srv)
+            assert run_res is .Some(true)
+            assert hits is .Ok(1u64)
+        }
+    }
+}

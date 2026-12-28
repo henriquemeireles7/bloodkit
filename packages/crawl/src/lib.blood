@@ -183,22 +183,19 @@ priv fn render_with_pool(
     url: str,
     take_screenshot: bool,
 ) -> Result<(str, u64), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
-    let html_res = try pool.eval_on_url(url, "document.documentElement.outerHTML")
-    let .Ok(html) = html_res else {
+    let page_res = try pool.eval_and_capture(url, "document.documentElement.outerHTML", take_screenshot, 1280u32, 800u32, false)
+    let .Ok(page) = page_res else {
         return .Err("browser JS render failed")
     }
     let shot_bytes: u64 = 0u64
     if take_screenshot {
-        let png_res = try pool.capture_png(url, 1280u32, 800u32, false)
-        if png_res is .Ok(png) {
-            if (try bloodkit.visual.inspect_png_bytes(png.view_of())) is .Ok(info) {
-                if info.width > 0u32 && info.height > 0u32 {
-                    shot_bytes = png.len()
-                }
+        if (try bloodkit.visual.inspect_png_bytes(page.png.view_of())) is .Ok(info) {
+            if info.width > 0u32 && info.height > 0u32 {
+                shot_bytes = page.png.len()
             }
         }
     }
-    .Ok((html, shot_bytes))
+    .Ok((page.eval_value, shot_bytes))
 }
 
 priv fn try_cache_hit(

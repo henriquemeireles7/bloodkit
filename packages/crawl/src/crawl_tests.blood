@@ -324,3 +324,71 @@ test "security hardening: redirect-loop cap, sitemap SSRF loc blocking, oversize
         }
     }
 }
+
+priv fn serve_spa_shot_counting_loop(listener: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let spa_html = "<!doctype html><html><head><title>SPA Shot</title></head><body><div id=\"root\"></div><script>document.getElementById('root').innerHTML='<h1>Hydrated SPA</h1><p>Single fenced navigation screenshot proof</p>';</script></body></html>"
+    let hits: u64 = 0u64
+    loop {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+        let is_shutdown = req_txt.starts_with("GET /shutdown ")
+        if req_txt.starts_with("GET /spa-shot ") {
+            hits += 1u64
+        }
+        let resp = if is_shutdown {
+            make_http_resp("200 OK", "text/plain", "", "bye")
+        } else {
+            make_http_resp("200 OK", "text/html; charset=utf-8", "", spa_html)
+        }
+        let resp_bs: [u8] = resp
+        let _ = try std.sys.Net.send(conn, resp_bs)
+        std.sys.Net.close_quiet(move conn)
+        if is_shutdown { break }
+    }
+    hits
+}
+
+test "cl-6d10: scrape_page with render_js+screenshot reuses one fenced browser navigation (exact 2 HTTP hits)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if bloodkit.browser.discover_browser_for(.Auto).is_none() {
+            std.sys.Stdio.eprintln("[cl-6d10-crawl] skipped: no local Chromium binary installed on this host")
+            return
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let target_url = "http://127.0.0.1:${port}/spa-shot"
+
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_crawl_cache(mut db) is .Ok(true)
+
+        scope {
+            let srv = fork { serve_spa_shot_counting_loop(listener) }
+            let res = scrape_page(mut db, target_url, ScrapeOptions {
+                allow_loopback: true,
+                render_js: true,
+                screenshot: true,
+                cache_ttl_ms: 0i64,
+                timeout_ms: 15_000i64,
+            })
+            stop_crawl_fixture(port)
+            let hits_res = std.tasks.Task.join(move srv)
+            let .Ok(hits) = hits_res else {
+                assert false
+                return
+            }
+            std.sys.Stdio.eprintln("[cl-6d10-crawl] hits=${hits} elapsed_ms=${res.elapsed_ms} screenshot_bytes=${res.screenshot_bytes} via=${res.fetched_via}")
+            assert res.ok
+            assert res.fetched_via == "browser"
+            assert res.markdown.contains("Hydrated SPA")
+            assert res.screenshot_bytes > 0u64
+            assert hits == 2u64
+        }
+    }
+}
