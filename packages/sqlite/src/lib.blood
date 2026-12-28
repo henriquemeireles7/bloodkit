@@ -1,0 +1,9 @@
+namespace bloodkit.sqlite
+
+pub fn package_name() -> str {
+    "bloodkit.sqlite"
+}
+
+test "bootstrap bloodkit.sqlite package_name" {
+    assert package_name() == "bloodkit.sqlite"
+}

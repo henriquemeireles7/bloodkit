@@ -1,0 +1,9 @@
+namespace bloodkit.visual
+
+pub fn package_name() -> str {
+    "bloodkit.visual"
+}
+
+test "bootstrap bloodkit.visual package_name" {
+    assert package_name() == "bloodkit.visual"
+}

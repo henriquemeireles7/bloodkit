@@ -1,0 +1,11 @@
+public_packages = [
+    "bloodkit.http",
+    "bloodkit.sqlite",
+    "bloodkit.mcp",
+    "bloodkit.proc",
+    "bloodkit.vault",
+    "bloodkit.otel_sink",
+    "bloodkit.browser",
+    "bloodkit.visual",
+    "bloodkit.resilience",
+]

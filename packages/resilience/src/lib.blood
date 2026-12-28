@@ -1,0 +1,9 @@
+namespace bloodkit.resilience
+
+pub fn package_name() -> str {
+    "bloodkit.resilience"
+}
+
+test "bootstrap bloodkit.resilience package_name" {
+    assert package_name() == "bloodkit.resilience"
+}

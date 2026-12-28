@@ -1,0 +1,9 @@
+namespace bloodkit.proc
+
+pub fn package_name() -> str {
+    "bloodkit.proc"
+}
+
+test "bootstrap bloodkit.proc package_name" {
+    assert package_name() == "bloodkit.proc"
+}

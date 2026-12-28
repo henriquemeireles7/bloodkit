@@ -1,0 +1,14 @@
+Workspace {
+    members: [
+        "packages/http",
+        "packages/sqlite",
+        "packages/mcp",
+        "packages/proc",
+        "packages/vault",
+        "packages/otel-sink",
+        "packages/browser",
+        "packages/visual",
+        "packages/resilience",
+    ]
+    toolchain: "0.0.23"
+}

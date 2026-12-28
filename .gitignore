@@ -1,0 +1,8 @@
+.blood/
+build/
+dist/
+target/
+*.db
+*.db-wal
+*.db-shm
+.clot-cache/

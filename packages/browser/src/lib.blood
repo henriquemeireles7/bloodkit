@@ -1,0 +1,9 @@
+namespace bloodkit.browser
+
+pub fn package_name() -> str {
+    "bloodkit.browser"
+}
+
+test "bootstrap bloodkit.browser package_name" {
+    assert package_name() == "bloodkit.browser"
+}
