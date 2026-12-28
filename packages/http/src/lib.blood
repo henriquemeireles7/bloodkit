@@ -88,6 +88,7 @@ pub struct ClientResponse {
     pub body: str = ""
     pub final_url: str = ""
     pub redirects_followed: u64 = 0u64
+    pub resolved_ip_v4: str = ""
 }
 
 @derive(Copy, Eq, Show)

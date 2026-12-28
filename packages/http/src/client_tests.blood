@@ -101,6 +101,10 @@ test "redirect resolver and live loopback HTTP redirect chain + SSRF redirect-ho
         assert resolve_redirect_url(base, "/final#sec") is .Ok(u1) && u1 == "https://example.com/final"
         assert resolve_redirect_url(base, "next.html") is .Ok(u2) && u2 == "https://example.com/a/next.html"
         assert resolve_redirect_url(base, "http://169.254.169.254/latest") is .Ok(u3) && u3 == "http://169.254.169.254/latest"
+        assert resolve_redirect_url(base, "file:///etc/passwd") is .Err(_)
+        assert resolve_redirect_url(base, "javascript:alert(1)") is .Err(_)
+        assert resolve_redirect_url(base, "data:text/html,<h1>x</h1>") is .Err(_)
+        assert resolve_redirect_url(base, "gopher://127.0.0.1:6379/") is .Err(_)
 
         // Live loopback server testing:
         // 1) POST round-trip via http_request_safe

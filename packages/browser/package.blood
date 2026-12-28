@@ -1,9 +1,11 @@
 Package {
     name: "bloodkit.browser"
     version: "0.1.0"
-    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
     test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
-    deps: []
+    deps: [
+        Dep { name: "bloodkit.http", caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
+    ]
     test_deps: [
         Dep { name: "bloodkit.visual" }
     ]

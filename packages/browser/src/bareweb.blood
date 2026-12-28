@@ -64,6 +64,7 @@ pub struct BarewebConfig {
     pub max_bytes: u64 = 8_388_608u64
     pub stats: bool = false
     pub allow_loopback: bool = false
+    pub max_redirects: u64 = 5u64
 }
 
 @derive(Eq, Show)
@@ -86,6 +87,7 @@ pub struct BrowseRequest {
     pub viewport_w: u32 = 1280u32
     pub viewport_h: u32 = 720u32
     pub timeout_secs: u32 = 15u32
+    pub max_redirects: u64 = 5u64
 }
 
 @derive(Eq, Show)
@@ -98,6 +100,10 @@ pub struct BarewebRunResult {
     pub elapsed_ms: u64 = 0u64
     pub binary_used: str = ""
     pub escalation: EscalationReason = .None
+    pub final_url: str = ""
+    pub redirects_followed: u64 = 0u64
+    pub resolved_ip_v4: str = ""
+    pub http_status: u16 = 0u16
 }
 
 @derive(Eq, Show)
@@ -111,6 +117,8 @@ pub struct TwoTierBrowseResult {
     pub tier1_attempted: bool = false
     pub tier2_binary: Option<str> = .None
     pub tier2_launch_args: Vec<str> = []
+    pub final_url: str = ""
+    pub redirects_followed: u64 = 0u64
 }
 
 pub fn profile_flag_value(profile: BrowserProfile) -> str {
@@ -566,6 +574,60 @@ pub fn run_bareweb_multi_dump(
     exec_bareweb_raw(bin_path, args.view_of(), cfg.timeout_secs, cfg.max_bytes, false)?
 }
 
+priv fn make_tier2_fallback_result(
+    escalation: EscalationReason,
+    stderr: str,
+    profile_dir: str,
+    tier2_binary: Option<str>,
+) -> TwoTierBrowseResult {
+    TwoTierBrowseResult {
+        tier_used: .Tier2Chromium,
+        escalation: escalation.clone(),
+        ok: false,
+        content: "",
+        stderr: stderr.clone(),
+        elapsed_ms: 0u64,
+        tier1_attempted: false,
+        tier2_binary: tier2_binary.clone(),
+        tier2_launch_args: low_memory_chromium_args(profile_dir, true, false),
+    }
+}
+
+priv fn finish_tier1_two_tier_result(
+    run: BarewebRunResult,
+    profile_dir: str,
+    tier2_binary: Option<str>,
+) -> TwoTierBrowseResult {
+    if run.ok && run.escalation is .None {
+        return TwoTierBrowseResult {
+            tier_used: .Tier1Bareweb,
+            escalation: .None,
+            ok: true,
+            content: run.stdout.clone(),
+            stderr: run.stderr.clone(),
+            elapsed_ms: run.elapsed_ms,
+            tier1_attempted: true,
+            tier2_binary: tier2_binary.clone(),
+            tier2_launch_args: [],
+            final_url: run.final_url.clone(),
+            redirects_followed: run.redirects_followed,
+        }
+    }
+    TwoTierBrowseResult {
+        tier_used: .Tier2Chromium,
+        escalation: run.escalation.clone(),
+        ok: false,
+        content: run.stdout.clone(),
+        stderr: run.stderr.clone(),
+        elapsed_ms: run.elapsed_ms,
+        tier1_attempted: true,
+        tier2_binary: tier2_binary.clone(),
+        tier2_launch_args: low_memory_chromium_args(profile_dir, true, false),
+        final_url: run.final_url.clone(),
+        redirects_followed: run.redirects_followed,
+    }
+}
+
 /// Two-tier browse entrypoint: runs Tier-1 `bareweb` first when eligible, detects heavy SPA /
 /// canvas / WebGL / failures, and auto-escalates to a Tier-2 Chromium launch plan when required.
 pub fn browse_two_tier(
@@ -595,42 +657,9 @@ pub fn browse_two_tier(
             } else {
                 run_bareweb_screenshot(bw_bin, req.url, req.screenshot_path, cfg)?
             }
-            if run.ok && run.escalation is .None {
-                return TwoTierBrowseResult {
-                    tier_used: .Tier1Bareweb,
-                    escalation: .None,
-                    ok: true,
-                    content: run.stdout,
-                    stderr: run.stderr,
-                    elapsed_ms: run.elapsed_ms,
-                    tier1_attempted: true,
-                    tier2_binary: inv.tier2_chromium,
-                    tier2_launch_args: [],
-                }
-            }
-            return TwoTierBrowseResult {
-                tier_used: .Tier2Chromium,
-                escalation: run.escalation,
-                ok: false,
-                content: run.stdout,
-                stderr: run.stderr,
-                elapsed_ms: run.elapsed_ms,
-                tier1_attempted: true,
-                tier2_binary: inv.tier2_chromium,
-                tier2_launch_args: low_memory_chromium_args(profile_dir, true, false),
-            }
+            return finish_tier1_two_tier_result(run, profile_dir, inv.tier2_chromium)
         }
     }
 
-    TwoTierBrowseResult {
-        tier_used: .Tier2Chromium,
-        escalation: init_reason,
-        ok: false,
-        content: "",
-        stderr: "",
-        elapsed_ms: 0u64,
-        tier1_attempted: false,
-        tier2_binary: inv.tier2_chromium,
-        tier2_launch_args: low_memory_chromium_args(profile_dir, true, false),
-    }
+    make_tier2_fallback_result(init_reason, "", profile_dir, inv.tier2_chromium)
 }

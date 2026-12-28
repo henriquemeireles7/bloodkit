@@ -1,0 +1,281 @@
+namespace bloodkit.browser
+
+// ---------------------------------------------------------------------------
+// Fenced Tier-1 `bareweb` Live Runner
+// Fetches HTML over `bloodkit.http` with per-hop public-only TLS fencing,
+// full 8-hextet IPv6 + IPv4 DNS validation, and IPv4-first connect failover
+// (eliminating bareweb's ~1.1 s/addr serial IPv6 stall and DNS/redirect SSRF),
+// then renders offline via `file://` snapshot with `--no-js --no-css`.
+// ---------------------------------------------------------------------------
+
+pub const MAX_FENCED_REDIRECTS: u64 = 10u64
+
+@derive(Eq, Show)
+pub struct FencedFetchResult {
+    pub final_url: str = ""
+    pub status: u16 = 0u16
+    pub content_type: str = ""
+    pub html: str = ""
+    pub redirects_followed: u64 = 0u64
+    pub resolved_ip_v4: str = ""
+    pub elapsed_ms: u64 = 0u64
+}
+
+priv fn fence_error_code(decision: Tier1FenceDecision) -> str {
+    match decision {
+        .AllowPublic => "ok"
+        .BlockUnsafeOrPrivateHost => "unsafe_url"
+        .BlockAuthOrSession => "tls_fence_auth"
+        .BlockPaymentOrBilling => "tls_fence_payment"
+        .BlockSensitiveQuery => "tls_fence_query"
+    }
+}
+
+priv fn is_t1_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1_000_000i64
+    if ms < 0i64 { 0u64 } else { ms.to_u64() }
+}
+
+priv fn random_hex_16() -> str needs { std.sys.Random } fails { BrowserError } {
+    let bs = match try std.sys.Random.bytes(16u64) {
+        .Ok(v) => v
+        .Err(_) => fail browser_err("random_failed", "failed generating secure snapshot filename")
+    }
+    let hex_digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 16u64 && i < bs.len() {
+        let b = bs[i]
+        out.push_byte(hex_digits[(b >> 4u8).to_u64()])
+        out.push_byte(hex_digits[(b & 0x0fu8).to_u64()])
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Writes prepared HTML to a unique `0600` O_CREAT|O_EXCL file under `/tmp`
+/// (never relies on `TMPDIR` so callers running under `Env.Empty` work cleanly).
+priv fn write_fenced_snapshot_file(html: str) -> str needs { std.sys.Fs, std.sys.Random } fails { BrowserError } {
+    let token = random_hex_16()?
+    let path = "/tmp/bk-t1-snap-${token}.html"
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x180u32) {
+        .Ok(f) => move f
+        .Err(_) => fail browser_err("snapshot_create_failed", "failed creating fenced Tier-1 HTML snapshot")
+    }
+    let bs = std.bytes.of_str(html)
+    let wr = try std.sys.Fs.write_all(fd, bs.view_of())
+    let cl = try std.sys.Fs.close(move fd)
+    if wr is .Err(_) || cl is .Err(_) {
+        let _ = try std.sys.Fs.remove(path)
+        fail browser_err("snapshot_write_failed", "failed writing fenced Tier-1 HTML snapshot")
+    }
+    path
+}
+
+priv fn cleanup_snapshot_files(paths: [str]) needs { std.sys.Fs } {
+    for p in paths {
+        if !p.is_empty() {
+            let _ = try std.sys.Fs.remove(p)
+        }
+    }
+}
+
+/// Executes an SSRF- and public-TLS-fenced HTTP(S) GET with per-hop redirect validation,
+/// full 8-hextet IPv6 + IPv4 DNS validation, and IPv4-first connect failover.
+pub fn fetch_fenced_for_bareweb(
+    url: str,
+    cfg: BarewebConfig,
+) -> FencedFetchResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    let start_ms = now_mono_ms()
+    let max_hops = if cfg.max_redirects > MAX_FENCED_REDIRECTS { MAX_FENCED_REDIRECTS } else { cfg.max_redirects }
+    let timeout_ms = clamp_u32(cfg.timeout_secs, 1u32, 300u32, 15u32).to_i64() * 1000i64
+    let max_bytes = clamp_u64(cfg.max_bytes, 1024u64, MAX_BAREWEB_OUTPUT_BYTES, MAX_BAREWEB_OUTPUT_BYTES)
+    let cur_url = url.trim()
+    let hops: u64 = 0u64
+
+    loop {
+        let fence = check_tier1_public_url(cur_url, cfg.allow_loopback)
+        if !fence.allowed {
+            fail browser_err(fence_error_code(fence.decision), fence.reason)
+        }
+        let hop_opts = bloodkit.http.ClientOptions {
+            allow_loopback: cfg.allow_loopback,
+            timeout_ms: timeout_ms,
+            max_response_bytes: max_bytes,
+            max_redirects: 0u64,
+            follow_redirects: false,
+        }
+        let resp = match bloodkit.http.http_request_safe("GET", cur_url, "", hop_opts) {
+            .Ok(r) => r
+            .Err(msg) => fail browser_err("fenced_fetch_failed", msg)
+        }
+        let loc = bloodkit.http.response_header(resp, "location").trim()
+        if is_t1_redirect_status(resp.status) && !loc.is_empty() {
+            if hops >= max_hops {
+                fail browser_err("too_many_redirects", "fenced Tier-1 fetch exceeded max_redirects")
+            }
+            let base = match bloodkit.http.parse_client_url_parts(cur_url, cfg.allow_loopback) {
+                .Ok(p) => p
+                .Err(msg) => fail browser_err("invalid_redirect", msg)
+            }
+            cur_url = match bloodkit.http.resolve_redirect_url(base, loc) {
+                .Ok(next_u) => next_u
+                .Err(msg) => fail browser_err("invalid_redirect", msg)
+            }
+            hops += 1u64
+            continue
+        }
+        let end_ms = now_mono_ms()
+        let elapsed = if end_ms >= start_ms { end_ms - start_ms } else { 0u64 }
+        return FencedFetchResult {
+            final_url: cur_url,
+            status: resp.status,
+            content_type: bloodkit.http.response_header(resp, "content-type"),
+            html: resp.body,
+            redirects_followed: hops,
+            resolved_ip_v4: resp.resolved_ip_v4,
+            elapsed_ms: elapsed,
+        }
+    }
+    fail browser_err("too_many_redirects", "fenced Tier-1 fetch exceeded max_redirects")
+}
+
+/// Fenced Tier-1 `bareweb` dump: fetches via `fetch_fenced_for_bareweb` (every-hop DNS +
+/// redirect + public-TLS fence + IPv4-first connect), then renders offline via `file://`
+/// with `--no-js --no-css` so `bareweb` performs zero outbound network I/O.
+pub fn run_bareweb_dump_fenced(
+    bin_path: str,
+    url: str,
+    fmt: DumpFormat,
+    cfg: BarewebConfig,
+) -> BarewebRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    let fetched = fetch_fenced_for_bareweb(url, cfg)?
+    let prepared = prepare_fenced_html(fetched.html, fetched.final_url, false)
+    let snap_path = write_fenced_snapshot_file(prepared)?
+    defer { let _ = try std.sys.Fs.remove(snap_path) }
+
+    let file_url = "file://${snap_path}"
+    let args = build_fenced_bareweb_dump_args(file_url, fmt, cfg)?
+    let res = exec_bareweb_raw(bin_path, args.view_of(), cfg.timeout_secs, cfg.max_bytes, true)?
+    res.final_url = fetched.final_url
+    res.redirects_followed = fetched.redirects_followed
+    res.resolved_ip_v4 = fetched.resolved_ip_v4
+    res.http_status = fetched.status
+    res.elapsed_ms = fetched.elapsed_ms + res.elapsed_ms
+    res
+}
+
+/// Fenced Tier-1 `bareweb` screenshot: fetches via `fetch_fenced_for_bareweb`, neutralizes all
+/// non-`data:` `<img src>` attributes, and renders offline via `file://` with `--no-js --no-css`.
+pub fn run_bareweb_screenshot_fenced(
+    bin_path: str,
+    url: str,
+    out_path: str,
+    cfg: BarewebConfig,
+) -> BarewebRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    let _ = validate_output_path(out_path)?
+    let fetched = fetch_fenced_for_bareweb(url, cfg)?
+    let prepared = prepare_fenced_html(fetched.html, fetched.final_url, true)
+    let snap_path = write_fenced_snapshot_file(prepared)?
+    defer { let _ = try std.sys.Fs.remove(snap_path) }
+
+    let file_url = "file://${snap_path}"
+    let args = build_fenced_bareweb_screenshot_args(file_url, out_path, cfg)?
+    let res = exec_bareweb_raw(bin_path, args.view_of(), cfg.timeout_secs, cfg.max_bytes, false)?
+    res.final_url = fetched.final_url
+    res.redirects_followed = fetched.redirects_followed
+    res.resolved_ip_v4 = fetched.resolved_ip_v4
+    res.http_status = fetched.status
+    res.elapsed_ms = fetched.elapsed_ms + res.elapsed_ms
+    res
+}
+
+/// Fenced Tier-1 parallel multi-URL `bareweb` dump: validates and fetches every URL through
+/// `fetch_fenced_for_bareweb` (fail-closed if any URL fails), then renders all local snapshots
+/// offline in parallel (`-j <jobs>`) with `--no-js --no-css`.
+pub fn run_bareweb_multi_dump_fenced(
+    bin_path: str,
+    urls: [str],
+    fmt: DumpFormat,
+    jobs: u32,
+    cfg: BarewebConfig,
+) -> BarewebRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    if urls.is_empty() || urls.len > MAX_CRAWL_URLS {
+        fail browser_err("invalid_crawl_batch", "fenced crawl batch requires 1..=256 URLs")
+    }
+    let snap_paths: Vec<str> = []
+    defer cleanup_snapshot_files(snap_paths.view_of())
+    let file_urls: Vec<str> = []
+    let fetch_ms: u64 = 0u64
+    let last_final = ""
+    let last_ip = ""
+    let total_redirs: u64 = 0u64
+
+    for u in urls {
+        let fetched = fetch_fenced_for_bareweb(u, cfg)?
+        let prepared = prepare_fenced_html(fetched.html, fetched.final_url, false)
+        let sp = write_fenced_snapshot_file(prepared)?
+        file_urls.push("file://${sp}")
+        snap_paths.push(sp)
+        fetch_ms += fetched.elapsed_ms
+        last_final = fetched.final_url
+        last_ip = fetched.resolved_ip_v4
+        total_redirs += fetched.redirects_followed
+    }
+
+    let args = build_fenced_bareweb_multi_dump_args(file_urls.view_of(), fmt, jobs, cfg)?
+    let res = exec_bareweb_raw(bin_path, args.view_of(), cfg.timeout_secs, cfg.max_bytes, false)?
+    res.final_url = last_final
+    res.redirects_followed = total_redirs
+    res.resolved_ip_v4 = last_ip
+    res.elapsed_ms = fetch_ms + res.elapsed_ms
+    res
+}
+
+/// Fenced two-tier browse entrypoint: rejects SSRF/unsafe URLs fail-closed, routes auth/payment/
+/// sensitive-query URLs to Tier-2 Chromium (verified TLS), and runs public URLs through the
+/// DNS+redirect+IPv4-fenced Tier-1 `bareweb` pipeline with automatic Tier-2 SPA escalation.
+pub fn browse_two_tier_fenced(
+    req: BrowseRequest,
+    profile_dir: str,
+) -> TwoTierBrowseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { BrowserError } {
+    let fence = check_tier1_public_url(req.url, req.allow_loopback)
+    if !fence.allowed {
+        if fence.decision is .BlockUnsafeOrPrivateHost {
+            fail browser_err("unsafe_url", fence.reason)
+        }
+        let inv_esc = discover_two_tier_engines()
+        return make_tier2_fallback_result(.AuthOrSessionRequired, fence.reason, profile_dir, inv_esc.tier2_chromium)
+    }
+
+    let inv = discover_two_tier_engines()
+    let has_t1 = inv.tier1_bareweb is .Some(_)
+    let has_t2 = inv.tier2_chromium is .Some(_)
+    let (init_tier, init_reason) = decide_initial_tier(req, has_t1, has_t2)
+
+    if init_tier is .Tier1Bareweb {
+        if inv.tier1_bareweb is .Some(bw_bin) {
+            let cfg = BarewebConfig {
+                profile: req.profile.clone(),
+                include_chrome: req.include_chrome,
+                viewport_w: req.viewport_w,
+                viewport_h: req.viewport_h,
+                timeout_secs: req.timeout_secs,
+                allow_loopback: req.allow_loopback,
+                max_redirects: req.max_redirects,
+            }
+            let run = if req.screenshot_path.trim().is_empty() {
+                run_bareweb_dump_fenced(bw_bin, req.url, req.format, cfg)?
+            } else {
+                run_bareweb_screenshot_fenced(bw_bin, req.url, req.screenshot_path, cfg)?
+            }
+            return finish_tier1_two_tier_result(run, profile_dir, inv.tier2_chromium)
+        }
+    }
+
+    make_tier2_fallback_result(init_reason, "", profile_dir, inv.tier2_chromium)
+}

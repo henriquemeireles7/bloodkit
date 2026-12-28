@@ -282,6 +282,22 @@ priv fn strip_url_fragment(s: str) -> str {
     if h < bs.len { s[0u64..h].clone() } else { s.clone() }
 }
 
+priv fn has_uri_scheme_prefix(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len == 0u64 { return false }
+    let first = lower_byte(bs[0u64])
+    if first < 'a' || first > 'z' { return false }
+    let i: u64 = 1u64
+    while i < bs.len {
+        let b = lower_byte(bs[i])
+        if b == ':' { return true }
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+        if !ok { return false }
+        i += 1u64
+    }
+    false
+}
+
 /// Resolves an HTTP redirect `Location` header relative to `base`.
 pub fn resolve_redirect_url(base: ParsedClientUrl, location: str) -> Result<str, str> {
     let loc = strip_url_fragment(location.trim())
@@ -290,6 +306,9 @@ pub fn resolve_redirect_url(base: ParsedClientUrl, location: str) -> Result<str,
     let low = ascii_lower_str(loc)
     if low.starts_with("http://") || low.starts_with("https://") {
         return .Ok(loc)
+    }
+    if has_uri_scheme_prefix(loc) {
+        return .Err("disallowed non-HTTP(S) redirect scheme")
     }
     if loc.starts_with("//") {
         return .Ok("${base.scheme}:${loc}")
@@ -554,6 +573,14 @@ priv fn exchange_http_once(
     .Ok(move buf)
 }
 
+priv fn format_ipv4_dotted(ip: std.sys.Ipv4Addr) -> str {
+    let a = (ip.addr >> 24u32) & 0xffu32
+    let b = (ip.addr >> 16u32) & 0xffu32
+    let c = (ip.addr >> 8u32) & 0xffu32
+    let d = ip.addr & 0xffu32
+    "${a}.${b}.${c}.${d}"
+}
+
 /// SSRF-safe HTTP/HTTPS client with DNS-resolved IP verification, native Blood TLS,
 /// chunked + brotli/gzip/deflate decoding, and SSRF-revalidated redirect following.
 pub fn http_request_safe(
@@ -581,6 +608,7 @@ pub fn http_request_safe(
         let resp = parse_client_response_bytes(raw_buf.view_of(), cap)?
         resp.final_url = cur_url.clone()
         resp.redirects_followed = hops
+        resp.resolved_ip_v4 = format_ipv4_dotted(parsed.ip_v4)
         let loc = response_header(resp, "location")
         if !cur_opts.follow_redirects || !is_redirect_status(resp.status) || loc.trim().is_empty() {
             return .Ok(resp)

@@ -1,0 +1,583 @@
+namespace bloodkit.browser
+
+// ---------------------------------------------------------------------------
+// Fenced Tier-1 `bareweb` Building Blocks
+// Pure public-only URL fence, HTML <base href> injection, remote <img>
+// subresource stripping, file:/// snapshot validation, and offline-forced
+// bareweb CLI argument builders (--no-css --no-js always enforced).
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Tier1FenceDecision {
+    AllowPublic
+    BlockUnsafeOrPrivateHost
+    BlockAuthOrSession
+    BlockPaymentOrBilling
+    BlockSensitiveQuery
+}
+
+@derive(Eq, Show)
+pub struct Tier1FenceReport {
+    pub decision: Tier1FenceDecision
+    pub allowed: bool
+    pub reason: str
+}
+
+priv struct T1UrlRanges {
+    scheme_is_http: bool
+    has_at: bool
+    host_s: u64
+    host_e: u64
+    path_s: u64
+    path_e: u64
+    query_s: u64
+    query_e: u64
+}
+
+priv fn t1_allow(reason: str) -> Tier1FenceReport {
+    Tier1FenceReport { decision: .AllowPublic, allowed: true, reason: reason.clone() }
+}
+
+priv fn t1_block(decision: Tier1FenceDecision, reason: str) -> Tier1FenceReport {
+    Tier1FenceReport { decision: decision, allowed: false, reason: reason.clone() }
+}
+
+@inline
+priv fn t1_trim_range(bs: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && bs[s] <= 32u8 { s += 1u64 }
+    while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+    (s, e)
+}
+
+@inline
+priv fn is_html_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn parse_t1_url_ranges(bs: [u8]) -> Option<T1UrlRanges> {
+    if bs.len > MAX_NAVIGATION_URL_BYTES { return .None }
+    let (s, e) = t1_trim_range(bs, 0u64, bs.len)
+    if s >= e || has_control_or_space_range(bs, s, e) || has_byte_in_range(bs, s, e, '\\') {
+        return .None
+    }
+    let (scheme_is_http, auth_s) = if starts_ci_range(bs, s, e, "http://") {
+        (true, s + 7u64)
+    } else if starts_ci_range(bs, s, e, "https://") {
+        (false, s + 8u64)
+    } else {
+        return .None
+    }
+    let auth_e = std.bytes.find_byte3(bs, auth_s, e, 47u8, 63u8, 35u8)
+    if auth_e <= auth_s { return .None }
+    let has_at = std.bytes.find_byte(bs, auth_s, auth_e, '@') < auth_e
+    let (host_s, host_e) = if bs[auth_s] == '[' {
+        let close = std.bytes.find_byte(bs, auth_s + 1u64, auth_e, ']')
+        if close >= auth_e { (auth_s, auth_s) } else { (auth_s, close + 1u64) }
+    } else {
+        (auth_s, std.bytes.find_byte(bs, auth_s, auth_e, ':'))
+    }
+    let frag = std.bytes.find_byte(bs, auth_e, e, '#')
+    let q_idx = std.bytes.find_byte(bs, auth_e, frag, '?')
+    let query_s = if q_idx < frag { q_idx + 1u64 } else { frag }
+    .Some(T1UrlRanges {
+        scheme_is_http, has_at, host_s, host_e,
+        path_s: auth_e, path_e: q_idx, query_s, query_e: frag,
+    })
+}
+
+priv fn is_t1_auth_word(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len < 3u64 || len > 9u64 { return false }
+    match lower_b(bs[s]) {
+        'a' => (len == 4u64 && eq_ci_range(bs, s, e, "auth"))
+            || (len == 5u64 && eq_ci_range(bs, s, e, "admin"))
+            || (len == 7u64 && eq_ci_range(bs, s, e, "account"))
+            || (len == 8u64 && eq_ci_range(bs, s, e, "accounts"))
+        'd' => len == 9u64 && eq_ci_range(bs, s, e, "dashboard")
+        'i' => len == 8u64 && eq_ci_range(bs, s, e, "internal")
+        'l' => len == 5u64 && eq_ci_range(bs, s, e, "login")
+        'o' => len == 5u64 && eq_ci_range(bs, s, e, "oauth")
+        'p' => len == 7u64 && eq_ci_range(bs, s, e, "private")
+        's' => (len == 3u64 && eq_ci_range(bs, s, e, "sso"))
+            || (len == 6u64 && (eq_ci_range(bs, s, e, "signin") || eq_ci_range(bs, s, e, "signup")))
+            || (len == 7u64 && (eq_ci_range(bs, s, e, "sign-in") || eq_ci_range(bs, s, e, "sign-up") || eq_ci_range(bs, s, e, "session") || eq_ci_range(bs, s, e, "secrets")))
+            || (len == 8u64 && eq_ci_range(bs, s, e, "settings"))
+        't' => len == 5u64 && eq_ci_range(bs, s, e, "token")
+        'v' => len == 5u64 && eq_ci_range(bs, s, e, "vault")
+        _ => false
+    }
+}
+
+priv fn is_t1_pay_word(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len < 3u64 || len > 9u64 { return false }
+    match lower_b(bs[s]) {
+        'b' => (len == 4u64 && eq_ci_range(bs, s, e, "bank"))
+            || (len == 7u64 && eq_ci_range(bs, s, e, "billing"))
+        'c' => (len == 4u64 && eq_ci_range(bs, s, e, "card"))
+            || (len == 8u64 && eq_ci_range(bs, s, e, "checkout"))
+        'i' => (len == 7u64 && eq_ci_range(bs, s, e, "invoice"))
+            || (len == 8u64 && eq_ci_range(bs, s, e, "invoices"))
+        'p' => (len == 3u64 && eq_ci_range(bs, s, e, "pay"))
+            || (len == 6u64 && (eq_ci_range(bs, s, e, "paypal") || eq_ci_range(bs, s, e, "payout")))
+            || (len == 7u64 && eq_ci_range(bs, s, e, "payment"))
+            || (len == 8u64 && eq_ci_range(bs, s, e, "payments"))
+        'r' => len == 6u64 && eq_ci_range(bs, s, e, "refund")
+        's' => (len == 6u64 && eq_ci_range(bs, s, e, "stripe"))
+            || (len == 9u64 && eq_ci_range(bs, s, e, "subscribe"))
+        'w' => len == 6u64 && eq_ci_range(bs, s, e, "wallet")
+        _ => false
+    }
+}
+
+priv fn is_t1_sens_key(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len < 3u64 || len > 13u64 { return false }
+    match lower_b(bs[s]) {
+        'a' => (len == 4u64 && eq_ci_range(bs, s, e, "auth"))
+            || (len == 6u64 && eq_ci_range(bs, s, e, "apikey"))
+            || (len == 7u64 && eq_ci_range(bs, s, e, "api_key"))
+            || (len == 12u64 && eq_ci_range(bs, s, e, "access_token"))
+        'c' => (len == 3u64 && eq_ci_range(bs, s, e, "cvv"))
+            || (len == 4u64 && (eq_ci_range(bs, s, e, "code") || eq_ci_range(bs, s, e, "card")))
+            || (len == 13u64 && eq_ci_range(bs, s, e, "client_secret"))
+        'k' => len == 3u64 && eq_ci_range(bs, s, e, "key")
+        'p' => (len == 6u64 && eq_ci_range(bs, s, e, "passwd"))
+            || (len == 8u64 && eq_ci_range(bs, s, e, "password"))
+        'r' => len == 13u64 && eq_ci_range(bs, s, e, "refresh_token")
+        's' => (len == 6u64 && eq_ci_range(bs, s, e, "secret"))
+            || (len == 7u64 && eq_ci_range(bs, s, e, "session"))
+        't' => len == 5u64 && eq_ci_range(bs, s, e, "token")
+        _ => false
+    }
+}
+
+priv fn classify_t1_token(bs: [u8], s: u64, e: u64) -> Tier1FenceDecision {
+    if is_t1_auth_word(bs, s, e) { return .BlockAuthOrSession }
+    if is_t1_pay_word(bs, s, e) { return .BlockPaymentOrBilling }
+    .AllowPublic
+}
+
+priv fn scan_t1_segment(bs: [u8], seg_s: u64, seg_e: u64) -> (Tier1FenceDecision, u64, u64) {
+    let whole = classify_t1_token(bs, seg_s, seg_e)
+    if !(whole is .AllowPublic) { return (whole, seg_s, seg_e) }
+    if std.bytes.find_byte(bs, seg_s, seg_e, '-') >= seg_e { return (.AllowPublic, 0u64, 0u64) }
+    let pay_hit: (u64, u64) = (0u64, 0u64)
+    let sub_s = seg_s
+    while sub_s < seg_e {
+        let sub_e = std.bytes.find_byte(bs, sub_s, seg_e, '-')
+        if sub_e > sub_s {
+            let d = classify_t1_token(bs, sub_s, sub_e)
+            if d is .BlockAuthOrSession { return (.BlockAuthOrSession, sub_s, sub_e) }
+            if d is .BlockPaymentOrBilling && pay_hit.1 == 0u64 { pay_hit = (sub_s, sub_e) }
+        }
+        sub_s = if sub_e < seg_e { sub_e + 1u64 } else { seg_e }
+    }
+    if pay_hit.1 > pay_hit.0 { (.BlockPaymentOrBilling, pay_hit.0, pay_hit.1) } else { (.AllowPublic, 0u64, 0u64) }
+}
+
+priv fn scan_t1_surface(bs: [u8], s: u64, e: u64) -> (Tier1FenceDecision, u64, u64) {
+    let pay_hit: (u64, u64) = (0u64, 0u64)
+    let start = s
+    let i = s
+    while i <= e {
+        let is_sep = i == e || bs[i] == '/' || bs[i] == '.' || bs[i] == '_'
+        if is_sep {
+            if i > start {
+                let (d, ms, me) = scan_t1_segment(bs, start, i)
+                if d is .BlockAuthOrSession { return (.BlockAuthOrSession, ms, me) }
+                if d is .BlockPaymentOrBilling && pay_hit.1 == 0u64 { pay_hit = (ms, me) }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if pay_hit.1 > pay_hit.0 { (.BlockPaymentOrBilling, pay_hit.0, pay_hit.1) } else { (.AllowPublic, 0u64, 0u64) }
+}
+
+priv fn scan_t1_host_and_path(bs: [u8], r: T1UrlRanges) -> (Tier1FenceDecision, u64, u64) {
+    let (hd, hs, he) = scan_t1_surface(bs, r.host_s, r.host_e)
+    if hd is .BlockAuthOrSession { return (hd, hs, he) }
+    let (pd, ps, pe) = scan_t1_surface(bs, r.path_s, r.path_e)
+    if pd is .BlockAuthOrSession { return (pd, ps, pe) }
+    if hd is .BlockPaymentOrBilling { return (hd, hs, he) }
+    if pd is .BlockPaymentOrBilling { return (pd, ps, pe) }
+    (.AllowPublic, 0u64, 0u64)
+}
+
+priv fn find_t1_sensitive_query(bs: [u8], qs: u64, qe: u64) -> (u64, u64) {
+    let pos = qs
+    while pos < qe {
+        let amp = std.bytes.find_byte(bs, pos, qe, '&')
+        if amp > pos {
+            let eq = std.bytes.find_byte(bs, pos, amp, '=')
+            let (ks, ke) = t1_trim_range(bs, pos, eq)
+            if ke > ks && is_t1_sens_key(bs, ks, ke) {
+                return (ks, ke)
+            }
+        }
+        pos = if amp < qe { amp + 1u64 } else { qe }
+    }
+    (0u64, 0u64)
+}
+
+/// Evaluates whether a URL is safe for Tier-1 fenced public fetch.
+/// Enforces SSRF/private-host blocking, blocks HTTPS loopback even when `allow_loopback` is true
+/// (HTTP loopback allowed only when `allow_loopback == true`), blocks userinfo credentials,
+/// auth/account/admin surfaces, payment/billing surfaces, and sensitive query parameters.
+pub fn check_tier1_public_url(url: str, allow_loopback: bool) -> Tier1FenceReport {
+    let bs: [u8] = url
+    let .Some(r) = parse_t1_url_ranges(bs) else {
+        return t1_block(.BlockUnsafeOrPrivateHost, "invalid URL, unsafe character, or unsupported scheme")
+    }
+    if r.has_at {
+        return t1_block(.BlockAuthOrSession, "URL userinfo credentials blocked on Tier-1 public fetch")
+    }
+    let allow_http_loopback = allow_loopback && r.scheme_is_http
+    if !is_safe_navigation_url(url, allow_http_loopback) {
+        return t1_block(.BlockUnsafeOrPrivateHost, "blocked private, loopback, metadata, or unsafe host/scheme")
+    }
+    let (surf_dec, ss, se) = scan_t1_host_and_path(bs, r)
+    if surf_dec is .BlockAuthOrSession {
+        let hit = std.text.ascii_lower_str(url[ss..se].clone())
+        return t1_block(.BlockAuthOrSession, "auth/session surface '${hit}' blocked on Tier-1 public fetch")
+    }
+    if surf_dec is .BlockPaymentOrBilling {
+        let hit = std.text.ascii_lower_str(url[ss..se].clone())
+        return t1_block(.BlockPaymentOrBilling, "payment/billing surface '${hit}' blocked on Tier-1 public fetch")
+    }
+    if r.query_e > r.query_s {
+        let (qs, qe) = find_t1_sensitive_query(bs, r.query_s, r.query_e)
+        if qe > qs {
+            let hit = std.text.ascii_lower_str(url[qs..qe].clone())
+            return t1_block(.BlockSensitiveQuery, "sensitive query parameter '${hit}' blocked on Tier-1 public fetch")
+        }
+    }
+    t1_allow("public non-sensitive URL allowed for Tier-1 fenced fetch")
+}
+
+/// Escapes `&`, `"`, `'`, `<`, and `>` for safe HTML attribute insertion.
+pub fn html_escape_attr(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        match bs[i] {
+            '&' => out.push_str("&amp;")
+            '"' => out.push_str("&quot;")
+            '\'' => out.push_str("&#39;")
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            b => out.push_byte(b)
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn is_remote_img_url(bs: [u8], val_s: u64, val_e: u64) -> bool {
+    let (s, e) = t1_trim_range(bs, val_s, val_e)
+    if s >= e { return false }
+    !starts_ci_range(bs, s, e, "data:")
+}
+
+priv fn is_img_tag_at(bs: [u8], i: u64) -> bool {
+    if i + 4u64 >= bs.len || bs[i] != '<' { return false }
+    if !eq_ci_range(bs, i + 1u64, i + 4u64, "img") { return false }
+    let next = bs[i + 4u64]
+    is_html_ws(next) || next == '/' || next == '>'
+}
+
+priv fn parse_attr_value_bounds(bs: [u8], start: u64) -> (u64, u64, u64) {
+    let n = bs.len
+    if start >= n { return (start, start, start) }
+    let first = bs[start]
+    if first == '"' || first == '\'' {
+        let p = start + 1u64
+        while p < n && bs[p] != first { p += 1u64 }
+        let after = if p < n { p + 1u64 } else { n }
+        return (start + 1u64, p, after)
+    }
+    let p = start
+    while p < n && !is_html_ws(bs[p]) && bs[p] != '>' { p += 1u64 }
+    (start, p, p)
+}
+
+priv fn skip_html_ws(bs: [u8], start: u64) -> u64 {
+    let p = start
+    while p < bs.len && is_html_ws(bs[p]) { p += 1u64 }
+    p
+}
+
+priv fn rewrite_img_attr(bs: [u8], name_s: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = bs.len
+    let p = name_s
+    while p < n && !is_html_ws(bs[p]) && bs[p] != '=' && bs[p] != '>' && bs[p] != '/' {
+        p += 1u64
+    }
+    let name_e = p
+    p = skip_html_ws(bs, p)
+    if p >= n || bs[p] != '=' {
+        out.push_bytes(bs[name_s..p])
+        return p
+    }
+    p = skip_html_ws(bs, p + 1u64)
+    let (val_s, val_e, attr_end) = parse_attr_value_bounds(bs, p)
+    if eq_ci_range(bs, name_s, name_e, "src") && is_remote_img_url(bs, val_s, val_e) {
+        out.push_str("data-fenced-src")
+        out.push_bytes(bs[name_e..attr_end])
+    } else {
+        out.push_bytes(bs[name_s..attr_end])
+    }
+    attr_end
+}
+
+priv fn rewrite_img_tag(bs: [u8], tag_start: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = bs.len
+    out.push_bytes(bs[tag_start..tag_start + 4u64])
+    let p = tag_start + 4u64
+    while p < n && bs[p] != '>' {
+        let next = skip_html_ws(bs, p)
+        if next > p { out.push_bytes(bs[p..next]) }
+        p = next
+        if p >= n || bs[p] == '>' { break }
+        if bs[p] == '/' {
+            out.push_byte('/')
+            p += 1u64
+        } else {
+            p = rewrite_img_attr(bs, p, mut out)
+        }
+    }
+    if p < n && bs[p] == '>' {
+        out.push_byte('>')
+        p += 1u64
+    }
+    p
+}
+
+/// Scans `<img ...>` tags (case-insensitive) and rewrites remote `src` attributes
+/// (any non-`data:` URI, quoted or unquoted) to `data-fenced-src`, preserving
+/// `alt`, `width`, `height`, and `data:` URIs in a single linear O(N) pass.
+pub fn strip_remote_img_src(html: str) -> str {
+    let bs: [u8] = html
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let last_copy: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, '<')
+        if lt >= n { break }
+        if is_img_tag_at(bs, lt) {
+            if lt > last_copy { out.push_bytes(bs[last_copy..lt]) }
+            i = rewrite_img_tag(bs, lt, mut out)
+            last_copy = i
+        } else {
+            i = lt + 1u64
+        }
+    }
+    if last_copy == 0u64 { return html.clone() }
+    if last_copy < n { out.push_bytes(bs[last_copy..n]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn find_tag_close(bs: [u8], start: u64) -> Option<u64> {
+    let n = bs.len
+    let p = start
+    let quote: u8 = 0u8
+    while p < n {
+        let b = bs[p]
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '>' {
+            return .Some(p)
+        }
+        p += 1u64
+    }
+    .None
+}
+
+/// Scans `<` tags to detect any `<base>` tag and locate `<head...>` end position.
+/// Stops after `</head>` once `<head>` has been found so body bytes are not rescanned.
+priv fn scan_base_and_head(bs: [u8]) -> (bool, Option<u64>) {
+    let n = bs.len
+    let head_pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, '<')
+        if lt + 5u64 >= n { break }
+        let b1 = lower_b(bs[lt + 1u64])
+        if b1 == 'b' && eq_ci_range(bs, lt + 1u64, lt + 5u64, "base") && is_html_ws(bs[lt + 5u64]) {
+            return (true, head_pos)
+        }
+        if head_pos.is_some()
+            && b1 == '/'
+            && lt + 6u64 < n
+            && eq_ci_range(bs, lt + 2u64, lt + 6u64, "head")
+        {
+            return (false, head_pos)
+        }
+        if head_pos.is_none()
+            && b1 == 'h'
+            && eq_ci_range(bs, lt + 1u64, lt + 5u64, "head")
+            && (bs[lt + 5u64] == '>' || is_html_ws(bs[lt + 5u64]))
+        {
+            if find_tag_close(bs, lt + 5u64) is .Some(gt) {
+                head_pos = .Some(gt + 1u64)
+            }
+        }
+        i = lt + 1u64
+    }
+    (false, head_pos)
+}
+
+priv fn append_stripped_img_range(bs: [u8], start: u64, end: u64, mut out: std.bytes.Bytes) {
+    let last_copy = start
+    let i = start
+    while i < end {
+        let lt = std.bytes.find_byte(bs, i, end, '<')
+        if lt >= end { break }
+        if is_img_tag_at(bs, lt) {
+            if lt > last_copy { out.push_bytes(bs[last_copy..lt]) }
+            i = rewrite_img_tag(bs, lt, mut out)
+            last_copy = i
+        } else {
+            i = lt + 1u64
+        }
+    }
+    if last_copy < end { out.push_bytes(bs[last_copy..end]) }
+}
+
+/// Prepares fetched HTML for offline local-snapshot rendering in a single buffer allocation:
+/// optionally strips remote `<img src>` attributes and injects `<base href="...">` when absent.
+pub fn prepare_fenced_html(html: str, final_url: str, strip_remote_images: bool) -> str {
+    let clean_url = final_url.trim()
+    if clean_url.is_empty() {
+        return if strip_remote_images { strip_remote_img_src(html) } else { html.clone() }
+    }
+    let bs: [u8] = html
+    let (has_base, head_pos) = scan_base_and_head(bs)
+    if has_base {
+        return if strip_remote_images { strip_remote_img_src(html) } else { html.clone() }
+    }
+    let escaped = html_escape_attr(clean_url)
+    let extra = if strip_remote_images { 96u64 } else { 30u64 }
+    let out = std.bytes.Bytes.with_capacity(bs.len + escaped.len() + extra)
+    if head_pos is .Some(pos) {
+        if strip_remote_images {
+            append_stripped_img_range(bs, 0u64, pos, mut out)
+        } else {
+            out.push_bytes(bs[0u64..pos])
+        }
+        out.push_str("<base href=\"")
+        out.push_str(escaped)
+        out.push_str("\">")
+        if strip_remote_images {
+            append_stripped_img_range(bs, pos, bs.len, mut out)
+        } else {
+            out.push_bytes(bs[pos..bs.len])
+        }
+    } else {
+        out.push_str("<head><base href=\"")
+        out.push_str(escaped)
+        out.push_str("\"></head>")
+        if strip_remote_images {
+            append_stripped_img_range(bs, 0u64, bs.len, mut out)
+        } else {
+            out.push_bytes(bs)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn has_double_dot(bs: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i + 1u64 < e {
+        if bs[i] == '.' && bs[i + 1u64] == '.' { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a fenced local snapshot URL: accepts ONLY `file:///` absolute paths
+/// ending in `.html` with no `..` traversal, no NUL/control bytes, no backslashes,
+/// and no query/fragment (`?`, `#`).
+pub fn validate_fenced_snapshot_file_url(file_url: str) -> str fails { BrowserError } {
+    let clean = file_url.trim()
+    let bs: [u8] = clean
+    if bs.len <= 13u64 || bs.len > MAX_NAVIGATION_URL_BYTES {
+        fail browser_err("invalid_snapshot_url", "fenced snapshot URL must be a valid file:///...html path")
+    }
+    if !clean.starts_with("file:///") || !clean.ends_with(".html") {
+        fail browser_err("invalid_snapshot_url", "fenced snapshot URL must start with file:/// and end with .html")
+    }
+    if bs[8u64] == '/' {
+        fail browser_err("invalid_snapshot_url", "fenced snapshot URL must not use redundant leading slashes")
+    }
+    if has_control_byte(bs, 0u64, bs.len)
+        || has_byte_in_range(bs, 0u64, bs.len, '\\')
+        || has_byte_in_range(bs, 0u64, bs.len, '?')
+        || has_byte_in_range(bs, 0u64, bs.len, '#')
+        || has_double_dot(bs, 7u64, bs.len)
+    {
+        fail browser_err("invalid_snapshot_url", "fenced snapshot URL contains disallowed traversal, control, backslash, query, or fragment")
+    }
+    clean
+}
+
+priv fn append_fenced_limits(mut args: Vec<str>, cfg: BarewebConfig) {
+    args.push("--timeout")
+    args.push("${clamp_u32(cfg.timeout_secs, 1u32, 300u32, 15u32)}")
+    args.push("--max-bytes")
+    args.push("${clamp_u64(cfg.max_bytes, 1024u64, 67_108_864u64, 8_388_608u64)}")
+    if cfg.stats { args.push("--stats") }
+}
+
+priv fn build_fenced_base_args(cfg: BarewebConfig) -> Vec<str> {
+    ["--headless", "--profile", profile_flag_value(cfg.profile), "--no-js", "--no-css"]
+}
+
+/// Builds offline-fenced `bareweb` dump CLI args for a local `file:///...html` snapshot.
+/// Always forces `--no-js` and `--no-css` regardless of `cfg.js`/`cfg.no_css`.
+pub fn build_fenced_bareweb_dump_args(file_url: str, fmt: DumpFormat, cfg: BarewebConfig) -> Vec<str> fails { BrowserError } {
+    let clean_url = validate_fenced_snapshot_file_url(file_url)?
+    let args = build_fenced_base_args(cfg)
+    args.push("--dump"); args.push(dump_format_value(fmt))
+    append_fenced_limits(mut args, cfg)
+    args.push(clean_url)
+    args
+}
+
+/// Builds offline-fenced `bareweb` screenshot CLI args for a local `file:///...html` snapshot.
+/// Always forces `--no-js` and `--no-css` regardless of `cfg.js`/`cfg.no_css`.
+pub fn build_fenced_bareweb_screenshot_args(file_url: str, out_path: str, cfg: BarewebConfig) -> Vec<str> needs { std.sys.Fs } fails { BrowserError } {
+    let clean_url = validate_fenced_snapshot_file_url(file_url)?
+    let clean_out = validate_output_path(out_path)?
+    let w = clamp_u32(cfg.viewport_w, 64u32, 7680u32, 1280u32)
+    let h = clamp_u32(cfg.viewport_h, 64u32, 4320u32, 720u32)
+    let args = build_fenced_base_args(cfg)
+    if cfg.include_chrome { args.push("--chrome") }
+    args.push("--screenshot"); args.push(clean_out)
+    args.push("--viewport"); args.push("${w}x${h}")
+    append_fenced_limits(mut args, cfg)
+    args.push(clean_url)
+    args
+}
+
+/// Builds offline-fenced multi-URL `bareweb` dump CLI args for 1..=256 local `file:///...html` snapshots.
+/// Always forces `--no-js` and `--no-css` regardless of `cfg.js`/`cfg.no_css`, clamping `jobs` to 1..=64.
+pub fn build_fenced_bareweb_multi_dump_args(file_urls: [str], fmt: DumpFormat, jobs: u32, cfg: BarewebConfig) -> Vec<str> fails { BrowserError } {
+    if file_urls.is_empty() || file_urls.len > MAX_CRAWL_URLS {
+        fail browser_err("invalid_crawl_batch", "fenced crawl batch requires 1..=256 snapshot file URLs")
+    }
+    for u in file_urls { let _ = validate_fenced_snapshot_file_url(u)? }
+    let args = build_fenced_base_args(cfg)
+    args.push("--dump"); args.push(dump_format_value(fmt))
+    args.push("-j"); args.push("${clamp_u32(jobs, 1u32, MAX_CRAWL_JOBS, 1u32)}")
+    append_fenced_limits(mut args, cfg)
+    for u in file_urls { args.push(u.trim()) }
+    args
+}

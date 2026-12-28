@@ -1,0 +1,358 @@
+namespace bloodkit.browser
+
+test "tier1 fence: public URLs, HTTP vs HTTPS loopback, private/metadata IPs, and userinfo" {
+    let ok1 = check_tier1_public_url("https://example.org/docs/getting-started?page=2&lang=en", false)
+    assert ok1.allowed && ok1.decision == .AllowPublic
+
+    let ok2 = check_tier1_public_url("http://example.com/pricing", false)
+    assert ok2.allowed && ok2.decision == .AllowPublic
+
+    let ok_author = check_tier1_public_url("https://blog.example.org/articles/author-bio", false)
+    assert ok_author.allowed && ok_author.decision == .AllowPublic
+
+    // HTTP loopback allowed ONLY when allow_loopback == true; HTTPS loopback ALWAYS blocked
+    let http_lb_allow = check_tier1_public_url("http://127.0.0.1:8080/article", true)
+    assert http_lb_allow.allowed && http_lb_allow.decision == .AllowPublic
+    assert check_tier1_public_url("http://localhost:3000/docs", true).allowed
+    assert check_tier1_public_url("http://[::1]:8080/docs", true).allowed
+
+    let http_lb_deny = check_tier1_public_url("http://127.0.0.1:8080/article", false)
+    assert !http_lb_deny.allowed && http_lb_deny.decision == .BlockUnsafeOrPrivateHost
+    assert check_tier1_public_url("http://localhost:3000/docs", false).decision == .BlockUnsafeOrPrivateHost
+    assert check_tier1_public_url("http://[::1]:8080/docs", false).decision == .BlockUnsafeOrPrivateHost
+
+    let https_lb1 = check_tier1_public_url("https://127.0.0.1:8443/article", true)
+    assert !https_lb1.allowed && https_lb1.decision == .BlockUnsafeOrPrivateHost
+    let https_lb2 = check_tier1_public_url("https://localhost:8443/docs", true)
+    assert !https_lb2.allowed && https_lb2.decision == .BlockUnsafeOrPrivateHost
+    let https_lb3 = check_tier1_public_url("https://[::1]:8443/docs", true)
+    assert !https_lb3.allowed && https_lb3.decision == .BlockUnsafeOrPrivateHost
+
+    // Private, metadata, invalid scheme, backslash smuggling
+    assert check_tier1_public_url("http://169.254.169.254/latest/meta-data/", true).decision == .BlockUnsafeOrPrivateHost
+    assert check_tier1_public_url("http://10.0.0.5/status", true).decision == .BlockUnsafeOrPrivateHost
+    assert check_tier1_public_url("http://192.168.1.10/status", true).decision == .BlockUnsafeOrPrivateHost
+    assert check_tier1_public_url("http://[::ffff:127.0.0.1]/status", true).decision == .BlockUnsafeOrPrivateHost
+    assert check_tier1_public_url("file:///etc/passwd", true).decision == .BlockUnsafeOrPrivateHost
+    assert check_tier1_public_url("https://127.0.0.1\\@example.com/", true).decision == .BlockUnsafeOrPrivateHost
+
+    // Userinfo `@` blocked
+    let uinfo = check_tier1_public_url("https://alice:secret@example.org/docs", false)
+    assert !uinfo.allowed && uinfo.decision == .BlockAuthOrSession
+}
+
+test "tier1 fence: auth surfaces, payment surfaces, and sensitive query parameters" {
+    let auth_urls: [str; 10] = [
+        "https://auth.example.org/start",
+        "https://example.org/login",
+        "https://example.org/sign-in",
+        "https://example.org/user-signup",
+        "https://example.org/oauth/authorize",
+        "https://example.org/admin/users",
+        "https://example.org/account/profile",
+        "https://example.org/app/dashboard",
+        "https://example.org/team_settings",
+        "http://127.0.0.1:8080/vault/items",
+    ]
+    for u in auth_urls {
+        let rep = check_tier1_public_url(u, true)
+        assert !rep.allowed && rep.decision == .BlockAuthOrSession
+    }
+
+    let pay_urls: [str; 9] = [
+        "https://billing.example.org/plans",
+        "https://example.org/checkout",
+        "https://example.org/payments/new",
+        "https://example.org/stripe-hook",
+        "https://example.org/invoices/2026",
+        "https://example.org/payout/status",
+        "https://example.org/refund",
+        "https://example.org/subscribe",
+        "https://example.org/wallet",
+    ]
+    for u in pay_urls {
+        let rep = check_tier1_public_url(u, false)
+        assert !rep.allowed && rep.decision == .BlockPaymentOrBilling
+    }
+
+    let query_urls: [str; 8] = [
+        "https://example.org/docs?token=abc",
+        "https://example.org/docs?api_key=xyz",
+        "https://example.org/docs?access_token=123",
+        "https://example.org/docs?refresh_token=123",
+        "https://example.org/docs?client_secret=123",
+        "https://example.org/docs?password=p",
+        "https://example.org/docs?page=1&cvv=999",
+        "https://example.org/docs?code=oauth123",
+    ]
+    for u in query_urls {
+        let rep = check_tier1_public_url(u, false)
+        assert !rep.allowed && rep.decision == .BlockSensitiveQuery
+    }
+}
+
+test "tier1 fence: prepare_fenced_html base injection and attribute escaping" {
+    // Injects right after <head ...>
+    let with_head = "<!doctype html><HTML><HEAD lang=\"en\"><title>Hi</title></HEAD><body><a href=\"/a\">A</a></body></HTML>"
+    let p1 = prepare_fenced_html(with_head, "https://example.org/docs/index.html", false)
+    assert p1.contains("<HEAD lang=\"en\"><base href=\"https://example.org/docs/index.html\"><title>Hi</title>")
+
+    // Prepends <head><base ...></head> when no <head> exists (and does not match <header>)
+    let no_head = "<header>Top</header><main>Body</main>"
+    let p2 = prepare_fenced_html(no_head, "https://example.org/page", false)
+    assert p2.starts_with("<head><base href=\"https://example.org/page\"></head><header>")
+
+    // Preserves existing <base ...> (space or tab, case-insensitive)
+    let has_base_sp = "<head><BASE href=\"https://cdn.example.org/\"></head><body>ok</body>"
+    assert prepare_fenced_html(has_base_sp, "https://example.org/", false) == has_base_sp
+    let has_base_tab = "<head><base\thref=\"https://cdn.example.org/\"></head><body>ok</body>"
+    assert prepare_fenced_html(has_base_tab, "https://example.org/", false) == has_base_tab
+
+    // Escapes quotes/XSS breakout in final_url
+    let evil_url = "https://example.org/?q=\" onclick=\"alert(1)&x='<>'"
+    let p3 = prepare_fenced_html("<head></head>", evil_url, false)
+    assert !p3.contains("\" onclick=\"")
+    assert p3.contains("&quot; onclick=&quot;alert(1)&amp;x=&#39;&lt;&gt;&#39;")
+    assert html_escape_attr("a&b\"c'd<e>f") == "a&amp;b&quot;c&#39;d&lt;e&gt;f"
+}
+
+test "tier1 fence: strip_remote_img_src neutralizes remote images and preserves alt/data URIs" {
+    let p1 = "<p>Hi</p><img src=\"http://169.254.169.254/x.png\" alt=\"meta\" width=\"10\">"
+    let p2 = "<IMG alt=\"a > b\" SRC='https://evil.com/a.jpg' height='20'><img src=//evil.com/b.png alt=\"proto-rel\">"
+    let p3 = "<img src = \"  HTTPS://evil.com/c.png\"><img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"inline\">"
+    let p4 = "<img data-src=\"https://evil.com/lazy.png\" alt=\"lazy\"><img src=\"/rel/pic.png\" alt=\"rel\"><img src=\"file:///etc/passwd\" alt=\"local\">"
+    let html = "${p1}${p2}${p3}${p4}"
+    let stripped = strip_remote_img_src(html)
+    assert stripped.contains("data-fenced-src=\"http://169.254.169.254/x.png\" alt=\"meta\" width=\"10\"")
+    assert stripped.contains("data-fenced-src='https://evil.com/a.jpg' height='20'")
+    assert stripped.contains("data-fenced-src=//evil.com/b.png alt=\"proto-rel\"")
+    assert stripped.contains("data-fenced-src = \"  HTTPS://evil.com/c.png\"")
+    assert stripped.contains("data-fenced-src=\"/rel/pic.png\" alt=\"rel\"")
+    assert stripped.contains("data-fenced-src=\"file:///etc/passwd\" alt=\"local\"")
+    assert stripped.contains("<img src=\"data:image/png;base64,iVBORw0KGgo=\" alt=\"inline\">")
+    assert stripped.contains("<img data-src=\"https://evil.com/lazy.png\" alt=\"lazy\">")
+    assert !stripped.contains(" src=\"http://169.254.169.254")
+    assert !stripped.contains(" SRC='https://evil.com")
+    assert !stripped.contains(" src=//evil.com")
+
+    // prepare_fenced_html runs strip_remote_img_src when enabled (including malformed pre-<head> <img>)
+    let full = prepare_fenced_html("<html><img src=\"http://169.254.169.254/pre.png\"><head></head><body><img src=\"https://evil.com/p.png\"></body></html>", "https://example.org/", true)
+    assert full.contains("<base href=\"https://example.org/\">")
+    assert full.contains("data-fenced-src=\"http://169.254.169.254/pre.png\"")
+    assert full.contains("data-fenced-src=\"https://evil.com/p.png\"")
+    assert !full.contains(" src=\"http://169.254.169.254/pre.png\"")
+}
+
+test "tier1 fence: fenced bareweb dump/screenshot/multi-dump args always force --no-css and --no-js" {
+    provide { std.sys.Host } {
+        let aggressive_cfg = BarewebConfig {
+            profile: .Privacy,
+            js: .ForceOn,
+            no_css: false,
+            include_chrome: true,
+            viewport_w: 1440u32,
+            viewport_h: 900u32,
+            timeout_secs: 20u32,
+            max_bytes: 2_097_152u64,
+            stats: true,
+        }
+        let snap1 = "file:///tmp/bk-snap/page1.html"
+        let snap2 = "file:///tmp/bk-snap/page2.html"
+
+        // Dump args force --no-js and --no-css and never emit --js
+        let dump_args = build_fenced_bareweb_dump_args(snap1, .Markdown, aggressive_cfg)?
+        assert dump_args.contains("--no-js")
+        assert dump_args.contains("--no-css")
+        assert !dump_args.contains("--js")
+        assert dump_args.contains("--profile") && dump_args.contains("privacy")
+        assert dump_args.contains("--dump") && dump_args.contains("markdown")
+        assert dump_args.contains("--stats")
+        assert dump_args[dump_args.len() - 1u64] == snap1
+
+        // Screenshot args force --no-js and --no-css and validate output path
+        let td = std.r#test.TempDir.with_prefix("bk-fenced-shot-")?
+        defer { let _ = try td.close() }
+        let out_png = std.path.join(td.path(), "fenced.png")
+        let shot_args = build_fenced_bareweb_screenshot_args(snap1, out_png, aggressive_cfg)?
+        assert shot_args.contains("--no-js") && shot_args.contains("--no-css")
+        assert !shot_args.contains("--js")
+        assert shot_args.contains("--chrome")
+        assert shot_args.contains("--screenshot") && shot_args.contains(out_png)
+        assert shot_args.contains("--viewport") && shot_args.contains("1440x900")
+        assert shot_args[shot_args.len() - 1u64] == snap1
+        assert (try build_fenced_bareweb_screenshot_args(snap1, "../escape.png", aggressive_cfg)).is_err()
+
+        // Multi-dump args force --no-js/--no-css and clamp jobs 1..=64
+        let snaps: Vec<str> = [snap1, snap2]
+        let multi_hi = build_fenced_bareweb_multi_dump_args(snaps.view_of(), .Agent, 500u32, aggressive_cfg)?
+        assert multi_hi.contains("--no-js") && multi_hi.contains("--no-css") && !multi_hi.contains("--js")
+        assert multi_hi.contains("-j") && multi_hi.contains("64")
+        let multi_lo = build_fenced_bareweb_multi_dump_args(snaps.view_of(), .Links, 0u32, aggressive_cfg)?
+        assert multi_lo.contains("-j") && multi_lo.contains("1")
+
+        // Rejects non-file URLs, traversal, non-.html, query, fragment, backslash, NUL
+        let bad_urls: [str; 9] = [
+            "https://example.org/page.html",
+            "http://127.0.0.1/page.html",
+            "file:///tmp/../etc/passwd.html",
+            "file:///tmp/page.txt",
+            "file:///tmp/page.html?x=1",
+            "file:///tmp/page.html#top",
+            "file:///tmp\\page.html",
+            "file:///tmp/bad\x00.html",
+            "file:////evil/share/page.html",
+        ]
+        for bu in bad_urls {
+            assert (try validate_fenced_snapshot_file_url(bu)).is_err()
+            assert (try build_fenced_bareweb_dump_args(bu, .Markdown, aggressive_cfg)).is_err()
+        }
+        let empty: Vec<str> = []
+        assert (try build_fenced_bareweb_multi_dump_args(empty.view_of(), .Markdown, 2u32, aggressive_cfg)).is_err()
+
+        // Verify backwards-compatible default fields on BarewebConfig/BrowseRequest/BarewebRunResult/TwoTierBrowseResult
+        let def_cfg = BarewebConfig {}
+        assert def_cfg.max_redirects == 5u64
+        let def_req = BrowseRequest { url: "https://example.org" }
+        assert def_req.max_redirects == 5u64
+        let def_run = BarewebRunResult {}
+        assert def_run.final_url == "" && def_run.redirects_followed == 0u64 && def_run.resolved_ip_v4 == ""
+        let def_two = TwoTierBrowseResult {}
+        assert def_two.final_url == "" && def_two.redirects_followed == 0u64
+    }
+}
+
+priv fn fenced_redir_resp(loc: str) -> bloodkit.http.HttpResponse {
+    let r = bloodkit.http.HttpResponse {
+        status: 302u16,
+        status_text: "Found",
+        content_type: "text/plain",
+        body: "",
+    }
+    match bloodkit.http.with_header(r, "Location", loc) {
+        .Ok(r2) => r2
+        .Err(_) => r
+    }
+}
+
+priv fn fenced_loopback_handler(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    if req.path == "/redir-ok" { return fenced_redir_resp("/final-page") }
+    if req.path == "/redir-meta" { return fenced_redir_resp("http://169.254.169.254/latest/meta-data/") }
+    if req.path == "/redir-rfc1918" { return fenced_redir_resp("http://10.0.0.1/internal") }
+    if req.path == "/redir-hop-a" { return fenced_redir_resp("https://accounts.example.org/login") }
+    if req.path == "/redir-hop-p" { return fenced_redir_resp("https://api.stripe.com/v1/charges") }
+    if req.path == "/redir-hop-f" { return fenced_redir_resp("file:///etc/passwd") }
+    if req.path == "/redir-loop" { return fenced_redir_resp("/redir-loop") }
+    if req.path == "/final-page" {
+        let html = "<!doctype html><html><head><title>Final</title></head><body><h1>Fenced Final</h1><p><a href=\"/docs\">Docs</a></p><img src=\"http://169.254.169.254/leak.png\" alt=\"Logo\"></body></html>"
+        return bloodkit.http.html_response(200u16, html)
+    }
+    if req.path == "/page-b" {
+        return bloodkit.http.html_response(200u16, "<!doctype html><html><head><title>B</title></head><body><h1>Page B</h1></body></html>")
+    }
+    bloodkit.http.error_response(404u16, "not found")
+}
+
+test "live fenced Tier-1 pipeline: redirect-hop SSRF/TLS fence, offline file:// render, cleanup & Env.Empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let td = std.r#test.TempDir.with_prefix("bk-t1-live-")?
+        defer { let _ = try td.close() }
+
+        // Stub verifies it ONLY receives --no-js, --no-css, and a file:///tmp/bk-t1-snap-*.html snapshot
+        // containing injected <base href>, and captures snapshot content for assertion
+        let stub = std.path.join(td.path(), "bareweb-fenced-stub")
+        let script = "#!/bin/sh\nmode=\"\"\nout=\"\"\nsnap=\"\"\nfor a in \"$$@\"; do\n  if [ \"$$mode\" = \"shot\" ]; then out=\"$$a\"; mode=\"\"; fi\n  if [ \"$$a\" = \"--screenshot\" ]; then mode=\"shot\"; fi\n  case \"$$a\" in\n    file://*) snap=\"$${a#file://}\" ;;\n  esac\ndone\nif [ -n \"$$out\" ]; then\n  printf '\\211PNG\\r\\n\\032\\nFENCED' > \"$$out\"\n  echo \"SHOT_SNAP: $$snap\"\n  cat \"$$snap\"\n  exit 0\nfi\necho \"ARGS: $$*\"\necho \"SNAP_PATH: $$snap\"\ncat \"$$snap\"\n"
+        write_executable_stub(stub, script)?
+
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let srv_cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port, max_keepalive_requests: 1u64 }
+        let base = "http://127.0.0.1:${port}"
+        let cfg = BarewebConfig { allow_loopback: true, js: .ForceOn, no_css: false, max_redirects: 2u64 }
+
+        // Server handles:
+        // 1-2: /redir-ok -> /final-page (dump)
+        // 3: /redir-metadata (blocked on hop)
+        // 4: /redir-private (blocked on hop)
+        // 5: /redir-auth (blocked on hop)
+        // 6: /redir-pay (blocked on hop)
+        // 7: /redir-file (blocked on hop)
+        // 8-10: /redir-loop (3 requests with max_redirects=2 -> too_many_redirects)
+        // 11: /final-page (screenshot, strips remote <img>)
+        // 12-13: /final-page + /page-b (multi-dump under Env.Empty)
+        scope {
+            let srv = fork {
+                let _ = provide { std.sys.Poll.Live } {
+                    bloodkit.http.serve_loop(listener, srv_cfg, 13u64, fenced_loopback_handler)
+                }
+            }
+
+            // 1. Safe redirect followed; stub receives --no-js --no-css + file:///tmp/... with <base href>
+            let r_ok_res = try run_bareweb_dump_fenced(stub, "${base}/redir-ok", .Markdown, cfg.clone())
+            assert r_ok_res is .Ok(r_ok)
+                && r_ok.ok
+                && r_ok.exit_code == 0i32
+                && r_ok.final_url == "${base}/final-page"
+                && r_ok.redirects_followed == 1u64
+                && r_ok.resolved_ip_v4 == "127.0.0.1"
+                && r_ok.http_status == 200u16
+                && r_ok.stdout.contains("--no-js")
+                && r_ok.stdout.contains("--no-css")
+                && !r_ok.stdout.contains(" --js ")
+                && r_ok.stdout.contains("<base href=\"${base}/final-page\">")
+            if r_ok_res is .Ok(r_ok_v) {
+                // Verify temporary snapshot file was removed via defer after bareweb exited
+                for line in r_ok_v.stdout.lines() {
+                    if line.starts_with("SNAP_PATH: ") {
+                        let sp = line[11u64..line.len()].trim()
+                        assert !sp.is_empty() && (try std.sys.Fs.stat(sp)).is_err()
+                    }
+                }
+            }
+
+            // 2. Malicious redirect hops MUST fail closed before connecting to target
+            let r_meta = try run_bareweb_dump_fenced(stub, "${base}/redir-meta", .Markdown, cfg.clone())
+            assert r_meta is .Err(e1) && e1.code == "unsafe_url"
+
+            let r_priv = try run_bareweb_dump_fenced(stub, "${base}/redir-rfc1918", .Markdown, cfg.clone())
+            assert r_priv is .Err(e2) && e2.code == "unsafe_url"
+
+            let r_auth = try run_bareweb_dump_fenced(stub, "${base}/redir-hop-a", .Markdown, cfg.clone())
+            assert r_auth is .Err(e3) && e3.code == "tls_fence_auth"
+
+            let r_pay = try run_bareweb_dump_fenced(stub, "${base}/redir-hop-p", .Markdown, cfg.clone())
+            assert r_pay is .Err(e4) && e4.code == "tls_fence_payment"
+
+            let r_file = try run_bareweb_dump_fenced(stub, "${base}/redir-hop-f", .Markdown, cfg.clone())
+            assert r_file is .Err(e5) && e5.code == "invalid_redirect"
+
+            let r_loop = try run_bareweb_dump_fenced(stub, "${base}/redir-loop", .Markdown, cfg.clone())
+            assert r_loop is .Err(e6) && e6.code == "too_many_redirects"
+
+            // 3. Fenced screenshot strips remote <img src="http://169.254.169.254/leak.png">
+            let shot_out = std.path.join(td.path(), "fenced-live.png")
+            let r_shot_res = try run_bareweb_screenshot_fenced(stub, "${base}/final-page", shot_out, cfg.clone())
+            assert r_shot_res is .Ok(r_shot)
+                && r_shot.ok
+                && r_shot.http_status == 200u16
+                && r_shot.stdout.contains("data-fenced-src=\"http://169.254.169.254/leak.png\"")
+                && !r_shot.stdout.contains(" src=\"http://169.254.169.254/leak.png\"")
+            assert (try std.sys.Fs.stat(shot_out)) is .Ok(st) && st.len > 0u64
+
+            // 4. Multi-dump works even under provide { std.sys.Env.Empty } (decidy compatibility)
+            let batch: Vec<str> = ["${base}/final-page", "${base}/page-b"]
+            let r_multi_res = provide { std.sys.Env.Empty } {
+                try run_bareweb_multi_dump_fenced(stub, batch.view_of(), .Links, 2u32, cfg.clone())
+            }
+            assert r_multi_res is .Ok(r_multi) && r_multi.ok && r_multi.stdout.contains("-j 2") && r_multi.stdout.contains("--no-js")
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+
+        // 5. browse_two_tier_fenced rejects SSRF fail-closed and escalates auth/payment to Tier-2 Chromium
+        assert (try browse_two_tier_fenced(BrowseRequest { url: "http://169.254.169.254/" }, td.path())).is_err()
+        let esc_auth = browse_two_tier_fenced(BrowseRequest { url: "https://example.org/login" }, td.path())?
+        assert esc_auth.tier_used is .Tier2Chromium && esc_auth.escalation is .AuthOrSessionRequired && !esc_auth.tier1_attempted
+        let esc_pay = browse_two_tier_fenced(BrowseRequest { url: "https://api.stripe.com/v1/charges" }, td.path())?
+        assert esc_pay.tier_used is .Tier2Chromium && esc_pay.escalation is .AuthOrSessionRequired && !esc_pay.tier1_attempted
+    }
+}
