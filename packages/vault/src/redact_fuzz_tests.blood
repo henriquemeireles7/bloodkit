@@ -1,0 +1,536 @@
+namespace bloodkit.vault
+
+// Dead-simple reference scanner: tries all 8 matchers at every byte offset 0..n
+// with NO ScanMemo, NO email_skip/jwt_skip, NO has_at gate, NO REDACT_TRIGGER_LUT,
+// NO may_match_at gate, and NO find_first_secret handoff.
+priv fn ref_match_at(bs: [u8], pos: u64, floor: u64) -> (u64, u64, str) {
+    let (hs, he, hrepl) = match_header_or_query_secret(bs, pos, floor)
+    if he > hs { return (hs, he, hrepl) }
+
+    let p_end = match_pem_end(bs, pos)
+    if p_end > pos { return (pos, p_end, REDACTED_MARKER) }
+
+    let (a_end, a_repl) = match_auth_header(bs, pos, floor)
+    if a_end > pos { return (pos, a_end, a_repl) }
+
+    let (j_end, _) = match_jwt_end(bs, pos, floor)
+    if j_end > pos { return (pos, j_end, REDACTED_MARKER) }
+
+    let k_end = match_prefixed_key_end(bs, pos, floor, bs[pos])
+    if k_end > pos { return (pos, k_end, REDACTED_MARKER) }
+
+    let c_end = match_card_end(bs, pos, floor)
+    if c_end > pos { return (pos, c_end, REDACTED_MARKER) }
+
+    let u_end = match_url_cred_end(bs, pos)
+    if u_end > pos { return (pos, u_end, "://[REDACTED]@") }
+
+    let (e_end, _) = match_email_end(bs, pos, floor)
+    if e_end > pos { return (pos, e_end, REDACTED_MARKER) }
+
+    (pos, pos, "")
+}
+
+priv fn ref_redact_secrets(text: str) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let copy_from: u64 = 0u64
+    while i < n {
+        let (start, end, repl) = ref_match_at(bs, i, copy_from)
+        if end > start {
+            if start > copy_from { out.push_bytes(bs[copy_from..start]) }
+            out.push_str(repl)
+            i = end
+            copy_from = i
+        } else {
+            i += 1u64
+        }
+    }
+    if copy_from < n { out.push_bytes(bs[copy_from..n]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn ref_needs_redaction(text: str) -> bool {
+    let bs: [u8] = text
+    let n = bs.len
+    let i: u64 = 0u64
+    while i < n {
+        let (start, end, _) = ref_match_at(bs, i, 0u64)
+        if end > start { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn assert_diff_parity(s: str) needs { std.sys.Stdio } fails { VaultError } {
+    let actual = redact_secrets(s)
+    let expected = ref_redact_secrets(s)
+    if actual != expected {
+        std.sys.Stdio.eprintln("DIFF:\n  s=       [${s}]\n  actual=  [${actual}]\n  expected=[${expected}]")
+        fail make_err("diff_mismatch", "diff mismatch")
+    }
+    let got_needs = needs_redaction(s)
+    if got_needs != ref_needs_redaction(s) || got_needs != (expected != s) {
+        std.sys.Stdio.eprintln("NEEDS:\n  s=       [${s}]\n  actual=  [${actual}]\n  expected=[${expected}]")
+        fail make_err("needs_mismatch", "needs mismatch")
+    }
+    let twice = redact_secrets(actual)
+    if twice != actual {
+        std.sys.Stdio.eprintln("IDEMP:\n  s=     [${s}]\n  actual=[${actual}]\n  twice= [${twice}]")
+        fail make_err("idempotency_mismatch", "idempotency mismatch")
+    }
+    if needs_redaction(actual) {
+        std.sys.Stdio.eprintln("NEEDS2:\n  s=     [${s}]\n  actual=[${actual}]")
+        fail make_err("needs_after_redact", "needs after redact")
+    }
+}
+
+priv fn repeat_str(chunk: str, count: u64) -> str {
+    let cb: [u8] = chunk
+    let out = std.bytes.Bytes.with_capacity(cb.len * count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push_bytes(cb)
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn join2(a: str, b: str) -> str {
+    "${a}${b}"
+}
+
+priv fn join3(a: str, b: str, c: str) -> str {
+    "${a}${b}${c}"
+}
+
+priv fn make_sample_jwt(sig_tag: str) -> str {
+    let h = join2("eyJ", "hbGciOiJIUzI1NiJ9")
+    let p = join2("eyJ", "zdWIiOiJ1c2VyXzEyMyJ9")
+    "${h}.${p}.${sig_tag}"
+}
+
+priv fn make_sample_pem(body_tag: str) -> str {
+    let beg = join2("-----BEGIN ", "RSA PRIVATE KEY-----")
+    let end = join2("-----END ", "RSA PRIVATE KEY-----")
+    "${beg}\n${body_tag}\n${end}"
+}
+
+priv fn make_sample_card() -> str {
+    let a = "4111"
+    let b = "1111"
+    "${a}-${b}-${b}-${b}"
+}
+
+priv fn make_sample_url_cred(pw_tag: str) -> str {
+    let scheme = "postgres"
+    let user = "admin"
+    "${scheme}://${user}:${pw_tag}@db.internal:5432/app"
+}
+
+// Helper table of (secret_text, payload_marker) spanning every secret family.
+priv fn build_secret_catalog() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push((join2("sk-", "legacy991122"), "legacy991122"))
+    out.push((join2("sk_live_", "stripe223344"), "stripe223344"))
+    out.push((join2("sk_test_", "sttest334455"), "sttest334455"))
+    out.push((join2("sk-proj-", "oaproj445566"), "oaproj445566"))
+    out.push((join2("sk-ant-", "anthro556677"), "anthro556677"))
+    out.push((join2("sk-or-", "openrt667788"), "openrt667788"))
+    out.push((join2("sk-svcacct-", "svcact778899"), "svcact778899"))
+    out.push((join2("sk-admin-", "admint889900"), "admint889900"))
+    out.push((join2("pk_live_", "publiv112233"), "publiv112233"))
+    out.push((join2("rk_live_", "restlv223344"), "restlv223344"))
+    out.push((join2("ghp_", "ghpat112233a"), "ghpat112233a"))
+    out.push((join2("gho_", "ghoau223344b"), "ghoau223344b"))
+    out.push((join2("ghu_", "ghusr334455c"), "ghusr334455c"))
+    out.push((join2("ghs_", "ghsrv445566d"), "ghsrv445566d"))
+    out.push((join2("ghr_", "ghref556677e"), "ghref556677e"))
+    out.push((join2("github_pat_", "ghfpat667788"), "ghfpat667788"))
+    out.push((join2("glpat-", "glabpt778899"), "glabpt778899"))
+    out.push((join2("xoxb-", "slkbot112233"), "slkbot112233"))
+    out.push((join2("xoxp-", "slkusr223344"), "slkusr223344"))
+    out.push((join2("xoxa-", "slkapp334455"), "slkapp334455"))
+    out.push((join2("xoxr-", "slkref445566"), "slkref445566"))
+    out.push((join2("xoxs-", "slksec556677"), "slksec556677"))
+    out.push((join2("xoxe-", "slkent667788"), "slkent667788"))
+    out.push((join2("xapp-", "slkcon778899"), "slkcon778899"))
+    out.push((join2("AKIA", "AWSKEY11223344"), "AWSKEY11223344"))
+    out.push((join2("ASIA", "AWSTMP22334455"), "AWSTMP22334455"))
+    out.push((join2("AIza", "GOOGKY33445566"), "GOOGKY33445566"))
+    out.push((join2("whsec_", "hooksc44556677"), "hooksc44556677"))
+    out.push((join2("Bearer ", "brtok889900aa"), "brtok889900aa"))
+    out.push((join2("Basic ", "dXNlcjpwYXNzOTk"), "dXNlcjpwYXNzOTk"))
+    out.push((make_sample_jwt("sig_jwt_776655"), "sig_jwt_776655"))
+    out.push((make_sample_pem("MIIEpAIBAAKCAQEA998877"), "MIIEpAIBAAKCAQEA998877"))
+    out.push((join2("x-api-key: ", "xhdrval1122"), "xhdrval1122"))
+    out.push((join2("x-goog-api-key: ", "xgooval2233"), "xgooval2233"))
+    out.push((join2("xi-api-key: ", "xielval3344"), "xielval3344"))
+    out.push((join2("api-key: ", "apikval4455"), "apikval4455"))
+    out.push((join2("api_key=", "apiuval5566"), "apiuval5566"))
+    out.push((join2("apikey=", "apifval6677"), "apifval6677"))
+    out.push((join2("?key=", "qkeyval7788"), "qkeyval7788"))
+    out.push((join2("&key=", "akeyval8899"), "akeyval8899"))
+    out.push((make_sample_url_cred("dbpass990011"), "dbpass990011"))
+    out.push((make_sample_card(), "4111-1111"))
+    out.push(("alice.ops@example.com", "alice.ops@example.com"))
+    out
+}
+
+priv fn build_boundary_secrets() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push((join2("sk-proj-", "bndproj112233"), "bndproj112233"))
+    out.push((join2("sk_live_", "bndlive223344"), "bndlive223344"))
+    out.push((join2("ghp_", "bndghp33445566"), "bndghp33445566"))
+    out.push((join2("AKIA", "BNDAWS44556677"), "BNDAWS44556677"))
+    out.push((join2("Bearer ", "bndbrtok556677"), "bndbrtok556677"))
+    out.push((join2("Basic ", "bndbsctok667788"), "bndbsctok667788"))
+    out.push((make_sample_jwt("bndjwtsig778899"), "bndjwtsig778899"))
+    out.push(("alice@example.com", "alice@example.com"))
+    out.push((make_sample_pem("MIIEpAIBAAKBND889900"), "MIIEpAIBAAKBND889900"))
+    out.push((make_sample_url_cred("bnddbpw990011"), "bnddbpw990011"))
+    out.push((make_sample_card(), "4111-1111"))
+    out.push((join2("x-api-key: ", "bndhdrval0011"), "bndhdrval0011"))
+    out
+}
+
+priv fn build_junk_prefixes() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(repeat_str("a-", 128u64))
+    out.push(join2(repeat_str("a-", 64u64), "x@bad"))
+    out.push(repeat_str("a.b.", 48u64))
+    out.push(repeat_str("a_b_", 48u64))
+    out.push(repeat_str("eyJ-", 32u64))
+    out.push("eyJ0123456789.short.")
+    out.push("eyJ01234567890123456789")
+    out.push("eyJ012345.eyJ0123456789")
+    out.push(join2("-----BEGIN ", "FAKE-----"))
+    out
+}
+
+priv fn build_all_separators() -> Vec<str> {
+    [
+        "", "-", "_", ".", "=", ":", "/", "@",
+        " ", "\t", "\n", "?", "&", ",", "\"", "'",
+    ]
+}
+
+priv fn is_clean_boundary_sep(sep: str) -> bool {
+    sep == " " || sep == "\t" || sep == "\n" || sep == "," || sep == "\"" || sep == "'"
+}
+
+priv fn next_rand(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    state = x
+    x
+}
+
+priv fn pick_str(items: Vec<str>, mut rng: u64) -> str {
+    let idx = next_rand(mut rng) % items.len()
+    items[idx].clone()
+}
+
+priv fn build_fuzz_tokens() -> Vec<str> {
+    let out: Vec<str> = []
+    // Junk & near-miss tokens
+    out.push("a-a-a-a-a-a")
+    out.push("x-y-z@bad")
+    out.push("foo.bar.baz@invalid")
+    out.push("eyJ-eyJ-eyJ")
+    out.push("eyJ0123456789.short.")
+    out.push("eyJ01234567890123456789")
+    out.push("eyJ012345.eyJ0123456789")
+    out.push(join2("-----BEGIN ", "FAKE-----"))
+    out.push("x-api-key: ab")
+    out.push("api-key: [REDACTED]")
+    out.push("postgres://[REDACTED]@host:5432/db")
+    out.push("Bearer [REDACTED]")
+    out.push("1735344000000")
+    out.push("41111111111111119999")
+    out.push("my_pk_users_id")
+    out.push("idx_rk_orders")
+    out.push("sk-123")
+    out.push("ghp_123")
+    out.push("http://plain.example.com/path")
+    // Multibyte UTF-8 tokens (2-byte, 3-byte, 4-byte)
+    out.push("café")
+    out.push("łódź")
+    out.push("ąę")
+    out.push("€99")
+    out.push("中文")
+    out.push("—")
+    out.push("🚀")
+    out.push("𝄞")
+    // Real secrets across all families
+    let catalog = build_secret_catalog()
+    let i: u64 = 0u64
+    while i < catalog.len() {
+        let (sec, _) = catalog[i]
+        out.push(sec.clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn synth_fuzz_case(
+    tokens: Vec<str>,
+    seps: Vec<str>,
+    mut rng: u64,
+    parts: u64,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    let j: u64 = 0u64
+    while j < parts {
+        if j > 0u64 {
+            out.push_str(pick_str(seps, mut rng))
+        }
+        out.push_str(pick_str(tokens, mut rng))
+        j += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "fuzz-1: LUT disjointness, overlapping prefixes, and multi-trigger bytes matrix" {
+  provide { std.sys.Host } {
+    // Verify REDACT_TRIGGER_LUT invariant: outside TRIG_HDR, no byte sets 2+ else-if bits.
+    let idx: u64 = 0u64
+    while idx < 256u64 {
+        let non_hdr = REDACT_TRIGGER_LUT[idx] & (0xffu8 ^ TRIG_HDR)
+        if non_hdr != 0u8 {
+            assert (non_hdr & (non_hdr - 1u8)) == 0u8
+        }
+        idx += 1u64
+    }
+
+    // All secret families individually + short edge cases (len 0..6)
+    let short_cases: Vec<str> = ["", "a", "sk-", "a@b", "a@b.", "a@b.c", "a@b.cd"]
+    for sc in short_cases {
+        assert_diff_parity(sc)?
+    }
+
+    let catalog = build_secret_catalog()
+    let i: u64 = 0u64
+    while i < catalog.len() {
+        let (sec, marker) = catalog[i]
+        assert_diff_parity(sec)?
+        let red = redact_secrets(sec)
+        assert !red.contains(marker)
+        assert needs_redaction(sec)
+        i += 1u64
+    }
+
+    // Multi-trigger bytes ('x' = TRIG_HDR|TRIG_KEY, 'A' = TRIG_HDR|TRIG_KEY) and overlapping prefixes
+    let xoxb = join2("xoxb-", "overlap112233")
+    let xapp = join2("xapp-", "overlap223344")
+    let akia = join2("AKIA", "OVERLAP33445566")
+    let asia = join2("ASIA", "OVERLAP44556677")
+    let aiza = join2("AIza", "OVERLAP55667788")
+    let skp = join2("sk-proj-", "overlap667788")
+    let skl = join2("sk_live_", "overlap778899")
+    let ghp = join2("ghp_", "overlap889900")
+    let jwt = make_sample_jwt("ovlpjwt990011")
+    let pem = make_sample_pem("MIIEpOVLP112233")
+    let ucred = make_sample_url_cred("ovlpdbpw223344")
+
+    let multi_cases: Vec<str> = [
+        "x-api-key: ${xoxb}",
+        "x-api-key-${xoxb}",
+        "x-api-key=${xoxb}",
+        "x-api-key: ab ${xoxb}",
+        "x-api-key@example.com",
+        "x-api-key: ${xoxb}@example.com",
+        "x-goog-api-key-${xapp}",
+        "xi-api-key: ab ${xapp}",
+        "API-KEY: ${akia}",
+        "API-KEY-${akia}",
+        "API-KEY: ab ${akia}",
+        "API-KEY@example.com",
+        "API_KEY=${asia} ${aiza}",
+        "AKIA_notshort ${akia}",
+        "${xoxb}@example.com",
+        "${akia}@example.com",
+        "${skp}@example.com",
+        "sk-${skp}",
+        "sk_live_${skl}",
+        "Bearer ${skp}",
+        "Basic ${ghp}",
+        "Bearer ${jwt}",
+        "${jwt}.${jwt}",
+        "x-api-key: ${jwt}",
+        "x-api-key: ${pem}",
+        "${ucred} ${xoxb}",
+        "postgres://[REDACTED]@db.internal:5432/app",
+        "postgres://[REDACTED]:realpass99@db.internal:5432/app",
+        "x-api-key: [REDACTED] ${akia}",
+        "${make_sample_card()}x-api-key: xhdrval1122",
+        "${make_sample_card()}alice@example.com",
+        "path@example.com..${make_sample_card()}",
+        "${pem}x-api-key: xhdrval1122",
+        "url?key=${skp}&key=${ghp}&api_key=${akia}&apikey=${xoxb}",
+    ]
+    for mc in multi_cases {
+        assert_diff_parity(mc)?
+    }
+
+    // Back-to-back matrix across key separators for all catalog pairs (strided for speed)
+    let pair_seps: Vec<str> = ["", " ", ",", "-", "_", ".", "="]
+    let a: u64 = 0u64
+    while a < catalog.len() {
+        let b = (a * 7u64 + 3u64) % catalog.len()
+        let (sa, _) = catalog[a]
+        let (sb, _) = catalog[b]
+        for sep in pair_seps {
+            assert_diff_parity(join3(sa, sep, sb))?
+        }
+        a += 1u64
+    }
+  }
+}
+
+test "fuzz-2: boundary-adjacent secrets at 0-byte and 1-byte offsets after junk runs" {
+  provide { std.sys.Host } {
+    let junks = build_junk_prefixes()
+    let seps = build_all_separators()
+    let secrets = build_boundary_secrets()
+
+    let ji: u64 = 0u64
+    while ji < junks.len() {
+        let junk = junks[ji]
+        let si: u64 = 0u64
+        while si < seps.len() {
+            let sep = seps[si]
+            let ki: u64 = 0u64
+            while ki < secrets.len() {
+                let (sec, marker) = secrets[ki]
+                let sample = join3(junk, sep, sec)
+                assert_diff_parity(sample)?
+                if is_clean_boundary_sep(sep) {
+                    let red = redact_secrets(sample)
+                    assert !red.contains(marker)
+                }
+                ki += 1u64
+            }
+            si += 1u64
+        }
+        ji += 1u64
+    }
+
+    // Explicit 0-byte and 1-byte offset checks right after email_skip and jwt_skip boundaries
+    let jwt = make_sample_jwt("exact01sig")
+    let direct_cases: Vec<(str, str)> = [
+        ("a-a-a@bad alice@example.com", "alice@example.com"),
+        ("a-a-a@bad@alice@example.com", "alice@example.com"),
+        ("a-a-a@bad,alice@example.com", "alice@example.com"),
+        ("a-a-a@bad\nalice@example.com", "alice@example.com"),
+        ("a-a-a@bad:alice@example.com", "alice@example.com"),
+        ("a-a-a@bad/alice@example.com", "alice@example.com"),
+        ("eyJ-eyJ-eyJ ${jwt}", "exact01sig"),
+        ("eyJ-eyJ.${jwt}", "exact01sig"),
+        ("eyJ-eyJ-eyJ.${jwt}", "eyJhbGciOiJIUzI1NiJ9"),
+        ("eyJ-eyJ-eyJ,${jwt}", "exact01sig"),
+        ("eyJ0123456789.short.${jwt}", "exact01sig"),
+        ("eyJ012345.eyJ0123456789.${jwt}", "eyJhbGciOiJIUzI1NiJ9"),
+        ("eyJ012345.eyJ0123456789:${jwt}", "exact01sig"),
+        ("eyJ01234567890123456789.${jwt}", "eyJhbGciOiJIUzI1NiJ9"),
+        ("eyJ01234567890123456789:${jwt}", "exact01sig"),
+        (".alice@example.com", "alice@example.com"),
+        ("...alice@example.com", "alice@example.com"),
+        ("x-x-x@bad.x alice@example.com", "alice@example.com"),
+    ]
+    for (line, marker) in direct_cases {
+        assert_diff_parity(line)?
+        assert !redact_secrets(line).contains(marker)
+    }
+  }
+}
+
+test "fuzz-3: multibyte UTF-8 (2/3/4-byte) differential parity and valid UTF-8 preservation" {
+  provide { std.sys.Host } {
+    let utf8_chars: Vec<str> = ["é", "ł", "ą", "€", "中", "—", "🚀", "𝄞"]
+    let secrets = build_boundary_secrets()
+
+    for uc in utf8_chars {
+        for (sec, marker) in secrets {
+            // 0-byte offset before & after secret
+            let s0 = join3(uc, sec, uc)
+            assert_diff_parity(s0)?
+            let r0 = redact_secrets(s0)
+            assert !r0.contains(marker)
+            assert (try std.text.from_utf8_slice(r0)).is_ok()
+            assert r0.contains(uc)
+
+            // 1-byte space offset before & after secret
+            let s1 = "${uc} ${sec} ${uc}"
+            assert_diff_parity(s1)?
+            let r1 = redact_secrets(s1)
+            assert !r1.contains(marker)
+            assert (try std.text.from_utf8_slice(r1)).is_ok()
+            assert r1.contains(uc)
+
+            // Junk run + UTF-8 + 0-byte and 1-byte secret
+            let s_junk0 = "a-a-a@bad${uc}${sec}"
+            assert_diff_parity(s_junk0)?
+            let r_j0 = redact_secrets(s_junk0)
+            assert !r_j0.contains(marker)
+            assert (try std.text.from_utf8_slice(r_j0)).is_ok()
+
+            let s_junk1 = "eyJ-eyJ-eyJ${uc} ${sec}${uc}"
+            assert_diff_parity(s_junk1)?
+            let r_j1 = redact_secrets(s_junk1)
+            assert !r_j1.contains(marker)
+            assert (try std.text.from_utf8_slice(r_j1)).is_ok()
+        }
+
+        // UTF-8 embedded inside dashed and JWT junk runs
+        let mixed = "a-${uc}-a@bad ${uc}eyJ-${uc}-eyJ ${uc}alice@example.com${uc}"
+        assert_diff_parity(mixed)?
+        let r_mix = redact_secrets(mixed)
+        assert !r_mix.contains("alice@example.com")
+        assert r_mix.contains(uc)
+        assert (try std.text.from_utf8_slice(r_mix)).is_ok()
+    }
+  }
+}
+
+test "fuzz-4: deterministic xorshift64 PRNG differential fuzz suite (1,200 cases incl. 4 KiB)" {
+  provide { std.sys.Host } {
+    let tokens = build_fuzz_tokens()
+    let seps = build_all_separators()
+    let rng: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+    // 1,000 varied short/medium/long composite cases (1..16 segments)
+    let case_idx: u64 = 0u64
+    while case_idx < 1_000u64 {
+        let parts = 1u64 + (next_rand(mut rng) % 16u64)
+        let s = synth_fuzz_case(tokens, seps, mut rng, parts)
+        assert_diff_parity(s)?
+        case_idx += 1u64
+    }
+
+    // 200 long (~4 KiB) adversarial inputs with long junk runs and trailing secrets
+    let long_junks = build_junk_prefixes()
+    let long_secrets = build_boundary_secrets()
+    let li: u64 = 0u64
+    while li < 200u64 {
+        let out = std.bytes.Bytes.with_capacity(4_608u64)
+        while out.len() < 4_096u64 {
+            let jk = long_junks[next_rand(mut rng) % long_junks.len()]
+            out.push_str(jk)
+            out.push_str(pick_str(seps, mut rng))
+            out.push_str(pick_str(tokens, mut rng))
+            out.push_str(pick_str(seps, mut rng))
+        }
+        let (tail_sec, _) = long_secrets[li % long_secrets.len()]
+        out.push_str(pick_str(seps, mut rng))
+        out.push_str(tail_sec)
+        let big = std.bytes.Bytes.into_str_lossy(move out)
+        assert_diff_parity(big)?
+        li += 1u64
+    }
+  }
+}

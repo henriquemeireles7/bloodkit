@@ -122,22 +122,22 @@ priv fn starts_with_exact(bs: [u8], pos: u64, needle: str) -> bool {
 }
 
 @inline
-priv fn is_boundary_before(bs: [u8], pos: u64) -> bool {
-    if pos == 0u64 { return true }
+priv fn is_boundary_before(bs: [u8], pos: u64, floor: u64) -> bool {
+    if pos <= floor { return true }
     let prev = bs[pos - 1u64]
     !(is_ascii_alnum(prev) || prev == '_')
 }
 
 @inline
-priv fn is_token_boundary_before(bs: [u8], pos: u64, allow_underscore: bool) -> bool {
-    if pos == 0u64 { return true }
+priv fn is_token_boundary_before(bs: [u8], pos: u64, floor: u64, allow_underscore: bool) -> bool {
+    if pos <= floor { return true }
     let prev = bs[pos - 1u64]
     if allow_underscore { !is_ascii_alnum(prev) } else { !(is_ascii_alnum(prev) || prev == '_') }
 }
 
 @inline
-priv fn is_header_boundary_before(bs: [u8], pos: u64) -> bool {
-    if pos == 0u64 { return true }
+priv fn is_header_boundary_before(bs: [u8], pos: u64, floor: u64) -> bool {
+    if pos <= floor { return true }
     let prev = bs[pos - 1u64]
     !(is_ascii_alnum(prev) || prev == '_' || prev == '-')
 }
@@ -148,29 +148,29 @@ priv fn is_param_val_stop(b: u8) -> bool {
         || b == '&' || b == '#' || b == '}' || b == ']' || b == ')' || b == '<' || b == '>' || b == '\\'
 }
 
-priv fn match_header_name_len(bs: [u8], pos: u64) -> (u64, bool) {
+priv fn match_header_name_len(bs: [u8], pos: u64, floor: u64) -> (u64, bool) {
     let b0 = to_lower_byte(bs[pos])
     if b0 == 'x' {
-        if !is_header_boundary_before(bs, pos) { return (0u64, false) }
+        if !is_header_boundary_before(bs, pos, floor) { return (0u64, false) }
         if starts_with_ci(bs, pos, "x-goog-api-key") { return (14u64, false) }
         if starts_with_ci(bs, pos, "xi-api-key") { return (10u64, false) }
         if starts_with_ci(bs, pos, "x-api-key") { return (9u64, false) }
         return (0u64, false)
     }
     if b0 == 'a' {
-        if !is_header_boundary_before(bs, pos) { return (0u64, false) }
+        if !is_header_boundary_before(bs, pos, floor) { return (0u64, false) }
         if starts_with_ci(bs, pos, "api-key") || starts_with_ci(bs, pos, "api_key") { return (7u64, false) }
         if starts_with_ci(bs, pos, "apikey") { return (6u64, false) }
         return (0u64, false)
     }
-    if b0 == 'k' && pos > 0u64 && (bs[pos - 1u64] == '?' || bs[pos - 1u64] == '&') {
+    if b0 == 'k' && pos > floor && (bs[pos - 1u64] == '?' || bs[pos - 1u64] == '&') {
         if starts_with_ci(bs, pos, "key=") { return (3u64, true) }
     }
     (0u64, false)
 }
 
-priv fn match_header_or_query_secret(bs: [u8], pos: u64) -> (u64, u64, str) {
-    let (nlen, eq_only) = match_header_name_len(bs, pos)
+priv fn match_header_or_query_secret(bs: [u8], pos: u64, floor: u64) -> (u64, u64, str) {
+    let (nlen, eq_only) = match_header_name_len(bs, pos, floor)
     if nlen == 0u64 { return (pos, pos, "") }
     let n = bs.len
     let i = pos + nlen
@@ -196,8 +196,8 @@ priv fn match_header_or_query_secret(bs: [u8], pos: u64) -> (u64, u64, str) {
     if i - val_start >= 4u64 { (val_start, i, REDACTED_MARKER) } else { (pos, pos, "") }
 }
 
-priv fn match_auth_header(bs: [u8], pos: u64) -> (u64, str) {
-    if !is_boundary_before(bs, pos) { return (pos, "") }
+priv fn match_auth_header(bs: [u8], pos: u64, floor: u64) -> (u64, str) {
+    if !is_boundary_before(bs, pos, floor) { return (pos, "") }
     let (prefix_len, repl) = if starts_with_ci(bs, pos, "bearer ") || starts_with_ci(bs, pos, "bearer\t") {
         (7u64, "Bearer [REDACTED]")
     } else if starts_with_ci(bs, pos, "basic ") || starts_with_ci(bs, pos, "basic\t") {
@@ -283,14 +283,14 @@ priv fn key_prefix_rule_other(bs: [u8], pos: u64, b0: u8) -> (u64, u64, bool) {
     }
 }
 
-priv fn match_prefixed_key_end(bs: [u8], pos: u64, b0: u8) -> u64 {
+priv fn match_prefixed_key_end(bs: [u8], pos: u64, floor: u64, b0: u8) -> u64 {
     let (plen, min_tail, allow_us) = match b0 {
         's' => key_prefix_rule_s(bs, pos)
         'g' => key_prefix_rule_g(bs, pos)
         'x' => key_prefix_rule_x(bs, pos)
         _ => key_prefix_rule_other(bs, pos, b0)
     }
-    if plen == 0u64 || !is_token_boundary_before(bs, pos, allow_us) { return pos }
+    if plen == 0u64 || !is_token_boundary_before(bs, pos, floor, allow_us) { return pos }
     scan_prefixed_token(bs, pos, plen, min_tail)
 }
 
@@ -304,8 +304,8 @@ priv struct ScanMemo {
 
 // Returns `(end, run_end)`: `end > pos` on a match, else `end == pos` and every start in
 // `[pos, run_end)` is a guaranteed non-match.
-priv fn match_jwt_end(bs: [u8], pos: u64) -> (u64, u64) {
-    if !is_boundary_before(bs, pos) { return (pos, pos) }
+priv fn match_jwt_end(bs: [u8], pos: u64, floor: u64) -> (u64, u64) {
+    if !is_boundary_before(bs, pos, floor) { return (pos, pos) }
     if !starts_with_exact(bs, pos, "eyJ") { return (pos, pos) }
     let n = bs.len
     let i = pos + 3u64
@@ -389,6 +389,7 @@ priv fn match_url_cred_end(bs: [u8], pos: u64) -> u64 {
         i += 1u64
     }
     if i == pos + 3u64 || i + 1u64 >= n || bs[i] != '@' { return pos }
+    if i - (pos + 3u64) == 10u64 && starts_with_exact(bs, pos + 3u64, REDACTED_MARKER) { return pos }
     let h = bs[i + 1u64]
     if !(is_ascii_alnum(h) || h == '[' || h == '-' || h == '_') { return pos }
     i + 1u64
@@ -396,8 +397,8 @@ priv fn match_url_cred_end(bs: [u8], pos: u64) -> u64 {
 
 // Returns `(end, run_end)`: `end > pos` on a match, else `end == pos` and every start in
 // `[pos, run_end)` is a guaranteed non-match (same local-part run, same '@', same domain).
-priv fn match_email_end(bs: [u8], pos: u64) -> (u64, u64) {
-    if !is_boundary_before(bs, pos) { return (pos, pos) }
+priv fn match_email_end(bs: [u8], pos: u64, floor: u64) -> (u64, u64) {
+    if !is_boundary_before(bs, pos, floor) { return (pos, pos) }
     let b0 = bs[pos]
     if !is_email_local_char(b0) || b0 == '.' { return (pos, pos) }
     let n = bs.len
@@ -417,6 +418,7 @@ priv fn match_email_domain_end(bs: [u8], at: u64) -> u64 {
     let dom_start = at + 1u64
     let j = dom_start
     while j < n && is_domain_char(bs[j]) {
+        if bs[j] == '.' && j > dom_start && bs[j - 1u64] == '.' { break }
         j += 1u64
     }
     while j > dom_start && (bs[j - 1u64] == '.' || bs[j - 1u64] == '-') {
@@ -459,10 +461,12 @@ priv fn luhn_valid_arr(digits: [u8; 20], n: u64) -> bool {
     sum % 10u64 == 0u64
 }
 
-priv fn match_card_end(bs: [u8], pos: u64) -> u64 {
+priv fn match_card_end(bs: [u8], pos: u64, floor: u64) -> u64 {
     let n = bs.len
     if pos + 13u64 > n { return pos }
-    if pos > 0u64 && is_ascii_digit(bs[pos - 1u64]) { return pos }
+    let first = bs[pos]
+    if first < '3' || first > '6' { return pos }
+    if pos > floor && is_ascii_digit(bs[pos - 1u64]) { return pos }
     let digits: [u8; 20] = [0u8; 20]
     let dlen: u64 = 0u64
     let sep: u8 = 0u8
@@ -489,38 +493,38 @@ priv fn match_card_end(bs: [u8], pos: u64) -> u64 {
     best_end
 }
 
-priv fn match_flagged_secret(mut memo: ScanMemo, bs: [u8], pos: u64, b: u8, flags: u8) -> (u64, u64, str) {
+priv fn match_flagged_secret(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, b: u8, flags: u8) -> (u64, u64, str) {
     if (flags & TRIG_HDR) != 0u8 {
-        let (hs, he, hrepl) = match_header_or_query_secret(bs, pos)
+        let (hs, he, hrepl) = match_header_or_query_secret(bs, pos, floor)
         if he > hs { return (hs, he, hrepl) }
     }
     if (flags & TRIG_PEM) != 0u8 {
         let p_end = match_pem_end(bs, pos)
         if p_end > pos { return (pos, p_end, REDACTED_MARKER) }
     } else if (flags & TRIG_AUTH) != 0u8 {
-        let (a_end, a_repl) = match_auth_header(bs, pos)
+        let (a_end, a_repl) = match_auth_header(bs, pos, floor)
         if a_end > pos { return (pos, a_end, a_repl) }
     } else if (flags & TRIG_JWT) != 0u8 {
         if pos >= memo.jwt_skip {
-            let (j_end, j_run) = match_jwt_end(bs, pos)
+            let (j_end, j_run) = match_jwt_end(bs, pos, floor)
             if j_end > pos { return (pos, j_end, REDACTED_MARKER) }
             memo.jwt_skip = j_run
         }
     } else if (flags & TRIG_KEY) != 0u8 {
-        let k_end = match_prefixed_key_end(bs, pos, b)
+        let k_end = match_prefixed_key_end(bs, pos, floor, b)
         if k_end > pos { return (pos, k_end, REDACTED_MARKER) }
     } else if (flags & TRIG_CARD) != 0u8 {
-        let c_end = match_card_end(bs, pos)
+        let c_end = match_card_end(bs, pos, floor)
         if c_end > pos { return (pos, c_end, REDACTED_MARKER) }
     }
     (pos, pos, "")
 }
 
-priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, has_at: bool) -> (u64, u64, str) {
+priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, has_at: bool) -> (u64, u64, str) {
     let b = bs[pos]
     let flags = REDACT_TRIGGER_LUT[b.to_u64()]
     if flags != 0u8 {
-        let (s, e, repl) = match_flagged_secret(mut memo, bs, pos, b, flags)
+        let (s, e, repl) = match_flagged_secret(mut memo, bs, pos, floor, b, flags)
         if e > s { return (s, e, repl) }
     }
     if has_at {
@@ -529,7 +533,7 @@ priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, has_at: bool) ->
             if u_end > pos { return (pos, u_end, "://[REDACTED]@") }
         }
         if pos >= memo.email_skip {
-            let (e_end, e_run) = match_email_end(bs, pos)
+            let (e_end, e_run) = match_email_end(bs, pos, floor)
             if e_end > pos { return (pos, e_end, REDACTED_MARKER) }
             memo.email_skip = e_run
         }
@@ -550,7 +554,7 @@ priv fn find_first_secret(mut memo: ScanMemo, bs: [u8], has_at: bool) -> (u64, u
     let i: u64 = 0u64
     while i < n {
         if may_match_at(memo, bs[i], i, has_at) {
-            let (s, e, repl) = match_secret_at(mut memo, bs, i, has_at)
+            let (s, e, repl) = match_secret_at(mut memo, bs, i, 0u64, has_at)
             if e > s { return (s, e, repl) }
         }
         i += 1u64
@@ -589,7 +593,7 @@ pub fn redact_secrets(text: str) -> str {
     let copy_from = i
     while i < n {
         let (start, end, repl) = if may_match_at(memo, bs[i], i, has_at) {
-            match_secret_at(mut memo, bs, i, has_at)
+            match_secret_at(mut memo, bs, i, copy_from, has_at)
         } else {
             (i, i, "")
         }
