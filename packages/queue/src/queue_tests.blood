@@ -319,6 +319,7 @@ test "FaultFs (SimFs): disk ENOSPC fault injection and power-loss crash recovery
     provide {
         std.sim.SimDisk,
         std.sys.SimFs,
+        std.sys.Clock.Live,
         std.sys.Random.Fixed,
     } {
         let db_path = "/sim/queue.db"

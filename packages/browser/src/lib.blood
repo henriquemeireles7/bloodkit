@@ -21,6 +21,13 @@ pub struct CdpVersionInfo {
     pub web_socket_debugger_url: str
 }
 
+@derive(Copy, Eq, Show)
+pub enum BrowserBackend {
+    Chromium,
+    BloodBrowser,
+    Auto,
+}
+
 @derive(Eq, Show)
 pub struct ZeroLeakCommand {
     pub cdp_json: str
@@ -45,11 +52,76 @@ priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Discovers a local Chromium/Chrome/Brave/Edge binary via `BLOODKIT_BROWSER_PATH` or `PATH`.
-pub fn discover_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("BLOODKIT_BROWSER_PATH") is .Some(env_path) {
-        let p = env_path.trim()
-        if file_exists(p) { return .Some(p) }
+/// Returns true when the binary path points to a `blood-browser` executable.
+pub fn is_blood_browser_binary(path: str) -> bool {
+    let base = std.path.file_name(path) ?? path.clone()
+    base.contains("blood-browser")
+}
+
+priv fn find_playwright_binary(cache_root: str, dir_prefix: str, rel_bin: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = match try std.sys.Fs.list(cache_root) {
+        .Ok(es) => es
+        .Err(_) => return .None
+    }
+    let best_name = ""
+    let best_path = ""
+    for ent in entries {
+        if !ent.name.starts_with(dir_prefix) { continue }
+        let cand = std.path.join(std.path.join(cache_root, ent.name), rel_bin)
+        if file_exists(cand) && (best_name.is_empty() || ent.name > best_name) {
+            best_name = ent.name.clone()
+            best_path = cand
+        }
+    }
+    if best_path.is_empty() { .None } else { .Some(best_path) }
+}
+
+priv fn discover_playwright_chromium() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    let cache_root = std.path.join(home.trim(), ".cache/ms-playwright")
+    if find_playwright_binary(cache_root, "chromium_headless_shell-", "chrome-headless-shell-linux64/chrome-headless-shell") is .Some(p) {
+        return .Some(p)
+    }
+    if find_playwright_binary(cache_root, "chromium_headless_shell-", "chrome-headless-shell-mac-arm64/chrome-headless-shell") is .Some(p) {
+        return .Some(p)
+    }
+    if find_playwright_binary(cache_root, "chromium-", "chrome-linux64/chrome") is .Some(p) {
+        return .Some(p)
+    }
+    find_playwright_binary(cache_root, "chromium-", "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")
+}
+
+priv fn env_path_dirs() -> Vec<str> needs { std.sys.Env } {
+    let dirs: Vec<str> = []
+    if std.sys.Env.var("PATH") is .Some(path_env) {
+        for dir in path_env.split(":") {
+            let clean = dir.trim()
+            if !clean.is_empty() { dirs.push(clean) }
+        }
+    }
+    dirs
+}
+
+priv fn discover_blood_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs = env_path_dirs()
+    dirs.push("/usr/local/bin")
+    dirs.push("/usr/bin")
+    for dir in dirs {
+        let cand = std.path.join(dir, "blood-browser")
+        if file_exists(cand) { return .Some(cand) }
+    }
+    let bench = "/tmp/blood-browser-bench/blood-browser-linux-x64"
+    if file_exists(bench) { return .Some(bench) }
+    .None
+}
+
+priv fn discover_system_chromium() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let mac_cands: Vec<str> = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ]
+    for mc in mac_cands {
+        if file_exists(mc) { return .Some(mc.clone()) }
     }
     let names: Vec<str> = [
         "chromium",
@@ -59,26 +131,69 @@ pub fn discover_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
         "brave-browser",
         "microsoft-edge",
     ]
-    let dirs: Vec<str> = []
-    if std.sys.Env.var("PATH") is .Some(path_env) {
-        for dir in path_env.split(":") {
-            let clean = dir.trim()
-            if !clean.is_empty() { dirs.push(clean) }
-        }
-    }
+    let dirs = env_path_dirs()
     dirs.push("/usr/bin")
     dirs.push("/usr/local/bin")
     dirs.push("/snap/bin")
-
     for name in names {
         for dir in dirs {
             let cand = std.path.join(dir, name)
-            if file_exists(cand) {
-                return .Some(cand)
-            }
+            if file_exists(cand) { return .Some(cand) }
         }
     }
     .None
+}
+
+/// Discovers a browser binary for the requested backend (`Chromium` default, `BloodBrowser`, or `Auto`).
+/// Always honors `BLOODKIT_BROWSER_PATH` first (works for both Chromium and `blood-browser`).
+pub fn discover_browser_for(backend: BrowserBackend) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODKIT_BROWSER_PATH") is .Some(env_path) {
+        let p = env_path.trim()
+        if file_exists(p) { return .Some(p) }
+    }
+    if backend is .BloodBrowser {
+        return discover_blood_browser()
+    }
+    if discover_playwright_chromium() is .Some(pw) {
+        return .Some(pw)
+    }
+    if discover_system_chromium() is .Some(sys) {
+        return .Some(sys)
+    }
+    if backend is .Auto {
+        return discover_blood_browser()
+    }
+    .None
+}
+
+/// Discovers a local Chromium/Chrome/Brave/Edge binary via `BLOODKIT_BROWSER_PATH`,
+/// Playwright cache (`chromium_headless_shell` / `chromium`), macOS `/Applications`, or `PATH`.
+pub fn discover_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    discover_browser_for(.Chromium)
+}
+
+/// Builds CDP launch arguments for either Chromium or `blood-browser`.
+pub fn browser_launch_args(
+    binary_path: str,
+    profile_dir: str,
+    headless: bool,
+    no_sandbox: bool,
+    allow_loopback: bool,
+) -> Vec<str> {
+    if is_blood_browser_binary(binary_path) {
+        let args: Vec<str> = [
+            "serve",
+            "--cdp",
+            "--remote-debugging-address=127.0.0.1",
+            "--remote-debugging-port=0",
+            "--user-data-dir=${profile_dir}",
+        ]
+        if allow_loopback {
+            args.push("--allow-private-networks")
+        }
+        return args
+    }
+    low_memory_chromium_args(profile_dir, headless, no_sandbox)
 }
 
 /// Builds safe, low-memory loopback-only Chromium launch arguments.

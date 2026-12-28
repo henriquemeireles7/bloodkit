@@ -1,0 +1,703 @@
+namespace bloodkit.browser
+
+// ---------------------------------------------------------------------------
+// Phase 1A: Live CDP Session Driver over Real Loopback RFC 6455 WebSocket
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct BrowserLaunchOpts {
+    pub binary_path: str = ""
+    pub backend: BrowserBackend = .Chromium
+    pub profile_base_dir: str = ""
+    pub profile_name: str = "default"
+    pub headless: bool = true
+    pub no_sandbox: bool = true
+    pub allow_loopback: bool = false
+    pub timeout_ms: i64 = 15_000i64
+}
+
+pub linear struct CdpSession {
+    priv child: std.sys.IoChild
+    priv ws_fd: std.os.Fd
+    priv rx_buf: std.bytes.Bytes
+    priv next_id: u64
+    pub port: u16
+    pub ws_path: str
+    pub session_id: str
+    pub target_id: str
+    pub allow_loopback: bool
+    pub timeout_ms: i64
+    pub profile_dir: str
+    priv owns_profile_dir: bool
+    pub is_blood_browser: bool
+    pub alive: bool
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn resolve_launch_binary(opts: BrowserLaunchOpts) -> str needs { std.sys.Env, std.sys.Fs } fails { BrowserError } {
+    let explicit = opts.binary_path.trim()
+    if !explicit.is_empty() {
+        if !file_exists(explicit) {
+            fail browser_err("binary_not_found", "explicit browser binary_path does not exist: ${explicit}")
+        }
+        return explicit
+    }
+    let .Some(found) = discover_browser_for(opts.backend) else {
+        fail browser_err("binary_not_found", "no local Chromium or blood-browser binary found")
+    }
+    found
+}
+
+priv fn prepare_profile_dir(opts: BrowserLaunchOpts) -> (str, bool) needs { std.sys.Fs, std.sys.Random } fails { BrowserError } {
+    let base = opts.profile_base_dir.trim()
+    if !base.is_empty() {
+        let dir = resolve_isolated_profile_dir(base, opts.profile_name)?
+        let _mk = try std.sys.Fs.make_dir_all(dir)
+        return (dir, false)
+    }
+    let rnd = match try std.sys.Random.bytes(8u64) {
+        .Ok(bs) => std.enc.hex_str(bs.view_of())
+        .Err(_) => "fallback"
+    }
+    let dir = "/tmp/bk-cdp-${opts.profile_name}-${rnd}"
+    let mk = try std.sys.Fs.make_dir_all(dir)
+    if mk is .Err(_) {
+        fail browser_err("profile_dir_failed", "failed creating temp browser profile directory")
+    }
+    (dir, true)
+}
+
+priv fn poll_devtools_active_port(
+    profile_dir: str,
+    timeout_ms: i64,
+) -> DevToolsPortInfo needs { std.sys.Fs, std.sys.Clock } fails { BrowserError } {
+    let port_file = std.path.join(profile_dir, "DevToolsActivePort")
+    let deadline = now_ms() + timeout_ms
+    while now_ms() < deadline {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(port_file)
+        if txt_opt is .Some(txt) {
+            if (try parse_devtools_active_port(txt)) is .Ok(info) {
+                return info
+            }
+        }
+        std.time.sleep(std.time.millis(15i64))
+    }
+    fail browser_err("launch_timeout", "timed out waiting for DevToolsActivePort in ${profile_dir}")
+}
+
+priv fn recv_some_deadline(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    want: u64,
+    deadline_ms: i64,
+) -> u64 needs { std.sys.Net, std.sys.Clock } fails { BrowserError } {
+    let spins: u64 = 0u64
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut buf, want) {
+            .Ok(n) => {
+                if n == 0u64 {
+                    fail browser_err("ws_eof", "CDP WebSocket peer closed connection")
+                }
+                return n
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if now_ms() >= deadline_ms {
+                        fail browser_err("ws_timeout", "timed out waiting for CDP WebSocket data")
+                    }
+                    let wait_ns = if spins < 10u64 { 200_000u64 } else { 2_000_000u64 }
+                    std.time.sleep(std.time.nanos(wait_ns))
+                    spins += 1u64
+                    continue
+                }
+                fail browser_err("ws_io", "CDP WebSocket recv I/O error")
+            }
+        }
+    }
+    0u64
+}
+
+priv fn send_all_fd(
+    fd: std.os.Fd,
+    data: [u8],
+    deadline_ms: i64,
+) needs { std.sys.Net, std.sys.Clock } fails { BrowserError } {
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    let off: u64 = 0u64
+    while off < tx.len() {
+        match try std.sys.Net.send_from(fd, tx, off) {
+            .Ok(n) => {
+                if n == 0u64 { fail browser_err("ws_eof", "CDP socket closed on send") }
+                off += n
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is .WouldBlock {
+                    if now_ms() >= deadline_ms { fail browser_err("ws_timeout", "CDP WebSocket send timed out") }
+                    std.time.sleep(std.time.nanos(500_000u64))
+                    continue
+                }
+                fail browser_err("ws_io", "CDP WebSocket send failed")
+            }
+        }
+    }
+}
+
+priv fn find_http_head_end(bs: [u8]) -> Option<u64> {
+    if bs.len < 4u64 { return .None }
+    let i: u64 = 0u64
+    let lim = bs.len - 3u64
+    while i < lim {
+        if bs[i] == '\r' && bs[i + 1u64] == '\n' && bs[i + 2u64] == '\r' && bs[i + 3u64] == '\n' {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn extract_ws_accept_header(head: str) -> str {
+    for line in head.lines() {
+        let low = std.text.ascii_lower_str(line)
+        if low.starts_with("sec-websocket-accept:") {
+            return line[21u64..line.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn connect_cdp_websocket(
+    port: u16,
+    ws_path: str,
+    timeout_ms: i64,
+    mut rx: std.bytes.Bytes,
+) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let addr = std.sys.SocketAddr.localhost(port)
+    let ts = std.os.Timespec { sec: timeout_ms / 1000i64, nsec: (timeout_ms % 1000i64) * 1_000_000i64 }
+    let fd = match move try std.sys.Net.connect(addr, .Some(ts)) {
+        .Ok(c) => move c
+        .Err(_) => fail browser_err("ws_connect_failed", "failed connecting to loopback CDP port ${port}")
+    }
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let nonce = match try std.sys.Random.bytes(16u64) {
+        .Ok(bs) => std.enc.base64_str(bs.view_of(), .Standard)
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            fail browser_err("rng_failed", "failed generating WebSocket handshake key")
+        }
+    }
+    let req = ws_build_handshake("127.0.0.1", port, ws_path, nonce)
+    let deadline = now_ms() + timeout_ms
+    let hs_res = try {
+        let req_bs: [u8] = req
+        send_all_fd(fd, req_bs, deadline)?
+        loop {
+            if find_http_head_end(rx.view_of()) is .Some(sep) {
+                let head = std.text.from_utf8_lossy(rx.view_of()[0u64..sep])
+                if !head.contains(" 101") {
+                    fail browser_err("ws_upgrade_failed", "CDP WebSocket upgrade did not return 101")
+                }
+                let accept = extract_ws_accept_header(head)
+                if !ws_verify_accept(nonce, accept) {
+                    fail browser_err("ws_accept_mismatch", "CDP Sec-WebSocket-Accept verification failed")
+                }
+                let rem = std.bytes.Bytes.with_capacity(rx.len() - (sep + 4u64))
+                if sep + 4u64 < rx.len() {
+                    rem.push_bytes(rx.view_of()[(sep + 4u64)..rx.len()])
+                }
+                rx = move rem
+                break
+            }
+            if rx.len() > 65_536u64 {
+                fail browser_err("ws_handshake_large", "WebSocket handshake response headers exceeded 64 KiB")
+            }
+            let _ = recv_some_deadline(fd, mut rx, 4096u64, deadline)?
+        }
+    }
+    if hs_res is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    move fd
+}
+
+priv fn consume_prefix(mut buf: std.bytes.Bytes, n: u64) {
+    if n >= buf.len() {
+        buf.clear()
+        return
+    }
+    let next = std.bytes.Bytes.with_capacity(buf.len() - n)
+    next.push_bytes(buf.view_of()[n..buf.len()])
+    buf = move next
+}
+
+priv fn ws_read_one_frame(
+    mut sess: CdpSession,
+    deadline_ms: i64,
+) -> WsFrame needs { std.sys.Net, std.sys.Clock } fails { BrowserError } {
+    loop {
+        if sess.rx_buf.len() >= 2u64 {
+            match try ws_decode_server_frame(sess.rx_buf.view_of()) {
+                .Ok(frame) => {
+                    consume_prefix(mut sess.rx_buf, frame.consumed)
+                    return frame
+                }
+                .Err(e) => {
+                    if e.code != "ws_truncated" { fail e }
+                }
+            }
+        }
+        let _ = recv_some_deadline(sess.ws_fd, mut sess.rx_buf, 65_536u64, deadline_ms)?
+    }
+    fail browser_err("ws_eof", "unreachable")
+}
+
+priv fn ws_read_text_message(
+    mut sess: CdpSession,
+    deadline_ms: i64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let msg = std.bytes.Bytes.with_capacity(4096u64)
+    let started = false
+    loop {
+        let frame = ws_read_one_frame(mut sess, deadline_ms)?
+        if frame.opcode == WS_OP_PING {
+            let pong = ws_encode_client_frame_op(WS_OP_PONG, frame.payload.view_of())?
+            send_all_fd(sess.ws_fd, pong.view_of(), deadline_ms)?
+            continue
+        }
+        if frame.opcode == WS_OP_PONG { continue }
+        if frame.opcode == WS_OP_CLOSE {
+            sess.alive = false
+            fail browser_err("ws_closed", "CDP server sent WebSocket close frame")
+        }
+        if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY || (started && frame.opcode == WS_OP_CONTINUATION) {
+            started = true
+            msg.push_bytes(frame.payload.view_of())
+            if frame.fin {
+                return std.bytes.Bytes.into_str_lossy(move msg)
+            }
+        }
+    }
+    ""
+}
+
+priv fn cdp_send_and_wait(
+    mut sess: CdpSession,
+    session_id: str,
+    method: str,
+    params_json: str,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    if !sess.alive {
+        fail browser_err("session_closed", "CDP session is no longer alive")
+    }
+    let id = sess.next_id
+    sess.next_id += 1u64
+    let cmd = cdp_build_session_command(id, session_id, method, params_json)
+    let cmd_bs: [u8] = cmd
+    let framed = ws_encode_client_frame(cmd_bs)?
+    let deadline = now_ms() + sess.timeout_ms
+    send_all_fd(sess.ws_fd, framed.view_of(), deadline)?
+    loop {
+        let txt = ws_read_text_message(mut sess, deadline)?
+        let parsed_id = try {
+            let c = std.json.Cursor.new(txt)
+            c.opt_u64("id")?
+        } catch { std.json.Bad { .. } => .None }
+        if parsed_id is .Some(rid) && rid == id {
+            let err_msg = try {
+                let c = std.json.Cursor.new(txt)
+                if c.get_field("error")? is .Some(ef) {
+                    ef.str_or("message", "CDP error")?
+                } else {
+                    ""
+                }
+            } catch { std.json.Bad { .. } => "" }
+            if !err_msg.is_empty() {
+                fail browser_err("cdp_error", "${method}: ${err_msg}")
+            }
+            let res_raw = try {
+                let c = std.json.Cursor.new(txt)
+                if c.get_field("result")? is .Some(rf) {
+                    std.text.from_utf8_lossy(rf.raw()?)
+                } else {
+                    "{}"
+                }
+            } catch { std.json.Bad { .. } => "{}" }
+            return res_raw
+        }
+    }
+    "{}"
+}
+
+priv fn attach_fresh_page_target(
+    mut sess: CdpSession,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let created = cdp_send_and_wait(mut sess, "", "Target.createTarget", "{\"url\":\"about:blank\"}")?
+    let tid = extract_json_str(created, "targetId")
+    if tid.is_empty() {
+        fail browser_err("cdp_target_failed", "Target.createTarget did not return targetId")
+    }
+    let attached = cdp_send_and_wait(
+        mut sess,
+        "",
+        "Target.attachToTarget",
+        "{\"targetId\":\"${json_escape_str(tid)}\",\"flatten\":true}",
+    )?
+    let sid = extract_json_str(attached, "sessionId")
+    if sid.is_empty() {
+        fail browser_err("cdp_attach_failed", "Target.attachToTarget did not return sessionId")
+    }
+    let prev_tid = sess.target_id.clone()
+    sess.target_id = tid
+    sess.session_id = sid
+    if !prev_tid.is_empty() {
+        let _closed = try cdp_send_and_wait(
+            mut sess,
+            "",
+            "Target.closeTarget",
+            "{\"targetId\":\"${json_escape_str(prev_tid)}\"}",
+        )
+    }
+    let _p = try cdp_send_and_wait(mut sess, sess.session_id, "Page.enable", "{}")
+    let _r = try cdp_send_and_wait(mut sess, sess.session_id, "Runtime.enable", "{}")
+}
+
+/// Launches a local Chromium (or `blood-browser`) process, connects over loopback WebSocket CDP,
+/// and attaches a clean page target.
+pub fn CdpSession.connect(
+    opts: BrowserLaunchOpts,
+) -> CdpSession needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let bin = resolve_launch_binary(opts)?
+    let (prof_dir, owns_dir) = prepare_profile_dir(opts)?
+    let timeout_ms = if opts.timeout_ms <= 0i64 { 15_000i64 } else { opts.timeout_ms }
+    let args = browser_launch_args(bin, prof_dir, opts.headless, opts.no_sandbox, opts.allow_loopback)
+    let cmd = std.sys.Command {
+        program: bin.clone(),
+        args: args,
+        cwd: "",
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 0u64,
+    }
+    let child = match move try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) {
+        .Ok(c) => move c
+        .Err(_) => {
+            if owns_dir { let _rm = try std.sys.Fs.remove_tree(prof_dir) }
+            fail browser_err("spawn_failed", "failed spawning browser binary: ${bin}")
+        }
+    }
+    let info = match try poll_devtools_active_port(prof_dir, timeout_ms) {
+        .Ok(i) => i
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            if owns_dir { let _rm = try std.sys.Fs.remove_tree(prof_dir) }
+            fail e
+        }
+    }
+    let rx_buf = std.bytes.Bytes.with_capacity(8192u64)
+    let ws_fd = match move try connect_cdp_websocket(info.port, info.ws_path, timeout_ms, mut rx_buf) {
+        .Ok(fd) => move fd
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            if owns_dir { let _rm = try std.sys.Fs.remove_tree(prof_dir) }
+            fail e
+        }
+    }
+    let sess = CdpSession {
+        child: move child,
+        ws_fd: move ws_fd,
+        rx_buf: move rx_buf,
+        next_id: 1u64,
+        port: info.port,
+        ws_path: info.ws_path,
+        session_id: "",
+        target_id: "",
+        allow_loopback: opts.allow_loopback,
+        timeout_ms: timeout_ms,
+        profile_dir: prof_dir,
+        owns_profile_dir: owns_dir,
+        is_blood_browser: is_blood_browser_binary(bin),
+        alive: true,
+    }
+    let att = try attach_fresh_page_target(mut sess)
+    if att is .Err(e) {
+        CdpSession.close(move sess)
+        fail e
+    }
+    sess
+}
+
+/// Closes the CDP WebSocket, terminates and reaps the browser child process cleanly (zero zombies).
+pub fn CdpSession.close(
+    move sess: CdpSession,
+) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let CdpSession { child, ws_fd, profile_dir, owns_profile_dir, alive, .. } = move sess
+    if alive {
+        let close_payload: Vec<u8> = [0x03u8, 0xe8u8]
+        if (try ws_encode_client_frame_op(WS_OP_CLOSE, close_payload.view_of())) is .Ok(cf) {
+            let _s = try std.sys.Net.send(ws_fd, cf.view_of())
+        }
+    }
+    std.sys.Net.close_quiet(move ws_fd)
+    std.sys.IoChild.abort(move child)
+    if owns_profile_dir && !profile_dir.is_empty() {
+        let _rm = try std.sys.Fs.remove_tree(profile_dir)
+    }
+}
+
+/// Executes a raw CDP JSON-RPC method on the active page session and returns the `result` JSON.
+pub fn CdpSession.cdp_call(
+    mut sess: CdpSession,
+    method: str,
+    params_json: str,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    cdp_send_and_wait(mut sess, sess.session_id, method, params_json)?
+}
+
+/// Resets the warm browser onto a brand-new clean page target without restarting Chromium.
+pub fn CdpSession.reset_page(
+    mut sess: CdpSession,
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    attach_fresh_page_target(mut sess)?
+}
+
+/// Evaluates a JavaScript expression in the page and returns its stringified value.
+pub fn CdpSession.eval_str(
+    mut sess: CdpSession,
+    expr: str,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let params = "{\"expression\":\"${json_escape_str(expr)}\",\"returnByValue\":true,\"awaitPromise\":true}"
+    let res = sess.cdp_call("Runtime.evaluate", params)?
+    try {
+        let c = std.json.Cursor.new(res)
+        let r = c.field("result")?
+        if r.get_field("value")? is .Some(v) {
+            match v.kind()? {
+                .Str => v.as_str()?
+                .Null => ""
+                _ => std.text.from_utf8_lossy(v.raw()?)
+            }
+        } else {
+            ""
+        }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+/// Navigates to `url` after enforcing `is_safe_navigation_url`, then waits for `document.readyState === 'complete'`.
+pub fn CdpSession.goto(
+    mut sess: CdpSession,
+    url: str,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    if !is_safe_navigation_url(url, sess.allow_loopback) {
+        fail browser_err("ssrf_blocked", "navigation URL blocked by SSRF guard: ${url}")
+    }
+    let nav_res = sess.cdp_call("Page.navigate", "{\"url\":\"${json_escape_str(url)}\"}")?
+    let err_txt = extract_json_str(nav_res, "errorText")
+    if !err_txt.is_empty() {
+        fail browser_err("navigate_failed", "Page.navigate error: ${err_txt}")
+    }
+    let deadline = now_ms() + sess.timeout_ms
+    while now_ms() < deadline {
+        let ready = sess.eval_str("document.readyState")?
+        if ready == "complete" {
+            return sess.eval_str("window.location.href")?
+        }
+        std.time.sleep(std.time.millis(20i64))
+    }
+    fail browser_err("navigate_timeout", "timed out waiting for document.readyState == complete")
+}
+
+/// Sets viewport metrics and captures a real PNG screenshot as raw bytes.
+pub fn CdpSession.screenshot_png(
+    mut sess: CdpSession,
+    width: u32,
+    height: u32,
+    full_page: bool,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    if width == 0u32 || height == 0u32 {
+        fail browser_err("invalid_viewport", "screenshot width and height must be non-zero")
+    }
+    let is_mobile = if width <= 500u32 { "true" } else { "false" }
+    let metrics = "{\"width\":${width},\"height\":${height},\"deviceScaleFactor\":1,\"mobile\":${is_mobile}}"
+    let _ = sess.cdp_call("Emulation.setDeviceMetricsOverride", metrics)?
+    let beyond = if full_page { "true" } else { "false" }
+    let cap = sess.cdp_call("Page.captureScreenshot", "{\"format\":\"png\",\"captureBeyondViewport\":${beyond}}")?
+    let b64 = extract_json_str(cap, "data")
+    if b64.is_empty() {
+        fail browser_err("screenshot_empty", "Page.captureScreenshot returned no base64 data")
+    }
+    let b64_bs: [u8] = b64
+    match try std.enc.base64_decode_vec(b64_bs, .Standard) {
+        .Ok(png) => png
+        .Err(_) => fail browser_err("base64_failed", "failed decoding screenshot base64 PNG")
+    }
+}
+
+/// Prints the current page to PDF via `Page.printToPDF` and returns raw `%PDF-` bytes.
+pub fn CdpSession.print_pdf(
+    mut sess: CdpSession,
+) -> Vec<u8> needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let res = sess.cdp_call("Page.printToPDF", "{\"printBackground\":true}")?
+    let b64 = extract_json_str(res, "data")
+    if b64.is_empty() {
+        fail browser_err("pdf_empty", "Page.printToPDF returned no base64 data")
+    }
+    let b64_bs: [u8] = b64
+    match try std.enc.base64_decode_vec(b64_bs, .Standard) {
+        .Ok(pdf) => pdf
+        .Err(_) => fail browser_err("base64_failed", "failed decoding PDF base64")
+    }
+}
+
+priv fn is_interactive_role(role: str) -> bool {
+    role == "button" || role == "link" || role == "textbox" || role == "searchbox"
+        || role == "checkbox" || role == "radio" || role == "combobox" || role == "listbox"
+        || role == "menuitem" || role == "option" || role == "slider" || role == "spinbutton"
+        || role == "switch" || role == "tab" || role == "textarea"
+}
+
+priv fn ax_value_str(node: std.json.Cursor, key: str) -> str {
+    try {
+        if node.get_field(key)? is .Some(obj) {
+            if obj.get_field("value")? is .Some(v) {
+                match v.kind()? {
+                    .Str => v.as_str()?
+                    .Null => ""
+                    _ => std.text.from_utf8_lossy(v.raw()?)
+                }
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+priv fn parse_ax_bool_val(val: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
+    if val.kind()? is .Bool { return .Some(val.as_bool()?) }
+    if val.kind()? is .Str { return .Some(val.as_str()? == "true") }
+    .None
+}
+
+priv fn apply_ax_property(
+    prop: std.json.Cursor,
+    mut focused: bool,
+    mut disabled: bool,
+    mut checked: Option<bool>,
+    mut expanded: Option<bool>,
+) fails { std.json.Bad } {
+    let pname = prop.str_or("name", "")?
+    let .Some(vobj) = prop.get_field("value")? else { return }
+    let .Some(val) = vobj.get_field("value")? else { return }
+    let .Some(b) = parse_ax_bool_val(val)? else { return }
+    if pname == "focused" { focused = b }
+    else if pname == "disabled" { disabled = b }
+    else if pname == "expanded" { expanded = .Some(b) }
+    else if pname == "checked" { checked = .Some(b) }
+}
+
+priv fn parse_ax_properties(
+    node: std.json.Cursor,
+    mut focused: bool,
+    mut disabled: bool,
+    mut checked: Option<bool>,
+    mut expanded: Option<bool>,
+) {
+    let _ok: bool = try {
+        let .Some(arr0) = node.get_field("properties")? else { return }
+        let arr = arr0
+        while arr.next_elem()? is .Some(prop) {
+            apply_ax_property(prop, mut focused, mut disabled, mut checked, mut expanded)?
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn parse_ax_tree_nodes(ax_json: str) -> Vec<AriaNode> {
+    let out: Vec<AriaNode> = []
+    let depths: Map<str, u64> = Map.new()
+    let _ok: bool = try {
+        let root = std.json.Cursor.new(ax_json)
+        let nodes_cur = root.field("nodes")?
+        while nodes_cur.next_elem()? is .Some(nc) {
+            let nid = nc.str_or("nodeId", "")?
+            let depth = depths.get(nid) ?? 0u64
+            if nc.get_field("childIds")? is .Some(kids0) {
+                let kids = kids0
+                while kids.next_elem()? is .Some(kc) {
+                    if kc.kind()? is .Str {
+                        depths.insert(kc.as_str()?, depth + 1u64)
+                    }
+                }
+            }
+            if nc.bool_or("ignored", false)? { continue }
+            let role = ax_value_str(nc, "role")
+            if role.is_empty() || role == "none" || role == "generic" || role == "InlineTextBox" {
+                continue
+            }
+            let name = ax_value_str(nc, "name")
+            let val = ax_value_str(nc, "value")
+            let dom_id = nc.i64_or("backendDOMNodeId", 0i64)?
+            let focused = false
+            let disabled = false
+            let checked: Option<bool> = .None
+            let expanded: Option<bool> = .None
+            parse_ax_properties(nc, mut focused, mut disabled, mut checked, mut expanded)
+            out.push(AriaNode {
+                role: role.clone(),
+                name: name,
+                value: val,
+                depth: depth,
+                backend_dom_node_id: dom_id,
+                interactive: is_interactive_role(role),
+                focused: focused,
+                disabled: disabled,
+                checked: checked,
+                expanded: expanded,
+            })
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+/// Fetches the live accessibility tree via `Accessibility.getFullAXTree` and formats `[ref=eN]` refs.
+pub fn CdpSession.aria_snapshot(
+    mut sess: CdpSession,
+    interactive_only: bool,
+) -> AriaTreeResult needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let _en = try sess.cdp_call("Accessibility.enable", "{}")
+    let ax_json = sess.cdp_call("Accessibility.getFullAXTree", "{}")?
+    let nodes = parse_ax_tree_nodes(ax_json)
+    format_aria_tree(nodes, interactive_only)
+}
+
+/// Clicks the first DOM element matching `selector` and returns true if found and clicked.
+pub fn CdpSession.click_selector(
+    mut sess: CdpSession,
+    selector: str,
+) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let esc = json_escape_str(selector)
+    let expr = "(() => { const el = document.querySelector(\"${esc}\"); if (!el) return '0'; el.click(); return '1'; })()"
+    sess.eval_str(expr)? == "1"
+}
+
+/// Focuses `selector` and enters `secret` via `Input.insertText` without leaking the secret in the returned summary.
+pub fn CdpSession.fill_secret(
+    mut sess: CdpSession,
+    selector: str,
+    secret: str,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    let esc = json_escape_str(selector)
+    let focus_expr = "(() => { const el = document.querySelector(\"${esc}\"); if (!el) return '0'; el.focus(); if ('value' in el) el.value = ''; return '1'; })()"
+    if sess.eval_str(focus_expr)? != "1" {
+        fail browser_err("selector_not_found", "fill_secret target selector not found: ${selector}")
+    }
+    let cmd = zero_leak_fill_command(sess.next_id, selector, secret)
+    let _ = sess.cdp_call("Input.insertText", "{\"text\":\"${json_escape_str(secret)}\"}")?
+    cmd.safe_summary
+}

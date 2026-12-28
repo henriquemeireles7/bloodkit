@@ -375,6 +375,14 @@ priv fn ends_ci_range(bs: [u8], s: u64, e: u64, suffix_lower: str) -> bool {
     true
 }
 
+priv fn is_blocked_internal_hostname(bs: [u8], s: u64, e: u64) -> bool {
+    ends_ci_range(bs, s, e, ".localhost")
+        || ends_ci_range(bs, s, e, ".local")
+        || ends_ci_range(bs, s, e, ".internal")
+        || eq_ci_range(bs, s, e, "metadata.google.internal")
+        || eq_ci_range(bs, s, e, "metadata.goog")
+}
+
 priv fn validate_ssrf_host_bytes(bs: [u8], s: u64, e: u64, allow_loopback: bool) -> Result<std.sys.Ipv4Addr, str> {
     if s >= e || find_byte_range(bs, s, e, '\\') < e {
         return .Err("invalid URL host")
@@ -396,10 +404,167 @@ priv fn validate_ssrf_host_bytes(bs: [u8], s: u64, e: u64, allow_loopback: bool)
         if allow_loopback { return .Ok(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }) }
         return .Err("loopback host 'localhost' blocked by SSRF policy")
     }
-    if ends_ci_range(bs, s, e, ".localhost") || ends_ci_range(bs, s, e, ".local") || ends_ci_range(bs, s, e, ".internal") {
+    if is_blocked_internal_hostname(bs, s, e) {
         return .Err("internal/local hostname blocked by SSRF policy")
     }
     .Err("non-IPv4 hostname requires explicit DNS resolver; blocked by fail-closed SSRF policy")
+}
+
+priv fn is_valid_dns_hostname_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len == 0u64 || len > 253u64 { return false }
+    let i = s
+    while i < e {
+        let b = lower_byte(bs[i])
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if !ok { return false }
+        i += 1u64
+    }
+    bs[s] != '.' && bs[s] != '-' && bs[e - 1u64] != '-'
+}
+
+priv fn format_host_header(host_lower: str, port: u16, default_port: u16) -> str {
+    if port == default_port {
+        return host_lower.clone()
+    }
+    let hb = std.bytes.Bytes.with_capacity(host_lower.len() + 6u64)
+    hb.push_str(host_lower)
+    hb.push_byte(':')
+    hb.push_u64(port.to_u64())
+    std.bytes.Bytes.into_str_lossy(move hb)
+}
+
+priv fn parse_url_scheme_and_bounds(url: str) -> Result<(str, u16, u64, u64), str> {
+    let bs: [u8] = url
+    let n = bs.len
+    if n < 8u64 { return .Err("only http:// or https:// URLs are allowed") }
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b <= 32u8 || b == '\\' { return .Err("URL contains whitespace, backslash, NUL, or CRLF") }
+        i += 1u64
+    }
+    let (scheme, default_port, auth_s) = if slice_eq_lit(bs, 0u64, 7u64, "http://") {
+        ("http", 80u16, 7u64)
+    } else if n >= 8u64 && slice_eq_lit(bs, 0u64, 8u64, "https://") {
+        ("https", 443u16, 8u64)
+    } else {
+        return .Err("only http:// or https:// URLs are allowed")
+    }
+    let slash_pos = find_byte_range(bs, auth_s, n, '/')
+    if slash_pos < n && find_byte_range(bs, slash_pos, n, '#') < n {
+        return .Err("invalid request path in URL")
+    }
+    .Ok((scheme, default_port, auth_s, slash_pos))
+}
+
+priv fn finish_parsed_client_url(
+    url: str,
+    bs: [u8],
+    scheme: str,
+    default_port: u16,
+    slash_pos: u64,
+    hs: u64,
+    he: u64,
+    port: u16,
+    ip: std.sys.Ipv4Addr,
+) -> ParsedClientUrl {
+    let host_lower = lower_slice_to_str(bs, hs, he)
+    let path = if slash_pos < bs.len { url[slash_pos..bs.len].clone() } else { "/" }
+    let host_header = format_host_header(host_lower, port, default_port)
+    ParsedClientUrl {
+        scheme: scheme.clone(),
+        host: host_lower,
+        ip_v4: ip,
+        port: port,
+        path: path,
+        host_header: host_header,
+    }
+}
+
+/// Parses an outbound HTTP/HTTPS URL (supporting DNS hostnames for resolver-backed requests),
+/// rejecting dangerous schemes, CRLF/backslash, `@` userinfo, IPv6, obfuscated IPs, and internal hosts.
+pub fn parse_client_url_parts(url: str, allow_loopback: bool) -> Result<ParsedClientUrl, str> {
+    let (scheme, default_port, auth_s, slash_pos) = parse_url_scheme_and_bounds(url)?
+    let bs: [u8] = url
+    let (hs, he_raw, port) = parse_url_authority_bytes(bs, auth_s, slash_pos, default_port)?
+    let he = if he_raw > hs && bs[he_raw - 1u64] == '.' { he_raw - 1u64 } else { he_raw }
+    if hs >= he { return .Err("invalid URL host") }
+    let ip = match validate_ssrf_host_bytes(bs, hs, he, allow_loopback) {
+        .Ok(v4) => v4
+        .Err(msg) => {
+            if msg != "non-IPv4 hostname requires explicit DNS resolver; blocked by fail-closed SSRF policy" {
+                return .Err(msg)
+            }
+            if !is_valid_dns_hostname_bytes(bs, hs, he) {
+                return .Err("invalid DNS hostname in URL")
+            }
+            std.sys.Ipv4Addr { addr: 0u32 }
+        }
+    }
+    .Ok(finish_parsed_client_url(url, bs, scheme, default_port, slash_pos, hs, he, port, ip))
+}
+
+priv fn check_resolved_ip_str(ip_str: str, allow_loopback: bool) -> Result<Option<std.sys.Ipv4Addr>, str> {
+    if parse_ipv4_strict(ip_str) is .Some(v4) {
+        if is_ipv4_loopback(v4) {
+            if allow_loopback { return .Ok(.Some(v4)) }
+            return .Err("DNS resolved to loopback IPv4; blocked by SSRF policy")
+        }
+        if is_ipv4_private_or_reserved(v4) {
+            return .Err("DNS resolved to private, link-local, or reserved IPv4; blocked by SSRF policy")
+        }
+        return .Ok(.Some(v4))
+    }
+    let low = ascii_lower_str(ip_str.trim())
+    if low == "::1" || low == "0:0:0:0:0:0:0:1" {
+        if !allow_loopback {
+            return .Err("DNS resolved to loopback IPv6; blocked by SSRF policy")
+        }
+        return .Ok(.None)
+    }
+    if low == "::"
+        || low.starts_with("::ffff:")
+        || low.starts_with("fe8")
+        || low.starts_with("fe9")
+        || low.starts_with("fea")
+        || low.starts_with("feb")
+        || low.starts_with("fc")
+        || low.starts_with("fd")
+        || low.starts_with("ff")
+    {
+        return .Err("DNS resolved to private/link-local/reserved IPv6; blocked by SSRF policy")
+    }
+    .Ok(.None)
+}
+
+/// Resolves DNS hostnames and validates EVERY resolved IP against the SSRF guard BEFORE connecting.
+pub fn resolve_and_validate_client_url(
+    url: str,
+    allow_loopback: bool,
+) -> Result<ParsedClientUrl, str> needs { std.sys.Dns } {
+    let parsed = parse_client_url_parts(url, allow_loopback)?
+    if parsed.ip_v4.addr != 0u32 {
+        return .Ok(parsed)
+    }
+    let resolved = match try std.sys.Dns.resolve(parsed.host) {
+        .Ok(addrs) => addrs
+        .Err(_) => return .Err("DNS resolution failed for host")
+    }
+    if resolved.is_empty() {
+        return .Err("DNS resolution returned no addresses")
+    }
+    let chosen: Option<std.sys.Ipv4Addr> = .None
+    for ip_str in resolved {
+        if check_resolved_ip_str(ip_str, allow_loopback)? is .Some(v4) {
+            if chosen.is_none() { chosen = .Some(v4) }
+        }
+    }
+    let .Some(safe_ip) = chosen else {
+        return .Err("DNS resolution returned no safe IPv4 address")
+    }
+    parsed.ip_v4 = safe_ip
+    .Ok(parsed)
 }
 
 priv fn parse_url_authority_bytes(bs: [u8], s: u64, e: u64, default_port: u16) -> Result<(u64, u64, u16), str> {
@@ -433,45 +598,9 @@ priv fn parse_url_authority_bytes(bs: [u8], s: u64, e: u64, default_port: u16) -
 /// Validates an outbound HTTP URL against SSRF, CRLF injection, `@` userinfo,
 /// obfuscated decimal/octal/hex IPs, IPv4-mapped IPv6, link-local, and private ranges.
 pub fn validate_client_url(url: str, allow_loopback: bool) -> Result<ParsedClientUrl, str> {
+    let (scheme, default_port, auth_s, slash_pos) = parse_url_scheme_and_bounds(url)?
     let bs: [u8] = url
-    let n = bs.len
-    if n < 8u64 { return .Err("only http:// or https:// URLs are allowed") }
-    let i: u64 = 0u64
-    while i < n {
-        let b = bs[i]
-        if b <= 32u8 { return .Err("URL contains whitespace, NUL, or CRLF") }
-        i += 1u64
-    }
-    let (scheme, default_port, auth_s) = if slice_eq_lit(bs, 0u64, 7u64, "http://") {
-        ("http", 80u16, 7u64)
-    } else if n >= 8u64 && slice_eq_lit(bs, 0u64, 8u64, "https://") {
-        ("https", 443u16, 8u64)
-    } else {
-        return .Err("only http:// or https:// URLs are allowed")
-    }
-    let slash_pos = find_byte_range(bs, auth_s, n, '/')
-    if slash_pos < n && find_byte_range(bs, slash_pos, n, '#') < n {
-        return .Err("invalid request path in URL")
-    }
     let (hs, he, port) = parse_url_authority_bytes(bs, auth_s, slash_pos, default_port)?
     let ip = validate_ssrf_host_bytes(bs, hs, he, allow_loopback)?
-    let host_lower = lower_slice_to_str(bs, hs, he)
-    let path = if slash_pos < n { url[slash_pos..n].clone() } else { "/" }
-    let host_header = if port == default_port {
-        host_lower.clone()
-    } else {
-        let hb = std.bytes.Bytes.with_capacity(host_lower.len() + 6u64)
-        hb.push_str(host_lower)
-        hb.push_byte(':')
-        hb.push_u64(port.to_u64())
-        std.bytes.Bytes.into_str_lossy(move hb)
-    }
-    .Ok(ParsedClientUrl {
-        scheme: scheme,
-        host: host_lower,
-        ip_v4: ip,
-        port: port,
-        path: path,
-        host_header: host_header,
-    })
+    .Ok(finish_parsed_client_url(url, bs, scheme, default_port, slash_pos, hs, he, port, ip))
 }

@@ -1,0 +1,205 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// FaultFs Crash-Injection Durability, Clock Sync & Busy Contention Tests
+// ---------------------------------------------------------------------------
+
+priv fn seed_fault_table(mut db: bsqlite.Database) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let migs: Vec<Migration> = [
+        Migration {
+            version: 1i64,
+            sql: "CREATE TABLE ledger (id INTEGER PRIMARY KEY, label TEXT NOT NULL UNIQUE, amount INTEGER NOT NULL)",
+        },
+    ]
+    let _ = apply_migrations(mut db, migs.view_of())?
+    let stats = BusyStats {}
+    let stmts: Vec<SqlStmt> = [
+        SqlStmt { sql: "INSERT INTO ledger (id, label, amount) VALUES (?1, ?2, ?3)", params: [sql_int(1i64), sql_text("seed-1"), sql_int(100i64)] },
+        SqlStmt { sql: "INSERT INTO ledger (id, label, amount) VALUES (?1, ?2, ?3)", params: [sql_int(2i64), sql_text("seed-2"), sql_int(250i64)] },
+    ]
+    let _ = run_in_tx(mut db, stmts.view_of(), mut stats)?
+}
+
+test "clock sync: live UTC wall clock on open_wal_db/open_memory_db and deterministic fixed clock" {
+    provide { std.sys.Host } {
+        // Fixed deterministic clock: 2023-11-14 22:13:20 UTC
+        let fixed_ns = 1_700_000_000_000_000_000i64
+        let det = open_memory_db_fixed_clock(fixed_ns)?
+        defer bsqlite.Database.close(move det)
+        let r0 = det.query("SELECT datetime('now')")?
+        assert row_str(r0.rows[0u64], 0u64) == "2023-11-14 22:13:20"
+
+        // Resync fixed DB to live UTC wall clock
+        sync_wall_clock(mut det)
+        let r1 = det.query("SELECT datetime('now')")?
+        assert row_str(r1.rows[0u64], 0u64) >= "2026-12-27 00:00:00"
+
+        // Default memory DB uses live UTC wall clock
+        let mem = open_memory_db()?
+        defer bsqlite.Database.close(move mem)
+        let r2 = mem.query("SELECT datetime('now')")?
+        assert row_str(r2.rows[0u64], 0u64) >= "2026-12-27 00:00:00"
+
+        // File-backed WAL DB uses live UTC wall clock (not bsqlite's frozen 2026-12-15 test clock)
+        let dir = std.r#test.TempDir.with_prefix("bk-sqlite-clk-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let wal = open_wal_db(std.path.join(dir.path(), "clock.db"))?
+        defer bsqlite.Database.close(move wal)
+        let r3 = wal.query("SELECT datetime('now')")?
+        assert row_str(r3.rows[0u64], 0u64) >= "2026-12-27 00:00:00"
+    }
+}
+
+test "fault injection: torn/truncated WAL header recovery preserves prior committed rows" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-fault-wal-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "torn.db")
+        let wal_path = "${db_path}-wal"
+
+        // Commit base rows and checkpoint them into main DB file
+        {
+            let db = open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db)
+            seed_fault_table(mut db)?
+            let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+        }
+
+        // Inject a torn 16-byte WAL header (less than 32-byte SQLite WAL header) simulating power loss
+        let torn_hdr: Vec<u8> = [
+            0x37u8, 0x7fu8, 0x06u8, 0x82u8, 0x00u8, 0x2du8, 0xe2u8, 0x18u8,
+            0x00u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        ]
+        std.sys.Fs.write(wal_path, torn_hdr)?
+
+        // Reopen must recover cleanly and preserve all prior committed rows
+        let recovered = open_wal_db(db_path)?
+        defer bsqlite.Database.close(move recovered)
+        let rs = recovered.query("SELECT COUNT(*), SUM(amount) FROM ledger")?
+        assert row_i64(rs.rows[0u64], 0u64) == 2i64
+        assert row_i64(rs.rows[0u64], 1u64) == 350i64
+    }
+}
+
+test "fault injection: corrupt main DB header fails closed on open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-fault-hdr-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "corrupt.db")
+
+        {
+            let db = open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db)
+            seed_fault_table(mut db)?
+        }
+
+        // Overwrite the 16-byte SQLite magic header with corrupt bytes
+        {
+            let fd = std.sys.Fs.open(db_path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let bad_magic = std.bytes.of_str("CORRUPT_HEADER!!")
+            let _ = std.sys.Fs.write_at(fd, 0u64, bad_magic.view_of())?
+        }
+
+        // Fail closed: opening a corrupted DB header must return an error
+        match move try open_wal_db(db_path) {
+            .Ok(bad) => {
+                bsqlite.Database.close(move bad)
+                assert false
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+test "fault injection: failed multi-statement tx rolls back atomically keeping prior rows intact" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-fault-rb-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "rollback.db")
+
+        let db = open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db)
+        seed_fault_table(mut db)?
+
+        let stats = BusyStats {}
+        let failing_tx: Vec<SqlStmt> = [
+            SqlStmt { sql: "INSERT INTO ledger (id, label, amount) VALUES (?1, ?2, ?3)", params: [sql_int(3i64), sql_text("good-before-fail"), sql_int(500i64)] },
+            SqlStmt { sql: "UPDATE ledger SET amount = 9999 WHERE id = 1", params: [] },
+            // Violates UNIQUE(label) against 'seed-2'
+            SqlStmt { sql: "INSERT INTO ledger (id, label, amount) VALUES (?1, ?2, ?3)", params: [sql_int(4i64), sql_text("seed-2"), sql_int(777i64)] },
+        ]
+        assert (try run_in_tx(mut db, failing_tx.view_of(), mut stats)) is .Err(_)
+        assert stats.rollbacks == 1u64
+        assert stats.transactions == 0u64
+
+        // Prior committed rows remain untouched; partial inserts & updates were rolled back
+        let rs = db.query("SELECT COUNT(*), SUM(amount) FROM ledger")?
+        assert row_i64(rs.rows[0u64], 0u64) == 2i64
+        assert row_i64(rs.rows[0u64], 1u64) == 350i64
+    }
+}
+
+test "fault injection: busy lock contention triggers BusyStats retry telemetry and succeeds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bk-fault-busy-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "busy.db")
+
+        {
+            let setup = open_wal_db(db_path)?
+            defer bsqlite.Database.close(move setup)
+            seed_fault_table(mut setup)?
+        }
+
+        // Connection 1 acquires BEGIN IMMEDIATE and signals locked.flag so Connection 2 is
+        // guaranteed to contend against the active write lock regardless of host scheduling.
+        let lock_flag = std.path.join(dir.path(), "locked.flag")
+        let stats = BusyStats {}
+        scope {
+            let holder = fork {
+                let db1 = open_wal_db(db_path)?
+                defer bsqlite.Database.close(move db1)
+                let _ = db1.exec("BEGIN IMMEDIATE")?
+                let _ = db1.exec_params(
+                    "INSERT INTO ledger (id, label, amount) VALUES (?1, ?2, ?3)",
+                    [sql_int(10i64), sql_text("holder-row"), sql_int(40i64)],
+                )?
+                let _w = try std.sys.Fs.write(lock_flag, [1u8])
+                std.time.sleep(std.time.millis(80i64))
+                let _ = db1.exec("COMMIT")?
+            }
+            let waited = 0i64
+            while waited < 2_000i64 {
+                if (std.sys.Fs.exists(lock_flag) ?? false) { break }
+                std.time.sleep(std.time.millis(2i64))
+                waited += 2i64
+            }
+            let contender_res = try {
+                let db2 = open_wal_db(db_path)?
+                defer bsqlite.Database.close(move db2)
+                // Short internal busy timeout so bsqlite yields .Busy quickly and exercises bloodkit retry loop
+                db2.set_busy_timeout(std.time.millis(1i64))
+                let _ = db2.exec("PRAGMA busy_timeout=1")?
+                let stmts: Vec<SqlStmt> = [
+                    SqlStmt {
+                        sql: "INSERT INTO ledger (id, label, amount) VALUES (?1, ?2, ?3)",
+                        params: [sql_int(11i64), sql_text("contender-row"), sql_int(60i64)],
+                    },
+                ]
+                run_in_tx(mut db2, stmts.view_of(), mut stats)?
+            }
+            let _ = std.tasks.Task.join(move holder)
+            assert contender_res? == 1u64
+        }
+        assert stats.transactions == 1u64
+        assert stats.retries >= 1u64
+        assert stats.total_backoff_ms >= 1u64
+
+        let verify = open_wal_db(db_path)?
+        defer bsqlite.Database.close(move verify)
+        let rs = verify.query("SELECT COUNT(*), SUM(amount) FROM ledger")?
+        assert row_i64(rs.rows[0u64], 0u64) == 4i64
+        assert row_i64(rs.rows[0u64], 1u64) == 450i64
+    }
+}

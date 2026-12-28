@@ -1,0 +1,251 @@
+namespace bloodkit.browser
+
+// ---------------------------------------------------------------------------
+// Phase 1A + Phase 2 Live Chromium CDP, Warm BrowserPool & cl-e809 SSRF Tests
+// ---------------------------------------------------------------------------
+
+test "security (cl-e809): guard rejects backslash authority, IPv6 alternate forms, zone IDs, and metadata.goog" {
+    // Backslash authority smuggling (WHATWG/Chromium treats \ as /)
+    assert !is_safe_navigation_url("http://127.0.0.1\\@evil.com", true)
+    assert !is_safe_navigation_url("http://evil.com\\127.0.0.1", true)
+    assert !is_safe_navigation_url("http://169.254.169.254\\latest/meta-data", true)
+    assert !is_safe_navigation_url("https://example.com\\path", false)
+
+    // IPv6 alternate & transition forms
+    assert !is_safe_navigation_url("http://[::ffff:7f00:1]/", true)
+    assert !is_safe_navigation_url("http://[0:0:0:0:0:ffff:127.0.0.1]/", true)
+    assert !is_safe_navigation_url("http://[::0:ffff:169.254.169.254]/", true)
+    assert !is_safe_navigation_url("http://[::169.254.169.254]/", true)
+    assert !is_safe_navigation_url("http://[64:ff9b::169.254.169.254]/", true)
+    assert !is_safe_navigation_url("http://[100::1]/", true)
+    assert !is_safe_navigation_url("http://[0000::1]/", false)
+    assert !is_safe_navigation_url("http://[0000::1]/", true)
+    assert !is_safe_navigation_url("http://[::0:0:1]/", false)
+    assert !is_safe_navigation_url("http://[::0:0:1]/", true)
+    assert !is_safe_navigation_url("http://[fe80::1%25eth0]/", true)
+    assert !is_safe_navigation_url("http://[::]/", true)
+
+    // Cloud metadata aliases
+    assert !is_safe_navigation_url("http://metadata.goog/computeMetadata/v1/", true)
+    assert !is_safe_navigation_url("http://metadata.google.internal/", true)
+
+    // Valid global IPv6 and canonical loopback when opted in
+    assert is_safe_navigation_url("https://[2606:2800:220:1:248:1893:25c8:1946]/", false)
+    assert is_safe_navigation_url("http://[::1]:9222/", true)
+    assert !is_safe_navigation_url("http://[::1]:9222/", false)
+}
+
+test "BrowserBackend launch args for Chromium and blood-browser" {
+    assert is_blood_browser_binary("/tmp/blood-browser-bench/blood-browser-linux-x64")
+    assert !is_blood_browser_binary("/usr/bin/chromium")
+
+    let bb_args = browser_launch_args("/tmp/blood-browser-bench/blood-browser-linux-x64", "/tmp/p1", true, true, true)
+    assert bb_args[0u64] == "serve"
+    assert bb_args.contains("--cdp")
+    assert bb_args.contains("--remote-debugging-port=0")
+    assert bb_args.contains("--user-data-dir=/tmp/p1")
+    assert bb_args.contains("--allow-private-networks")
+
+    let bb_no_priv = browser_launch_args("/usr/local/bin/blood-browser", "/tmp/p2", true, true, false)
+    assert !bb_no_priv.contains("--allow-private-networks")
+
+    let cr_args = browser_launch_args("/usr/bin/chromium", "/tmp/p3", true, true, false)
+    assert cr_args.contains("--headless=new")
+    assert cr_args.contains("--remote-debugging-port=0")
+}
+
+priv fn serve_test_http_loop(listener: std.os.Fd) needs { std.sys.Net } {
+    let html_p1 = "<!doctype html><html><head><title>BloodKit Live Proof</title><style>body{font-family:sans-serif;background:#111827;color:#f9fafb;padding:32px;}button{padding:12px 24px;background:#2563eb;color:#fff;border:0;border-radius:8px;}</style></head><body><main><h1>BloodKit Live Proof</h1><p id=\"status\">ready</p><form><label for=\"secret-input\">Token</label><input id=\"secret-input\" type=\"password\" aria-label=\"Token\" /><button id=\"cta\" type=\"button\" onclick=\"document.getElementById('status').textContent='clicked'\">Run Check</button></form></main></body></html>"
+    let html_p2 = "<!doctype html><html><head><title>BloodKit Warm Page 2</title><style>body{background:#0f172a;color:#e2e8f0;padding:24px;}</style></head><body><h1>Warm Pool Page 2</h1><a href=\"/page1\">Back</a></body></html>"
+    loop {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 1024u64)
+        let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+        let is_shutdown = req_txt.starts_with("GET /shutdown ")
+        let body = if is_shutdown {
+            "bye"
+        } else if req_txt.starts_with("GET /page2 ") {
+            html_p2
+        } else {
+            html_p1
+        }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let resp_bs: [u8] = resp
+        let _ = try std.sys.Net.send(conn, resp_bs)
+        std.sys.Net.close_quiet(move conn)
+        if is_shutdown { break }
+    }
+}
+
+priv fn signal_http_shutdown(port: u16) needs { std.sys.Net } {
+    let conn_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+    if move conn_res is .Ok(c) {
+        let req = "GET /shutdown HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n"
+        let req_bs: [u8] = req
+        let _ = try std.sys.Net.send(c, req_bs)
+        std.sys.Net.close_quiet(move c)
+    }
+}
+
+test "live Chromium CDP: navigate, desktop+mobile PNG verified by bloodkit.visual, ARIA refs, click, fill_secret, PDF & SSRF block" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(bin_path) = discover_browser() else {
+            std.sys.Stdio.eprintln("[live-cdp] skipped: no local Chromium binary installed on this host")
+            return
+        }
+        assert !bin_path.is_empty()
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let page1_url = "http://127.0.0.1:${port}/page1"
+
+        let td = std.r#test.TempDir.with_prefix("bk-cdp-live-")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        scope {
+            let srv = fork { serve_test_http_loop(listener) }
+            let run_res: Option<bool> = try {
+                let opts = BrowserLaunchOpts {
+                    profile_base_dir: td.path(),
+                    profile_name: "live_session",
+                    headless: true,
+                    no_sandbox: true,
+                    allow_loopback: true,
+                    timeout_ms: 15_000i64,
+                }
+                let sess = CdpSession.connect(opts)?
+                defer CdpSession.close(move sess)
+
+                // 1. SSRF URLs blocked BEFORE touching CDP
+                assert (try sess.goto("http://169.254.169.254/latest/meta-data/")) is .Err(BrowserError { code: "ssrf_blocked", .. })
+                assert (try sess.goto("file:///etc/passwd")) is .Err(BrowserError { code: "ssrf_blocked", .. })
+                assert (try sess.goto("http://169.254.169.254\\latest/meta-data")) is .Err(BrowserError { code: "ssrf_blocked", .. })
+
+                // 2. Live navigation + JS eval
+                let landed = sess.goto(page1_url)?
+                assert landed.contains("/page1")
+                assert sess.eval_str("document.title")? == "BloodKit Live Proof"
+
+                // 3. Desktop 1440x900 PNG verified by bloodkit.visual
+                let t_d0 = std.sys.Clock.now()
+                let desktop_png = sess.screenshot_png(1440u32, 900u32, false)?
+                let d_ms = (std.sys.Clock.now() - t_d0) / 1_000_000u64
+                let d_len = desktop_png.len()
+                let d_info = bloodkit.visual.inspect_png_bytes(desktop_png.view_of())?
+                assert d_info.width == 1440u32 && d_info.height == 900u32
+                let d_path = std.path.join(td.path(), "desktop.png")
+                std.sys.Fs.write(d_path, desktop_png)?
+                let d_chk = bloodkit.visual.check_png_matches_viewport(d_path, bloodkit.visual.DESKTOP_1440X900, 1024u64)?
+                assert d_chk.ok
+
+                // 4. Mobile 390x844 PNG verified by bloodkit.visual
+                let t_m0 = std.sys.Clock.now()
+                let mobile_png = sess.screenshot_png(390u32, 844u32, false)?
+                let m_ms = (std.sys.Clock.now() - t_m0) / 1_000_000u64
+                let m_len = mobile_png.len()
+                let m_info = bloodkit.visual.inspect_png_bytes(mobile_png.view_of())?
+                assert m_info.width == 390u32 && m_info.height == 844u32
+                let m_path = std.path.join(td.path(), "mobile.png")
+                std.sys.Fs.write(m_path, mobile_png)?
+                let m_chk = bloodkit.visual.check_png_matches_viewport(m_path, bloodkit.visual.MOBILE_390X844, 512u64)?
+                assert m_chk.ok
+
+                // 5. Live ARIA snapshot with [ref=eN]
+                let aria = sess.aria_snapshot(false)?
+                assert aria.text.contains("[ref=e")
+                assert !aria.refs.is_empty()
+                let aria_int = sess.aria_snapshot(true)?
+                assert aria_int.text.contains("Run Check")
+
+                // 6. Click selector & verify DOM state update
+                assert sess.click_selector("#cta")?
+                assert sess.eval_str("document.getElementById('status').textContent")? == "clicked"
+
+                // 7. Zero-leak fill_secret: DOM receives secret, returned summary is redacted
+                let secret = "live-secret-token-98765"
+                let summary = sess.fill_secret("#secret-input", secret)?
+                assert summary.contains("[REDACTED]")
+                assert !summary.contains(secret)
+                assert sess.eval_str("document.getElementById('secret-input').value")? == secret
+
+                // 8. Real PDF capture
+                let pdf = sess.print_pdf()?
+                assert pdf.len() > 500u64
+                assert pdf[0u64] == '%' && pdf[1u64] == 'P' && pdf[2u64] == 'D' && pdf[3u64] == 'F' && pdf[4u64] == '-'
+                std.sys.Stdio.eprintln("[live-cdp] desktop=${d_info.width}x${d_info.height} (${d_len}B, ${d_ms}ms) mobile=${m_info.width}x${m_info.height} (${m_len}B, ${m_ms}ms) pdf=${pdf.len()}B aria_refs=${aria.refs.len()}")
+                true
+            }
+            signal_http_shutdown(port)
+            let _ = std.tasks.Task.join(move srv)
+            assert run_res is .Some(true)
+        }
+    }
+}
+
+test "Phase 2 BrowserPool: warm Chromium reuse across 2 pages (launches==1, reuses>=1) + visual PNG proof" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if discover_browser().is_none() {
+            std.sys.Stdio.eprintln("[warm-pool] skipped: no local Chromium binary installed on this host")
+            return
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let td = std.r#test.TempDir.with_prefix("bk-cdp-pool-")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        scope {
+            let srv = fork { serve_test_http_loop(listener) }
+            let run_res: Option<bool> = try {
+                let pool = BrowserPool.new(BrowserLaunchOpts {
+                    profile_base_dir: td.path(),
+                    profile_name: "warm_pool",
+                    headless: true,
+                    no_sandbox: true,
+                    allow_loopback: true,
+                    timeout_ms: 15_000i64,
+                })
+                defer BrowserPool.close(move pool)
+
+                // SSRF rejected before even launching browser
+                assert (try pool.capture_png("http://169.254.169.254/", 800u32, 600u32, false)) is .Err(BrowserError { code: "ssrf_blocked", .. })
+                assert pool.stats().launches == 0u64
+
+                // Page 1: cold launch
+                let t_cold0 = std.sys.Clock.now()
+                let png1 = pool.capture_png("http://127.0.0.1:${port}/page1", 1280u32, 720u32, false)?
+                let cold_ms = (std.sys.Clock.now() - t_cold0) / 1_000_000u64
+                let info1 = bloodkit.visual.inspect_png_bytes(png1.view_of())?
+                assert info1.width == 1280u32 && info1.height == 720u32
+
+                // Page 2: warm reuse on same Chromium process!
+                let t_eval0 = std.sys.Clock.now()
+                let title2 = pool.eval_on_url("http://127.0.0.1:${port}/page2", "document.title")?
+                let warm_eval_ms = (std.sys.Clock.now() - t_eval0) / 1_000_000u64
+                assert title2 == "BloodKit Warm Page 2"
+
+                let t_warm0 = std.sys.Clock.now()
+                let png2 = pool.capture_png("http://127.0.0.1:${port}/page2", 390u32, 844u32, false)?
+                let warm_png_ms = (std.sys.Clock.now() - t_warm0) / 1_000_000u64
+                let info2 = bloodkit.visual.inspect_png_bytes(png2.view_of())?
+                assert info2.width == 390u32 && info2.height == 844u32
+
+                let st = pool.stats()
+                assert st.launches == 1u64
+                assert st.reuses == 2u64
+                assert st.respawns == 0u64
+                assert st.pages_served == 3u64
+                std.sys.Stdio.eprintln("[warm-pool] cold_png=${cold_ms}ms (${png1.len()}B) warm_eval=${warm_eval_ms}ms warm_png=${warm_png_ms}ms (${png2.len()}B) launches=${st.launches} reuses=${st.reuses}")
+                true
+            }
+            signal_http_shutdown(port)
+            let _ = std.tasks.Task.join(move srv)
+            assert run_res is .Some(true)
+        }
+    }
+}

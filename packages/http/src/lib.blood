@@ -75,6 +75,7 @@ pub struct ClientOptions {
     pub allow_loopback: bool = false
     pub timeout_ms: i64 = 5_000i64
     pub max_response_bytes: u64 = 4_194_304u64
+    pub max_redirects: u64 = 5u64
     pub headers: Vec<HttpHeader> = []
 }
 

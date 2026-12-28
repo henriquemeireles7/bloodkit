@@ -1,0 +1,528 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// SSRF-Safe HTTP/1.1 + Native Blood TLS (HTTPS) Client, Chunked, Brotli/Gzip & Redirects
+// ---------------------------------------------------------------------------
+
+priv fn header_list_has(headers: [HttpHeader], lower_name: str) -> bool {
+    for h in headers {
+        if ascii_lower_str(h.name.trim()) == lower_name { return true }
+    }
+    false
+}
+
+pub fn response_header(res: ClientResponse, lower_name: str) -> str {
+    for h in res.headers {
+        if h.name == lower_name { return h.value.clone() }
+    }
+    ""
+}
+
+priv fn validate_client_method(method: str) -> Result<str, str> {
+    let m = method.trim()
+    let bs: [u8] = m
+    if !range_is_upper_alpha(bs, 0u64, bs.len) {
+        return .Err("invalid HTTP request method")
+    }
+    .Ok(m)
+}
+
+pub fn build_client_request_wire(
+    method: str,
+    parsed: ParsedClientUrl,
+    body: str,
+    opts: ClientOptions,
+) -> Result<str, str> {
+    let clean_method = validate_client_method(method)?
+    let out = std.bytes.Bytes.with_capacity(body.len() + 320u64)
+    out.push_str(clean_method)
+    out.push_byte(' ')
+    out.push_str(parsed.path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(parsed.host_header)
+    out.push_str("\r\nUser-Agent: bloodkit-http/0.1\r\nConnection: close\r\n")
+    if !header_list_has(opts.headers.view_of(), "accept-encoding") {
+        out.push_str("Accept-Encoding: br, gzip, deflate\r\n")
+    }
+    let has_cl = header_list_has(opts.headers.view_of(), "content-length")
+    if !has_cl && (!body.is_empty() || is_mutating_method(clean_method)) {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    for h in opts.headers {
+        if !is_valid_header_name(h.name) || !is_valid_header_value(h.value) {
+            return .Err("rejected invalid or CRLF-injected client header")
+        }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() { out.push_str(body) }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn build_client_get_wire(parsed: ParsedClientUrl, opts: ClientOptions) -> Result<str, str> {
+    build_client_request_wire("GET", parsed, "", opts)
+}
+
+priv fn parse_hex_chunk_size(bs: [u8], start: u64, end: u64) -> Result<u64, str> {
+    let semi = find_byte_range(bs, start, end, ';')
+    let (s, e) = trim_ws_range(bs, start, semi)
+    if s >= e || e - s > 16u64 { return .Err("invalid chunked transfer size") }
+    let acc: u64 = 0u64
+    let i = s
+    while i < e {
+        let .Some(nib) = std.enc.hex_nibble(bs[i]) else {
+            return .Err("invalid hex digit in chunked transfer size")
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` payload, enforcing `max_bytes`.
+pub fn decode_chunked_body(raw: [u8], max_bytes: u64) -> Result<Vec<u8>, str> {
+    let cap = if max_bytes == 0u64 { 4_194_304u64 } else { max_bytes }
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len, cap))
+    let pos: u64 = 0u64
+    let n = raw.len
+    loop {
+        if pos >= n { return .Err("truncated chunked transfer encoding") }
+        let lf = find_byte_range(raw, pos, n, '\n')
+        if lf >= n || lf == pos || raw[lf - 1u64] != '\r' {
+            return .Err("malformed chunked size line")
+        }
+        let sz = parse_hex_chunk_size(raw, pos, lf - 1u64)?
+        pos = lf + 1u64
+        if sz == 0u64 {
+            return .Ok(std.bytes.Bytes.into_vec(move out))
+        }
+        if sz > cap || out.len() + sz > cap {
+            return .Err("chunked body exceeded max_response_bytes")
+        }
+        if pos + sz + 2u64 > n {
+            return .Err("truncated chunked payload")
+        }
+        out.push_bytes(raw[pos..(pos + sz)])
+        pos += sz
+        if raw[pos] != '\r' || raw[pos + 1u64] != '\n' {
+            return .Err("missing CRLF after chunk payload")
+        }
+        pos += 2u64
+    }
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+/// Decodes HTTP `Content-Encoding` (`br`, `gzip`/`x-gzip`, `deflate`, or `identity`).
+pub fn decode_content_encoding(raw: [u8], encoding: str, max_bytes: u64) -> Result<Vec<u8>, str> {
+    let enc = ascii_lower_str(encoding.trim())
+    if enc.is_empty() || enc == "identity" {
+        let out = std.bytes.Bytes.with_capacity(raw.len)
+        out.push_bytes(raw)
+        return .Ok(std.bytes.Bytes.into_vec(move out))
+    }
+    let cap = if max_bytes == 0u64 { 4_194_304u64 } else { max_bytes }
+    if enc == "br" {
+        return match try brotli.decompress(raw, cap) {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err("brotli decompression failed")
+        }
+    }
+    if enc == "gzip" || enc == "x-gzip" {
+        return match try std.compress.gzip.decompress(raw, cap) {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err("gzip decompression failed")
+        }
+    }
+    if enc == "deflate" {
+        let opts = std.compress.deflate.Options { max_out: cap }
+        return match try std.compress.deflate.inflate_zlib(raw, opts) {
+            .Ok(v) => .Ok(v)
+            .Err(_) => match try std.compress.deflate.inflate_raw(raw, cap) {
+                .Ok(v2) => .Ok(v2)
+                .Err(_) => .Err("deflate decompression failed")
+            }
+        }
+    }
+    .Err("unsupported Content-Encoding")
+}
+
+priv fn parse_response_headers_block(
+    head_str: str,
+    bs: [u8],
+    sep: u64,
+) -> Result<(u16, str, Vec<HttpHeader>), str> {
+    let line0_end = find_byte_range(bs, 0u64, sep, '\n')
+    let (s0, e0) = trim_ws_range(bs, 0u64, line0_end)
+    if s0 >= e0 { return .Err("empty HTTP response") }
+    let sp1 = find_byte_range(bs, s0, e0, ' ')
+    if sp1 >= e0 { return .Err("malformed status line") }
+    let (as_, ae) = trim_ws_range(bs, sp1 + 1u64, e0)
+    let sp2 = find_byte_range(bs, as_, ae, ' ')
+    let .Some(code_u16) = parse_u16_range(bs, as_, sp2) else { return .Err("invalid status code") }
+    let status_text = if sp2 < ae {
+        let (ts, te) = trim_ws_range(bs, sp2 + 1u64, ae)
+        head_str[ts..te].clone()
+    } else {
+        ""
+    }
+    let headers: Vec<HttpHeader> = []
+    let pos = if line0_end < sep { line0_end + 1u64 } else { sep }
+    while pos < sep {
+        let lf = find_byte_range(bs, pos, sep, '\n')
+        let (ls, le) = trim_ws_range(bs, pos, lf)
+        if ls < le {
+            let ci = find_byte_range(bs, ls, le, ':')
+            if ci > ls && ci < le {
+                let (ns, ne) = trim_ws_range(bs, ls, ci)
+                let (vs, ve) = trim_ws_range(bs, ci + 1u64, le)
+                headers.push(HttpHeader {
+                    name: lower_slice_to_str(bs, ns, ne),
+                    value: head_str[vs..ve].clone(),
+                })
+            }
+        }
+        pos = if lf < sep { lf + 1u64 } else { sep }
+    }
+    .Ok((code_u16, status_text, headers))
+}
+
+priv fn find_header_value(headers: [HttpHeader], lower_name: str) -> str {
+    for h in headers {
+        if h.name == lower_name { return h.value.clone() }
+    }
+    ""
+}
+
+/// Parses raw HTTP/1.1 response bytes, decoding chunked transfer-encoding and br/gzip/deflate bodies.
+pub fn parse_client_response_bytes(raw: [u8], max_body_bytes: u64) -> Result<ClientResponse, str> {
+    let .Some(sep) = find_crlf_crlf_fast(raw) else { return .Err("malformed HTTP response") }
+    let head_str = std.text.from_utf8_lossy(raw[0u64..sep])
+    let (code_u16, status_text, headers) = parse_response_headers_block(head_str, raw, sep)?
+    let body_raw = raw[(sep + 4u64)..raw.len]
+    let te = ascii_lower_str(find_header_value(headers.view_of(), "transfer-encoding"))
+    let unchunked: Vec<u8> = if te.contains("chunked") {
+        decode_chunked_body(body_raw, max_body_bytes)?
+    } else {
+        let tmp = std.bytes.Bytes.with_capacity(body_raw.len)
+        tmp.push_bytes(body_raw)
+        std.bytes.Bytes.into_vec(move tmp)
+    }
+    let ce = find_header_value(headers.view_of(), "content-encoding")
+    let decoded = if !ce.trim().is_empty() && !unchunked.is_empty() {
+        decode_content_encoding(unchunked.view_of(), ce, max_body_bytes)?
+    } else {
+        move unchunked
+    }
+    let body = std.text.from_utf8_lossy(decoded.view_of())
+    .Ok(ClientResponse { status: code_u16, status_text: status_text, headers: headers, body: body })
+}
+
+pub fn parse_client_response(raw: str) -> Result<ClientResponse, str> {
+    let bs: [u8] = raw
+    parse_client_response_bytes(bs, DEFAULT_MAX_BODY_BYTES)
+}
+
+priv fn strip_url_fragment(s: str) -> str {
+    let bs: [u8] = s
+    let h = find_byte_range(bs, 0u64, bs.len, '#')
+    if h < bs.len { s[0u64..h].clone() } else { s.clone() }
+}
+
+/// Resolves an HTTP redirect `Location` header relative to `base`.
+pub fn resolve_redirect_url(base: ParsedClientUrl, location: str) -> Result<str, str> {
+    let loc = strip_url_fragment(location.trim())
+    if loc.is_empty() { return .Err("empty redirect Location header") }
+    if has_crlf_or_nul(loc) { return .Err("CRLF in redirect Location header") }
+    let low = ascii_lower_str(loc)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return .Ok(loc)
+    }
+    if loc.starts_with("//") {
+        return .Ok("${base.scheme}:${loc}")
+    }
+    if loc.starts_with("/") {
+        return .Ok("${base.scheme}://${base.host_header}${loc}")
+    }
+    let q = find_byte_range(std.bytes.of_str(base.path).view_of(), 0u64, base.path.len(), '?')
+    let base_path = base.path[0u64..q].clone()
+    let slash = base_path.len()
+    let bp: [u8] = base_path
+    while slash > 0u64 && bp[slash - 1u64] != '/' { slash -= 1u64 }
+    let dir = if slash == 0u64 { "/" } else { base_path[0u64..slash].clone() }
+    .Ok("${base.scheme}://${base.host_header}${dir}${loc}")
+}
+
+priv fn is_redirect_status(status: u16) -> bool {
+    status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16
+}
+
+priv fn strip_sensitive_headers(headers: [HttpHeader]) -> Vec<HttpHeader> {
+    let out: Vec<HttpHeader> = []
+    for h in headers {
+        let low = ascii_lower_str(h.name.trim())
+        if low != "authorization" && low != "cookie" {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+priv fn make_tls_server_name(host: str) -> tls.ServerName {
+    match parse_ipv4_strict(host) {
+        .Some(v4) => tls.ServerName.Ip4 { addr: v4.addr }
+        .None => tls.ServerName.Dns { name: host.clone() }
+    }
+}
+
+priv fn random_seed_32() -> Result<[u8; 32], str> needs { std.sys.Random } {
+    let bs = match try std.sys.Random.bytes(32u64) {
+        .Ok(v) => v
+        .Err(_) => return .Err("TLS random seed generation failed")
+    }
+    if bs.len() < 32u64 { return .Err("TLS random seed too short") }
+    let seed: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        seed[i] = bs[i]
+        i += 1u64
+    }
+    .Ok(seed)
+}
+
+priv fn drive_tls_handshake(
+    move hs: tls.io.Handshake,
+    deadline_ms: i64,
+) -> Result<tls.io.Stream, str> needs { std.sys.Net, std.sys.Clock } {
+    let cur = move hs
+    let spins: u64 = 0u64
+    loop {
+        let now = now_ms()
+        if now >= deadline_ms {
+            tls.io.Handshake.close(move cur)
+            return .Err("TLS handshake timed out")
+        }
+        let step = try tls.io.Handshake.drive(move cur, now.to_u64())
+        match move step {
+            .Ok(.Open { stream }) => return .Ok(move stream)
+            .Ok(.Waiting { hs: next_hs }) => {
+                cur = move next_hs
+                let wait_ns = if spins < 8u64 { 200_000u64 } else { 1_000_000u64 }
+                std.time.sleep(std.time.nanos(wait_ns))
+                spins += 1u64
+            }
+            .Err(_) => return .Err("TLS handshake failed")
+        }
+    }
+    .Err("TLS handshake failed")
+}
+
+priv fn write_all_tls(
+    move stream: tls.io.Stream,
+    data: [u8],
+    deadline_ms: i64,
+) -> Result<tls.io.Stream, str> needs { std.sys.Net, std.sys.Clock } {
+    let s = move stream
+    let off: u64 = 0u64
+    while off < data.len {
+        if now_ms() >= deadline_ms {
+            tls.io.Stream.close(move s)
+            return .Err("TLS write timed out")
+        }
+        let (next_s, flow) = tls.io.Stream.write(move s, data[off..data.len])
+        s = move next_s
+        match flow {
+            .Moved { n } => { off += n }
+            .Blocked => { std.time.sleep(std.time.nanos(500_000u64)) }
+            .Ended | .Failed { .. } => {
+                tls.io.Stream.close(move s)
+                return .Err("TLS write failed")
+            }
+        }
+    }
+    loop {
+        if now_ms() >= deadline_ms {
+            tls.io.Stream.close(move s)
+            return .Err("TLS flush timed out")
+        }
+        match tls.io.Stream.flush(mut s) {
+            .Done => return .Ok(move s)
+            .Pending => { std.time.sleep(std.time.nanos(500_000u64)) }
+            .Failed { .. } => {
+                tls.io.Stream.close(move s)
+                return .Err("TLS flush failed")
+            }
+        }
+    }
+    .Ok(move s)
+}
+
+priv fn read_all_tls(
+    move stream: tls.io.Stream,
+    cap: u64,
+    deadline_ms: i64,
+) -> Result<std.bytes.Bytes, str> needs { std.sys.Net, std.sys.Clock } {
+    let s = move stream
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let tmp = std.bytes.Bytes.with_capacity(16_384u64)
+    loop {
+        if out.len() >= cap {
+            tls.io.Stream.close(move s)
+            return .Err("response exceeded max_response_bytes")
+        }
+        if now_ms() >= deadline_ms {
+            tls.io.Stream.close(move s)
+            return .Err("HTTPS client read timed out")
+        }
+        tmp.clear()
+        let (next_s, flow) = tls.io.Stream.read(move s, mut tmp)
+        s = move next_s
+        match flow {
+            .Moved { n } => {
+                if n > 0u64 {
+                    if out.len() + tmp.len() > cap {
+                        tls.io.Stream.close(move s)
+                        return .Err("response exceeded max_response_bytes")
+                    }
+                    out.push_bytes(tmp.view_of())
+                }
+            }
+            .Blocked => { std.time.sleep(std.time.nanos(500_000u64)) }
+            .Ended => { break }
+            .Failed { .. } => {
+                if !out.is_empty() { break }
+                tls.io.Stream.close(move s)
+                return .Err("TLS read failed")
+            }
+        }
+    }
+    tls.io.Stream.close(move s)
+    .Ok(move out)
+}
+
+priv fn connect_tcp_v4(
+    ip: std.sys.Ipv4Addr,
+    port: u16,
+    timeout_ms: i64,
+) -> Result<std.os.Fd, str> needs { std.sys.Net } {
+    let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
+    let ts = std.os.Timespec { sec: timeout_ms / 1000i64, nsec: (timeout_ms % 1000i64) * 1_000_000i64 }
+    match move try std.sys.Net.connect(addr, .Some(ts)) {
+        .Ok(c) => .Ok(move c)
+        .Err(_) => .Err("TCP connect failed")
+    }
+}
+
+priv fn exchange_https_once(
+    parsed: ParsedClientUrl,
+    wire: str,
+    timeout_ms: i64,
+    cap: u64,
+) -> Result<std.bytes.Bytes, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let roots = match try tls.TrustStore.system() {
+        .Ok(r) => move r
+        .Err(_) => return .Err("failed loading system TLS root certificates")
+    }
+    let seed = random_seed_32()?
+    let fd = connect_tcp_v4(parsed.ip_v4, parsed.port, timeout_ms)?
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let cfg = tls.ClientConfig {
+        server_name: make_tls_server_name(parsed.host),
+        roots: move roots,
+        alpn: ["http/1.1"],
+    }
+    let now_ts = std.sys.Clock.wall()
+    let start_ms = now_ms()
+    let deadline_ms = start_ms + timeout_ms
+    let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, start_ms.to_u64(), timeout_ms.to_u64())
+    let stream = drive_tls_handshake(move hs, deadline_ms)?
+    let wire_bs: [u8] = wire
+    let stream2 = write_all_tls(move stream, wire_bs, deadline_ms)?
+    read_all_tls(move stream2, cap, deadline_ms)
+}
+
+priv fn exchange_http_once(
+    parsed: ParsedClientUrl,
+    wire: str,
+    timeout_ms: i64,
+    cap: u64,
+) -> Result<std.bytes.Bytes, str> needs { std.sys.Net, std.sys.Clock } {
+    let fd = connect_tcp_v4(parsed.ip_v4, parsed.port, timeout_ms)?
+    defer std.sys.Net.close_quiet(move fd)
+    let wire_bs: [u8] = wire
+    let send_ok = try {
+        std.sys.Net.send(fd, wire_bs)?
+        std.sys.Net.shutdown_write(fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !send_ok { return .Err("TCP send failed") }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    let deadline = now_ms() + timeout_ms
+    loop {
+        if buf.len() >= cap { return .Err("response exceeded max_response_bytes") }
+        let want = std.num.min(32_768u64, cap - buf.len())
+        let n = recv_upto_deadline(fd, mut buf, want, deadline)
+        if n < 0i64 { return .Err("HTTP client read timed out") }
+        if n == 0i64 { break }
+    }
+    .Ok(move buf)
+}
+
+/// SSRF-safe HTTP/HTTPS client with DNS-resolved IP verification, native Blood TLS,
+/// chunked + brotli/gzip/deflate decoding, and SSRF-revalidated redirect following.
+pub fn http_request_safe(
+    method: str,
+    url: str,
+    body: str,
+    opts: ClientOptions,
+) -> Result<ClientResponse, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let cur_method = validate_client_method(method)?
+    let cur_url = url.clone()
+    let cur_body = body.clone()
+    let cur_opts = opts.clone()
+    let timeout_ms = if opts.timeout_ms <= 0i64 { 5_000i64 } else { opts.timeout_ms }
+    let cap = if opts.max_response_bytes == 0u64 { 4_194_304u64 } else { opts.max_response_bytes }
+    let hops: u64 = 0u64
+    loop {
+        let parsed = resolve_and_validate_client_url(cur_url, cur_opts.allow_loopback)?
+        let wire = build_client_request_wire(cur_method, parsed, cur_body, cur_opts)?
+        let raw_buf = if parsed.scheme == "https" {
+            exchange_https_once(parsed, wire, timeout_ms, cap)?
+        } else {
+            exchange_http_once(parsed, wire, timeout_ms, cap)?
+        }
+        let resp = parse_client_response_bytes(raw_buf.view_of(), cap)?
+        let loc = response_header(resp, "location")
+        if !is_redirect_status(resp.status) || loc.trim().is_empty() {
+            return .Ok(resp)
+        }
+        if hops >= cur_opts.max_redirects {
+            return .Err("redirect limit exceeded")
+        }
+        let next_url = resolve_redirect_url(parsed, loc)?
+        let next_parts = parse_client_url_parts(next_url, cur_opts.allow_loopback)?
+        if next_parts.host != parsed.host || next_parts.port != parsed.port || next_parts.scheme != parsed.scheme {
+            cur_opts.headers = strip_sensitive_headers(cur_opts.headers.view_of())
+        }
+        if resp.status == 303u16 || ((resp.status == 301u16 || resp.status == 302u16) && cur_method != "GET" && cur_method != "HEAD") {
+            cur_method = "GET"
+            cur_body = ""
+        }
+        cur_url = next_url
+        hops += 1u64
+    }
+    .Err("redirect limit exceeded")
+}
+
+/// SSRF-safe HTTP/HTTPS GET client blocking private/loopback/link-local/obfuscated IPs by default.
+pub fn http_get_safe(
+    url: str,
+    opts: ClientOptions,
+) -> Result<ClientResponse, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    http_request_safe("GET", url, "", opts)
+}

@@ -115,7 +115,7 @@ priv fn find_authority_end(bs: [u8], s: u64, e: u64) -> u64 {
     let i = s
     while i < e {
         let b = bs[i]
-        if b == '/' || b == '?' || b == '#' { return i }
+        if b == '/' || b == '?' || b == '#' || b == '\\' { return i }
         i += 1u64
     }
     e
@@ -222,27 +222,132 @@ priv fn check_ipv4_host_bytes(bs: [u8], s: u64, e: u64, allow_loopback: bool) ->
     !is_blocked_ipv4_quad(octs[0u64], octs[1u64], false)
 }
 
+priv fn parse_hextet_strict(bs: [u8], s: u64, e: u64) -> Option<u16> {
+    let len = e - s
+    if len == 0u64 || len > 4u64 { return .None }
+    let acc: u16 = 0u16
+    let i = s
+    while i < e {
+        let c = lower_b(bs[i])
+        let nib: u16 = if c >= '0' && c <= '9' {
+            (c - '0').to_u16()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10u8).to_u16()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u16) | nib
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn parse_ipv4_tail_into_hextets(bs: [u8], s: u64, e: u64) -> Option<(u16, u16)> {
+    let octs: [u64; 4] = [0u64; 4]
+    let parts: u64 = 0u64
+    let pos = s
+    while pos < e {
+        if parts >= 4u64 { return .None }
+        let dot = pos
+        while dot < e && bs[dot] != '.' { dot += 1u64 }
+        let .Some(oct) = parse_octet_strict(bs, pos, dot) else { return .None }
+        octs[parts] = oct
+        parts += 1u64
+        if dot < e {
+            pos = dot + 1u64
+            if pos == e { return .None }
+        } else {
+            pos = e
+        }
+    }
+    if parts != 4u64 { return .None }
+    let hi = ((octs[0u64] << 8u64) | octs[1u64]).to_u16()
+    let lo = ((octs[2u64] << 8u64) | octs[3u64]).to_u16()
+    .Some((hi, lo))
+}
+
+priv fn parse_ipv6_half(bs: [u8], s: u64, e: u64, allow_v4_tail: bool) -> Option<Vec<u16>> {
+    let out: Vec<u16> = []
+    if s >= e { return .Some(out) }
+    let pos = s
+    while pos < e {
+        let colon = pos
+        while colon < e && bs[colon] != ':' { colon += 1u64 }
+        if colon == pos { return .None }
+        if has_byte_in_range(bs, pos, colon, '.') {
+            if !allow_v4_tail || colon < e { return .None }
+            let .Some((hi, lo)) = parse_ipv4_tail_into_hextets(bs, pos, colon) else { return .None }
+            out.push(hi)
+            out.push(lo)
+            return .Some(out)
+        }
+        let .Some(h) = parse_hextet_strict(bs, pos, colon) else { return .None }
+        out.push(h)
+        if colon < e {
+            pos = colon + 1u64
+            if pos == e { return .None }
+        } else {
+            pos = e
+        }
+    }
+    .Some(out)
+}
+
+priv fn find_double_colon(bs: [u8], s: u64, e: u64) -> Option<u64> {
+    let i = s
+    while i + 1u64 < e {
+        if bs[i] == ':' && bs[i + 1u64] == ':' { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_ipv6_groups(bs: [u8], s: u64, e: u64) -> Option<[u16; 8]> {
+    if s >= e || has_byte_in_range(bs, s, e, '%') { return .None }
+    let groups: [u16; 8] = [0u16; 8]
+    if find_double_colon(bs, s, e) is .Some(dc) {
+        if find_double_colon(bs, dc + 2u64, e).is_some() { return .None }
+        let .Some(left) = parse_ipv6_half(bs, s, dc, false) else { return .None }
+        let .Some(right) = parse_ipv6_half(bs, dc + 2u64, e, true) else { return .None }
+        if left.len() + right.len() > 7u64 { return .None }
+        let i: u64 = 0u64
+        while i < left.len() { groups[i] = left[i]; i += 1u64 }
+        let r_start = 8u64 - right.len()
+        let j: u64 = 0u64
+        while j < right.len() { groups[r_start + j] = right[j]; j += 1u64 }
+        return .Some(groups)
+    }
+    let .Some(all) = parse_ipv6_half(bs, s, e, true) else { return .None }
+    if all.len() != 8u64 { return .None }
+    let k: u64 = 0u64
+    while k < 8u64 { groups[k] = all[k]; k += 1u64 }
+    .Some(groups)
+}
+
+priv fn is_ipv6_blocked_prefix(g: [u16; 8]) -> bool {
+    let z04 = g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16 && g[3u64] == 0u16 && g[4u64] == 0u16
+    if z04 && g[5u64] == 0u16 { return true }
+    if z04 && g[5u64] == 0xffffu16 { return true }
+    if g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16 && g[3u64] == 0u16 && g[4u64] == 0xffffu16 && g[5u64] == 0u16 {
+        return true
+    }
+    if g[0u64] == 0x0064u16 && g[1u64] == 0xff9bu16 { return true }
+    if g[0u64] == 0x0100u16 && g[1u64] == 0u16 && g[2u64] == 0u16 && g[3u64] == 0u16 { return true }
+    if (g[0u64] & 0xffc0u16) == 0xfe80u16 || (g[0u64] & 0xffc0u16) == 0xfec0u16 { return true }
+    if (g[0u64] & 0xfe00u16) == 0xfc00u16 || (g[0u64] & 0xff00u16) == 0xff00u16 { return true }
+    if g[0u64] == 0x2001u16 && (g[1u64] == 0x0db8u16 || g[1u64] == 0u16) { return true }
+    g[0u64] == 0x2002u16
+}
+
 priv fn check_ipv6_host_bytes(bs: [u8], s: u64, e: u64, allow_loopback: bool) -> bool {
-    if eq_ci_range(bs, s, e, "::1") || eq_ci_range(bs, s, e, "0:0:0:0:0:0:0:1") {
-        return allow_loopback
+    let .Some(g) = parse_ipv6_groups(bs, s, e) else { return false }
+    let is_loopback = g[0u64] == 0u16 && g[1u64] == 0u16 && g[2u64] == 0u16 && g[3u64] == 0u16
+        && g[4u64] == 0u16 && g[5u64] == 0u16 && g[6u64] == 0u16 && g[7u64] == 1u16
+    if is_loopback {
+        // Only canonical ::1 is accepted when allow_loopback is enabled; reject alternate forms like [0000::1] or [::0:0:1]
+        return allow_loopback && eq_ci_range(bs, s, e, "::1")
     }
-    if eq_ci_range(bs, s, e, "::")
-        || starts_ci_range(bs, s, e, "::ffff:")
-        || starts_ci_range(bs, s, e, "fe8")
-        || starts_ci_range(bs, s, e, "fe9")
-        || starts_ci_range(bs, s, e, "fea")
-        || starts_ci_range(bs, s, e, "feb")
-    {
-        return false
-    }
-    if starts_ci_range(bs, s, e, "fc")
-        || starts_ci_range(bs, s, e, "fd")
-        || starts_ci_range(bs, s, e, "ff")
-        || starts_ci_range(bs, s, e, "0:")
-    {
-        return false
-    }
-    true
+    !is_ipv6_blocked_prefix(g)
 }
 
 priv fn has_control_or_space_range(bs: [u8], s: u64, e: u64) -> bool {
@@ -265,11 +370,13 @@ priv fn has_byte_in_range(bs: [u8], s: u64, e: u64, needle: u8) -> bool {
 }
 
 /// Validates that a browser navigation URL is safe against SSRF, dangerous schemes,
-/// cloud metadata endpoints, private CIDRs, and alternate IPv4/IPv6 encodings.
+/// backslash authority smuggling, cloud metadata endpoints, private CIDRs, and alternate IPv4/IPv6 encodings.
 pub fn is_safe_navigation_url(url: str, allow_loopback: bool) -> bool {
     let bs: [u8] = url
     let (s, e) = trim_ascii_range(bs)
-    if s >= e || has_control_or_space_range(bs, s, e) { return false }
+    if s >= e || has_control_or_space_range(bs, s, e) || has_byte_in_range(bs, s, e, '\\') {
+        return false
+    }
     let auth_s = if starts_ci_range(bs, s, e, "https://") {
         s + 8u64
     } else if starts_ci_range(bs, s, e, "http://") {
@@ -287,6 +394,7 @@ pub fn is_safe_navigation_url(url: str, allow_loopback: bool) -> bool {
         || ends_ci_range(bs, hs, he, ".local")
         || ends_ci_range(bs, hs, he, ".internal")
         || eq_ci_range(bs, hs, he, "metadata.google.internal")
+        || eq_ci_range(bs, hs, he, "metadata.goog")
     {
         return false
     }

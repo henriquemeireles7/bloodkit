@@ -118,14 +118,14 @@ priv fn xor_mask_simd_into(
     }
 }
 
-/// Encodes a masked RFC 6455 client text frame with an explicit 4-byte masking key.
-pub fn ws_encode_client_frame_with_mask(payload: [u8], mask_key: [u8; 4]) -> Vec<u8> {
+/// Encodes a masked RFC 6455 client frame with explicit opcode and 4-byte masking key.
+pub fn ws_encode_client_frame_op_with_mask(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> Vec<u8> {
     let n = payload.len
     let extra = if n < 126u64 { 0u64 } else if n <= 65535u64 { 2u64 } else { 8u64 }
     let hdr_len = 2u64 + extra + 4u64
     let total = hdr_len + n
     let out = std.bytes.Bytes.zeroed(total)
-    out.set(0u64, 0x80u8 | WS_OP_TEXT)
+    out.set(0u64, 0x80u8 | (opcode & 0x0Fu8))
     if n < 126u64 {
         out.set(1u64, 0x80u8 | n.to_u8())
     } else if n <= 65535u64 {
@@ -142,14 +142,24 @@ pub fn ws_encode_client_frame_with_mask(payload: [u8], mask_key: [u8; 4]) -> Vec
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Encodes a masked RFC 6455 client text frame using OS cryptographic randomness.
-pub fn ws_encode_client_frame(payload: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BrowserError } {
+/// Encodes a masked RFC 6455 client text frame with an explicit 4-byte masking key.
+pub fn ws_encode_client_frame_with_mask(payload: [u8], mask_key: [u8; 4]) -> Vec<u8> {
+    ws_encode_client_frame_op_with_mask(WS_OP_TEXT, payload, mask_key)
+}
+
+/// Encodes a masked RFC 6455 client frame with explicit opcode using OS cryptographic randomness.
+pub fn ws_encode_client_frame_op(opcode: u8, payload: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BrowserError } {
     let r = try std.sys.Random.bytes(4u64)
     let .Ok(bs) = r else {
         fail browser_err("rng_failed", "failed generating WebSocket mask bytes")
     }
     let mask: [u8; 4] = [bs[0u64], bs[1u64], bs[2u64], bs[3u64]]
-    ws_encode_client_frame_with_mask(payload, mask)
+    ws_encode_client_frame_op_with_mask(opcode, payload, mask)
+}
+
+/// Encodes a masked RFC 6455 client text frame using OS cryptographic randomness.
+pub fn ws_encode_client_frame(payload: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BrowserError } {
+    ws_encode_client_frame_op(WS_OP_TEXT, payload)?
 }
 
 priv fn decode_ws_length(bytes: [u8], len7: u8) -> (u64, u64) fails { BrowserError } {
@@ -241,4 +251,15 @@ pub fn cdp_build_command(id: u64, method: str, params_json: str) -> str {
     let clean_method = json_escape_str(method)
     let clean_params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
     "{\"id\":${id},\"method\":\"${clean_method}\",\"params\":${clean_params}}"
+}
+
+/// Builds a flattened-target CDP JSON-RPC command payload including `"sessionId"`.
+pub fn cdp_build_session_command(id: u64, session_id: str, method: str, params_json: str) -> str {
+    if session_id.trim().is_empty() {
+        return cdp_build_command(id, method, params_json)
+    }
+    let clean_sid = json_escape_str(session_id)
+    let clean_method = json_escape_str(method)
+    let clean_params = if params_json.trim().is_empty() { "{}" } else { params_json.trim() }
+    "{\"id\":${id},\"sessionId\":\"${clean_sid}\",\"method\":\"${clean_method}\",\"params\":${clean_params}}"
 }

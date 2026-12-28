@@ -1,0 +1,142 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Phase 1B Client Tests: HTTPS URL Parsing, Chunked, Brotli/Gzip, Redirect SSRF & Live TLS
+// ---------------------------------------------------------------------------
+
+test "client URL parser accepts HTTPS DNS hostnames and blocks backslash/metadata/IPv6" {
+    let ok = parse_client_url_parts("https://example.com/docs?v=1", false)
+    assert ok is .Ok(u) && u.scheme == "https" && u.host == "example.com" && u.port == 443u16 && u.path == "/docs?v=1"
+
+    let custom_port = parse_client_url_parts("https://api.example.com:8443/v1", false)
+    assert custom_port is .Ok(u2) && u2.host_header == "api.example.com:8443"
+
+    // SSRF & authority bypasses rejected
+    assert parse_client_url_parts("https://169.254.169.254/latest/meta-data/", true) is .Err(_)
+    assert parse_client_url_parts("http://169.254.169.254\\latest/meta-data", true) is .Err(_)
+    assert parse_client_url_parts("https://metadata.goog/computeMetadata/v1/", true) is .Err(_)
+    assert parse_client_url_parts("https://metadata.google.internal/", true) is .Err(_)
+    assert parse_client_url_parts("https://[::1]/", true) is .Err(_)
+    assert parse_client_url_parts("https://evil.internal/secret", true) is .Err(_)
+    assert parse_client_url_parts("file:///etc/passwd", true) is .Err(_)
+}
+
+test "chunked transfer-encoding decoder handles extensions, multi-chunks, and rejects malformed/oversized" {
+    let raw = std.bytes.of_str("5;ext=1\r\nHello\r\n7\r\n, world\r\n0\r\n\r\n")
+    let dec = decode_chunked_body(raw.view_of(), 1024u64)
+    assert dec is .Ok(bs) && std.text.from_utf8_lossy(bs.view_of()) == "Hello, world"
+
+    // Enforces max_bytes cap
+    assert decode_chunked_body(raw.view_of(), 8u64) is .Err(_)
+
+    // Rejects truncated chunk
+    let bad = std.bytes.of_str("a\r\nshort")
+    assert decode_chunked_body(bad.view_of(), 1024u64) is .Err(_)
+
+    // Full response parser unchunks automatically
+    let resp_raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n4\r\nping\r\n4\r\npong\r\n0\r\n\r\n")
+    let parsed = parse_client_response_bytes(resp_raw.view_of(), 4096u64)
+    assert parsed is .Ok(r) && r.status == 200u16 && r.body == "pingpong"
+}
+
+test "content-encoding decoder handles brotli, gzip, and identity responses" {
+    // Valid RFC 7932 Brotli stream decoding to "hi" (metadata block + uncompressed block + empty last block)
+    let br_hi: Vec<u8> = [0x2cu8, 0x01u8, 'x', 'y', 'z', 0x08u8, 0x00u8, 0x08u8, 'h', 'i', 0x03u8]
+    let dec_br = decode_content_encoding(br_hi.view_of(), "br", 1024u64)
+    assert dec_br is .Ok(v) && std.text.from_utf8_lossy(v.view_of()) == "hi"
+
+    // Corrupt brotli stream rejected cleanly
+    let bad_br: Vec<u8> = [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    assert decode_content_encoding(bad_br.view_of(), "br", 1024u64) is .Err(_)
+
+    // Gzip decompression test (valid RFC 1952 gzip of "hello")
+    let gz_hello: Vec<u8> = [
+        0x1fu8, 0x8bu8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x03u8, 0xcbu8, 0x48u8, 0xcdu8, 0xc9u8, 0xc9u8, 0x07u8,
+        0x00u8, 0x86u8, 0xa6u8, 0x10u8, 0x36u8, 0x05u8, 0x00u8, 0x00u8,
+        0x00u8,
+    ]
+    let dec_gz = decode_content_encoding(gz_hello.view_of(), "gzip", 1024u64)
+    assert dec_gz is .Ok(gv) && std.text.from_utf8_lossy(gv.view_of()) == "hello"
+
+    // Identity pass-through
+    let plain = std.bytes.of_str("plain-body")
+    let dec_id = decode_content_encoding(plain.view_of(), "identity", 1024u64)
+    assert dec_id is .Ok(iv) && std.text.from_utf8_lossy(iv.view_of()) == "plain-body"
+
+    // Unsupported encoding rejected
+    assert decode_content_encoding(gz_hello.view_of(), "zstd-unknown", 1024u64) is .Err(_)
+}
+
+priv fn redirect_test_handler(req: HttpRequest) -> HttpResponse {
+    if req.path == "/echo" {
+        return json_response(200u16, "{\"method\":\"${req.method}\",\"body\":\"${req.body}\"}")
+    }
+    if req.path == "/redir-ok" {
+        let r = HttpResponse { status: 302u16, status_text: "Found", content_type: "text/plain", body: "" }
+        return match with_header(r, "Location", "/target") {
+            .Ok(r2) => r2
+            .Err(_) => r
+        }
+    }
+    if req.path == "/redir-ssrf" {
+        let r = HttpResponse { status: 302u16, status_text: "Found", content_type: "text/plain", body: "" }
+        return match with_header(r, "Location", "http://169.254.169.254/latest/meta-data/") {
+            .Ok(r2) => r2
+            .Err(_) => r
+        }
+    }
+    text_response(200u16, "reached:${req.path}")
+}
+
+test "redirect resolver and live loopback HTTP redirect chain + SSRF redirect-hop rejection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let base = ParsedClientUrl {
+            scheme: "https",
+            host: "example.com",
+            port: 443u16,
+            path: "/a/b",
+            host_header: "example.com",
+        }
+        assert resolve_redirect_url(base, "/final#sec") is .Ok(u1) && u1 == "https://example.com/final"
+        assert resolve_redirect_url(base, "next.html") is .Ok(u2) && u2 == "https://example.com/a/next.html"
+        assert resolve_redirect_url(base, "http://169.254.169.254/latest") is .Ok(u3) && u3 == "http://169.254.169.254/latest"
+
+        // Live loopback server testing:
+        // 1) POST round-trip via http_request_safe
+        // 2) Safe 302 redirect -> 200 OK
+        // 3) Malicious 302 redirect to http://169.254.169.254/latest/meta-data/ MUST be blocked!
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port }
+
+        scope {
+            let srv = fork {
+                let _ = provide { std.sys.Poll.Live } { serve_loop(listener, cfg, 4u64, redirect_test_handler) }
+            }
+            let opts = ClientOptions { allow_loopback: true, max_redirects: 3u64 }
+
+            // 1) POST round-trip
+            let r_post = http_request_safe("POST", "http://127.0.0.1:${port}/echo", "payload42", opts.clone())
+            assert r_post is .Ok(rp) && rp.status == 200u16 && rp.body.contains("\"method\":\"POST\"") && rp.body.contains("payload42")
+
+            // 2) Safe redirect hop followed to /target (consumes 2 server requests)
+            let r_ok = http_get_safe("http://127.0.0.1:${port}/redir-ok", opts.clone())
+            assert r_ok is .Ok(ro) && ro.status == 200u16 && ro.body == "reached:/target"
+
+            // 3) Redirect hop to AWS metadata IP MUST fail closed before connecting! (consumes 1 server request)
+            let r_ssrf = http_get_safe("http://127.0.0.1:${port}/redir-ssrf", opts)
+            assert r_ssrf is .Err(_)
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "live HTTPS/TLS: native Blood TLS handshake + certificate validation + DNS SSRF check against https://example.com/" {
+    provide { std.sys.Host } {
+        // Verify real outbound HTTPS/TLS over native Blood tls + tls.io + system root store
+        let res = http_get_safe("https://example.com/", ClientOptions { timeout_ms: 10_000i64 })
+        assert res is .Ok(r) && r.status == 200u16 && r.body.contains("Example Domain")
+    }
+}
