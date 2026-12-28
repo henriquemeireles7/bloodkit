@@ -1,6 +1,8 @@
 Package {
     name: "bloodkit.resilience"
-    version: "0.1.0"
+    version: "0.1.1"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]

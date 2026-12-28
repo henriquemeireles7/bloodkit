@@ -186,7 +186,7 @@ test "live loopback Poll server: HTTP/1.1 Keep-Alive reuses one TCP socket acros
         std.sys.Net.send(client, std.bytes.of_str(two_reqs).view_of())?
         std.sys.Net.shutdown_write(client)?
 
-        let served = serve_loop(listener, cfg, 2u64, test_demo_handler)
+        let served = provide { std.sys.Poll.Live } { serve_loop(listener, cfg, 2u64, test_demo_handler) }
         assert served == 2u64
 
         let buf = std.bytes.Bytes.with_capacity(2048u64)

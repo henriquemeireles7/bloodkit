@@ -1,7 +1,9 @@
 Package {
     name: "bloodkit.otel_sink"
-    version: "0.1.0"
+    version: "0.1.1"
+    caps: [.Fs, .Clock, .Random]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
     deps: [
-        Dep { name: "bloodkit.vault" }
+        Dep { name: "bloodkit.vault", caps: [.Fs, .Random] }
     ]
 }

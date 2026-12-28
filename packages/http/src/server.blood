@@ -449,10 +449,8 @@ pub fn serve_loop(
     cfg: ServerConfig,
     max_requests: u64,
     handler: (HttpRequest) -> HttpResponse,
-) -> u64 needs { std.sys.Net, std.sys.Clock } {
-    provide { std.sys.Poll.Live } {
-        serve_poll_loop_inner(listener, cfg, max_requests, handler)
-    }
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    serve_poll_loop_inner(listener, cfg, max_requests, handler)
 }
 
 // ---------------------------------------------------------------------------
