@@ -9,4 +9,5 @@ public_packages = [
     "bloodkit.visual",
     "bloodkit.resilience",
     "bloodkit.search",
+    "bloodkit.queue",
 ]

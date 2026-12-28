@@ -1,0 +1,10 @@
+Package {
+    name: "bloodkit.queue"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Random, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodkit.sqlite", caps: [.Fs, .Clock, .Random, .Stdio] }
+    ]
+}

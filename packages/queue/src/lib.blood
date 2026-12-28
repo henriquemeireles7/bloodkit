@@ -1,0 +1,730 @@
+namespace bloodkit.queue
+
+// ---------------------------------------------------------------------------
+// Durable, Crash-Safe SQLite WAL Job Queue (Leases, Fencing, Backoff, DLQ)
+// ---------------------------------------------------------------------------
+
+pub const MAX_BACKOFF_MS: i64 = 3_600_000i64
+pub const DEFAULT_QUEUE: str = "default"
+
+@derive(Eq, Show)
+pub struct JobSpec {
+    pub id: str
+    pub queue: str = "default"
+    pub kind: str
+    pub payload_json: str = "{}"
+    pub idempotency_key: str = ""
+    pub priority: i64 = 0i64
+    pub max_attempts: i64 = 3i64
+    pub run_after_ms: i64 = 0i64
+}
+
+@derive(Eq, Show)
+pub struct JobRecord {
+    pub id: str
+    pub queue: str
+    pub kind: str
+    pub payload_json: str
+    pub status: str
+    pub priority: i64
+    pub attempts: i64
+    pub max_attempts: i64
+    pub lease_owner: str
+    pub lease_until_ms: i64
+    pub last_error: str
+    pub result_json: str
+}
+
+@derive(Eq, Show)
+pub struct QueueStats {
+    pub queued: u64 = 0u64
+    pub leased: u64 = 0u64
+    pub done: u64 = 0u64
+    pub dead: u64 = 0u64
+    pub total: u64 = 0u64
+}
+
+priv const SQL_SCHEMA: str = """
+CREATE TABLE IF NOT EXISTS bk_jobs (
+    id TEXT PRIMARY KEY,
+    queue TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    run_after_ms INTEGER NOT NULL DEFAULT 0,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_until_ms INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    result_json TEXT NOT NULL DEFAULT '',
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bk_jobs_runnable
+    ON bk_jobs(queue, status, run_after_ms, priority);
+CREATE INDEX IF NOT EXISTS idx_bk_jobs_lease
+    ON bk_jobs(queue, status, lease_until_ms);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_bk_jobs_idempotency
+    ON bk_jobs(queue, idempotency_key)
+    WHERE idempotency_key != '';
+"""
+
+priv const SQL_FIND_IDEM: str = "SELECT id FROM bk_jobs WHERE queue = ?1 AND idempotency_key = ?2 LIMIT 1"
+
+priv const SQL_INSERT_JOB: str = """
+INSERT INTO bk_jobs (
+    id, queue, kind, payload_json, idempotency_key, status,
+    priority, attempts, max_attempts, run_after_ms,
+    lease_owner, lease_until_ms, last_error, result_json,
+    created_at_ms, updated_at_ms
+) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?7, ?8, '', 0, '', '', ?9, ?9)
+"""
+
+priv const SQL_PICK_RUNNABLE: str = """
+SELECT id, queue, kind, payload_json, status, priority, attempts, max_attempts,
+       lease_owner, lease_until_ms, last_error, result_json
+FROM bk_jobs
+WHERE queue = ?1
+  AND (
+    (status = 'queued' AND run_after_ms <= ?2)
+    OR (status = 'leased' AND lease_until_ms <= ?2 AND attempts < max_attempts)
+  )
+ORDER BY priority DESC, run_after_ms ASC, created_at_ms ASC, id ASC
+LIMIT 1
+"""
+
+priv const SQL_MARK_LEASED: str = """
+UPDATE bk_jobs
+SET status = 'leased',
+    attempts = ?1,
+    lease_owner = ?2,
+    lease_until_ms = ?3,
+    updated_at_ms = ?4
+WHERE id = ?5
+"""
+
+priv const SQL_HEARTBEAT: str = """
+UPDATE bk_jobs
+SET lease_until_ms = CASE WHEN lease_until_ms > ?1 THEN lease_until_ms ELSE ?1 END,
+    updated_at_ms = ?2
+WHERE id = ?3 AND status = 'leased' AND lease_owner = ?4
+"""
+
+priv const SQL_ACK_DONE: str = """
+UPDATE bk_jobs
+SET status = 'done',
+    result_json = ?1,
+    lease_owner = '',
+    lease_until_ms = 0,
+    updated_at_ms = ?2
+WHERE id = ?3 AND status = 'leased' AND lease_owner = ?4
+"""
+
+priv const SQL_LOAD_LEASED_ATTEMPTS: str = """
+SELECT attempts, max_attempts
+FROM bk_jobs
+WHERE id = ?1 AND status = 'leased' AND lease_owner = ?2
+LIMIT 1
+"""
+
+priv const SQL_FAIL_DEAD: str = """
+UPDATE bk_jobs
+SET status = 'dead',
+    last_error = ?1,
+    lease_owner = '',
+    lease_until_ms = 0,
+    updated_at_ms = ?2
+WHERE id = ?3 AND status = 'leased' AND lease_owner = ?4
+"""
+
+priv const SQL_FAIL_REQUEUE: str = """
+UPDATE bk_jobs
+SET status = 'queued',
+    last_error = ?1,
+    run_after_ms = ?2,
+    lease_owner = '',
+    lease_until_ms = 0,
+    updated_at_ms = ?3
+WHERE id = ?4 AND status = 'leased' AND lease_owner = ?5
+"""
+
+priv const SQL_RECLAIM_REQUEUE: str = """
+UPDATE bk_jobs
+SET status = 'queued',
+    lease_owner = '',
+    lease_until_ms = 0,
+    run_after_ms = ?1,
+    last_error = CASE WHEN last_error = '' THEN 'lease expired' ELSE last_error END,
+    updated_at_ms = ?1
+WHERE queue = ?2
+  AND status = 'leased'
+  AND lease_until_ms <= ?1
+  AND attempts < max_attempts
+"""
+
+priv const SQL_RECLAIM_DEAD: str = """
+UPDATE bk_jobs
+SET status = 'dead',
+    lease_owner = '',
+    lease_until_ms = 0,
+    last_error = CASE WHEN last_error = '' THEN 'lease expired after max attempts' ELSE last_error END,
+    updated_at_ms = ?1
+WHERE queue = ?2
+  AND status = 'leased'
+  AND lease_until_ms <= ?1
+  AND attempts >= max_attempts
+"""
+
+priv const SQL_LIST_DEAD: str = """
+SELECT id, queue, kind, payload_json, status, priority, attempts, max_attempts,
+       lease_owner, lease_until_ms, last_error, result_json
+FROM bk_jobs
+WHERE queue = ?1 AND status = 'dead'
+ORDER BY updated_at_ms DESC, id ASC
+LIMIT ?2
+"""
+
+priv const SQL_RETRY_DEAD: str = """
+UPDATE bk_jobs
+SET status = 'queued',
+    attempts = 0,
+    run_after_ms = ?1,
+    lease_owner = '',
+    lease_until_ms = 0,
+    last_error = '',
+    result_json = '',
+    updated_at_ms = ?1
+WHERE id = ?2 AND status = 'dead'
+"""
+
+priv const SQL_QUEUE_STATS: str = """
+SELECT status, COUNT(*)
+FROM bk_jobs
+WHERE queue = ?1
+GROUP BY status
+"""
+
+/// Returns the package name `"bloodkit.queue"`.
+pub fn package_name() -> str {
+    "bloodkit.queue"
+}
+
+/// Computes exponential retry backoff `base_backoff_ms * 2^(attempts - 1)`, capped at 1 hour.
+pub fn compute_backoff_ms(base_backoff_ms: i64, attempts: i64) -> i64 {
+    if base_backoff_ms <= 0i64 { return 0i64 }
+    let delay = if base_backoff_ms > MAX_BACKOFF_MS { MAX_BACKOFF_MS } else { base_backoff_ms }
+    let steps = if attempts <= 1i64 { 0i64 } else { attempts - 1i64 }
+    let i = 0i64
+    while i < steps && delay < MAX_BACKOFF_MS {
+        if delay > MAX_BACKOFF_MS / 2i64 {
+            delay = MAX_BACKOFF_MS
+            break
+        }
+        delay = delay * 2i64
+        i += 1i64
+    }
+    delay
+}
+
+// ---------------------------------------------------------------------------
+// Internal Prepared-Statement & Value Helpers (Guaranteed Cleanup)
+// ---------------------------------------------------------------------------
+
+priv fn bind_params(
+    mut st: bsqlite.Statement,
+    params: [bsqlite.OwnedVal],
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let i: u64 = 0u64
+    while i < params.len {
+        st.bind((i + 1u64).to_u32(), params[i])?
+        i += 1u64
+    }
+}
+
+priv fn step_exec(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    bind_params(mut st, params)?
+    while st.step(mut db)? is .Row { () }
+    db.changes()
+}
+
+priv fn exec_stmt(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let res = try step_exec(mut db, mut st, params)
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    match res {
+        .Ok(changed) => changed
+        .Err(e) => fail e
+    }
+}
+
+priv fn step_query(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    params: [bsqlite.OwnedVal],
+    ncols: u32,
+) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    bind_params(mut st, params)?
+    let rows: Vec<bsqlite.OutRow> = []
+    while st.step(mut db)? is .Row {
+        let vals: Vec<bsqlite.OwnedVal> = []
+        let c: u32 = 0u32
+        while c < ncols {
+            vals.push(st.column(c)?.to_owned())
+            c += 1u32
+        }
+        rows.push(bsqlite.OutRow { vals: vals, keys: [], ord: 0u64, bytes: 0u64 })
+    }
+    rows
+}
+
+priv fn query_stmt(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+    ncols: u32,
+) -> Vec<bsqlite.OutRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let res = try step_query(mut db, mut st, params, ncols)
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    match res {
+        .Ok(rows) => rows
+        .Err(e) => fail e
+    }
+}
+
+priv fn row_to_job(row: bsqlite.OutRow) -> JobRecord {
+    JobRecord {
+        id: bloodkit.sqlite.row_str(row, 0u64),
+        queue: bloodkit.sqlite.row_str(row, 1u64),
+        kind: bloodkit.sqlite.row_str(row, 2u64),
+        payload_json: bloodkit.sqlite.row_str(row, 3u64),
+        status: bloodkit.sqlite.row_str(row, 4u64),
+        priority: bloodkit.sqlite.row_i64(row, 5u64),
+        attempts: bloodkit.sqlite.row_i64(row, 6u64),
+        max_attempts: bloodkit.sqlite.row_i64(row, 7u64),
+        lease_owner: bloodkit.sqlite.row_str(row, 8u64),
+        lease_until_ms: bloodkit.sqlite.row_i64(row, 9u64),
+        last_error: bloodkit.sqlite.row_str(row, 10u64),
+        result_json: bloodkit.sqlite.row_str(row, 11u64),
+    }
+}
+
+priv fn rollback_quiet(mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let _rb = try db.exec("ROLLBACK")
+}
+
+// ---------------------------------------------------------------------------
+// Schema Initialization
+// ---------------------------------------------------------------------------
+
+/// Initializes the `bk_jobs` queue table and indexes idempotently inside a transaction.
+pub fn init_queue(mut db: bsqlite.Database) -> Result<bool, str> needs { std.sys.Fs } {
+    let res = try {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let inner = try {
+            let _ = db.exec(SQL_SCHEMA)?
+            let _ = db.exec("COMMIT")?
+        }
+        if inner is .Err(e) {
+            rollback_quiet(mut db)
+            fail e
+        }
+        true
+    }
+    match res {
+        .Ok(v) => .Ok(v)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enqueue (Idempotent)
+// ---------------------------------------------------------------------------
+
+priv fn enqueue_tx(
+    mut db: bsqlite.Database,
+    spec: JobSpec,
+    payload: str,
+    now_ms: i64,
+) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        if !spec.idempotency_key.is_empty() {
+            let lookup: Vec<bsqlite.OwnedVal> = [
+                bloodkit.sqlite.sql_text(spec.queue),
+                bloodkit.sqlite.sql_text(spec.idempotency_key),
+            ]
+            let found = query_stmt(mut db, SQL_FIND_IDEM, lookup.view_of(), 1u32)?
+            if !found.is_empty() {
+                let existing_id = bloodkit.sqlite.row_str(found[0u64], 0u64)
+                let _ = db.exec("COMMIT")?
+                return existing_id
+            }
+        }
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(spec.id),
+            bloodkit.sqlite.sql_text(spec.queue),
+            bloodkit.sqlite.sql_text(spec.kind),
+            bloodkit.sqlite.sql_text(payload),
+            bloodkit.sqlite.sql_text(spec.idempotency_key),
+            bloodkit.sqlite.sql_int(spec.priority),
+            bloodkit.sqlite.sql_int(spec.max_attempts),
+            bloodkit.sqlite.sql_int(spec.run_after_ms),
+            bloodkit.sqlite.sql_int(now_ms),
+        ]
+        let _ = exec_stmt(mut db, SQL_INSERT_JOB, params.view_of())?
+        let _ = db.exec("COMMIT")?
+        spec.id.clone()
+    }
+    match res {
+        .Ok(id) => id
+        .Err(e) => {
+            rollback_quiet(mut db)
+            fail e
+        }
+    }
+}
+
+/// Atomically enqueues a job. If `idempotency_key` is non-empty and already exists
+/// in the same queue, returns the existing job ID without creating a duplicate.
+pub fn enqueue(
+    mut db: bsqlite.Database,
+    spec: JobSpec,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if spec.id.trim().is_empty() { return .Err("job id is required") }
+    if spec.queue.trim().is_empty() { return .Err("queue name is required") }
+    if spec.kind.trim().is_empty() { return .Err("job kind is required") }
+    if spec.max_attempts < 1i64 { return .Err("max_attempts must be at least 1") }
+    let payload = if spec.payload_json.is_empty() { "{}" } else { spec.payload_json }
+    match try enqueue_tx(mut db, spec, payload, now_ms) {
+        .Ok(id) => .Ok(id)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lease, Heartbeat & Fenced Completion
+// ---------------------------------------------------------------------------
+
+priv fn lease_next_tx(
+    mut db: bsqlite.Database,
+    queue: str,
+    worker_id: str,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Option<JobRecord> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let sel_params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(queue),
+            bloodkit.sqlite.sql_int(now_ms),
+        ]
+        let rows = query_stmt(mut db, SQL_PICK_RUNNABLE, sel_params.view_of(), 12u32)?
+        if rows.is_empty() {
+            let _ = db.exec("COMMIT")?
+            return .None
+        }
+        let rec = row_to_job(rows[0u64])
+        let next_attempts = rec.attempts + 1i64
+        let lease_until = now_ms + lease_ms
+        let upd_params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_int(next_attempts),
+            bloodkit.sqlite.sql_text(worker_id),
+            bloodkit.sqlite.sql_int(lease_until),
+            bloodkit.sqlite.sql_int(now_ms),
+            bloodkit.sqlite.sql_text(rec.id),
+        ]
+        let _ = exec_stmt(mut db, SQL_MARK_LEASED, upd_params.view_of())?
+        let _ = db.exec("COMMIT")?
+        rec.status = "leased"
+        rec.attempts = next_attempts
+        rec.lease_owner = worker_id.clone()
+        rec.lease_until_ms = lease_until
+        Option.Some(rec)
+    }
+    match res {
+        .Ok(opt) => opt
+        .Err(e) => {
+            rollback_quiet(mut db)
+            fail e
+        }
+    }
+}
+
+/// Atomically leases the highest-priority oldest runnable job (or expired lease with
+/// remaining attempts) in `queue`, incrementing `attempts` and recording lease ownership.
+pub fn lease_next(
+    mut db: bsqlite.Database,
+    queue: str,
+    worker_id: str,
+    lease_ms: i64,
+    now_ms: i64,
+) -> Result<Option<JobRecord>, str> needs { std.sys.Fs } {
+    if queue.trim().is_empty() { return .Err("queue name is required") }
+    if worker_id.trim().is_empty() { return .Err("worker_id is required") }
+    if lease_ms <= 0i64 { return .Err("lease_ms must be positive") }
+    match try lease_next_tx(mut db, queue, worker_id, lease_ms, now_ms) {
+        .Ok(opt) => .Ok(opt)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+priv fn exec_in_tx(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let changed = exec_stmt(mut db, sql, params)?
+        let _ = db.exec("COMMIT")?
+        changed
+    }
+    match res {
+        .Ok(n) => n
+        .Err(e) => {
+            rollback_quiet(mut db)
+            fail e
+        }
+    }
+}
+
+/// Extends an active lease ONLY if `status == 'leased'` and `lease_owner == worker_id`.
+pub fn heartbeat(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    extend_ms: i64,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if job_id.trim().is_empty() { return .Err("job_id is required") }
+    if worker_id.trim().is_empty() { return .Err("worker_id is required") }
+    if extend_ms <= 0i64 { return .Err("extend_ms must be positive") }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_int(now_ms + extend_ms),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(job_id),
+        bloodkit.sqlite.sql_text(worker_id),
+    ]
+    match try exec_in_tx(mut db, SQL_HEARTBEAT, params.view_of()) {
+        .Ok(n) => .Ok(n > 0i64)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Marks a leased job `'done'` with `result_json`, fenced by `worker_id` so a stale
+/// worker can never acknowledge a job reclaimed by another worker.
+pub fn ack_done(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    result_json: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if job_id.trim().is_empty() { return .Err("job_id is required") }
+    if worker_id.trim().is_empty() { return .Err("worker_id is required") }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(result_json),
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(job_id),
+        bloodkit.sqlite.sql_text(worker_id),
+    ]
+    match try exec_in_tx(mut db, SQL_ACK_DONE, params.view_of()) {
+        .Ok(n) => .Ok(n > 0i64)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Failure, Exponential Backoff, Reclaim & Dead-Letter Queue
+// ---------------------------------------------------------------------------
+
+priv fn fail_job_tx(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    error_msg: str,
+    base_backoff_ms: i64,
+    now_ms: i64,
+) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let sel_params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_text(job_id),
+            bloodkit.sqlite.sql_text(worker_id),
+        ]
+        let rows = query_stmt(mut db, SQL_LOAD_LEASED_ATTEMPTS, sel_params.view_of(), 2u32)?
+        if rows.is_empty() {
+            let _ = db.exec("COMMIT")?
+            return .None
+        }
+        let attempts = bloodkit.sqlite.row_i64(rows[0u64], 0u64)
+        let max_attempts = bloodkit.sqlite.row_i64(rows[0u64], 1u64)
+        let next_status = if attempts >= max_attempts {
+            let dead_params: Vec<bsqlite.OwnedVal> = [
+                bloodkit.sqlite.sql_text(error_msg),
+                bloodkit.sqlite.sql_int(now_ms),
+                bloodkit.sqlite.sql_text(job_id),
+                bloodkit.sqlite.sql_text(worker_id),
+            ]
+            let _ = exec_stmt(mut db, SQL_FAIL_DEAD, dead_params.view_of())?
+            "dead"
+        } else {
+            let backoff = compute_backoff_ms(base_backoff_ms, attempts)
+            let rq_params: Vec<bsqlite.OwnedVal> = [
+                bloodkit.sqlite.sql_text(error_msg),
+                bloodkit.sqlite.sql_int(now_ms + backoff),
+                bloodkit.sqlite.sql_int(now_ms),
+                bloodkit.sqlite.sql_text(job_id),
+                bloodkit.sqlite.sql_text(worker_id),
+            ]
+            let _ = exec_stmt(mut db, SQL_FAIL_REQUEUE, rq_params.view_of())?
+            "queued"
+        }
+        let _ = db.exec("COMMIT")?
+        Option.Some(next_status)
+    }
+    match res {
+        .Ok(opt) => opt
+        .Err(e) => {
+            rollback_quiet(mut db)
+            fail e
+        }
+    }
+}
+
+/// Records a worker failure fenced by `worker_id`. Transitions to `'dead'` when
+/// `attempts >= max_attempts`, or requeues with exponential backoff capped at 1 hour.
+pub fn fail_job(
+    mut db: bsqlite.Database,
+    job_id: str,
+    worker_id: str,
+    error_msg: str,
+    base_backoff_ms: i64,
+    now_ms: i64,
+) -> Result<str, str> needs { std.sys.Fs } {
+    if job_id.trim().is_empty() { return .Err("job_id is required") }
+    if worker_id.trim().is_empty() { return .Err("worker_id is required") }
+    if base_backoff_ms < 0i64 { return .Err("base_backoff_ms must be non-negative") }
+    match try fail_job_tx(mut db, job_id, worker_id, error_msg, base_backoff_ms, now_ms) {
+        .Ok(.Some(status)) => .Ok(status)
+        .Ok(.None) => .Err("job not leased by worker")
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+priv fn reclaim_expired_tx(
+    mut db: bsqlite.Database,
+    queue: str,
+    now_ms: i64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let params: Vec<bsqlite.OwnedVal> = [
+            bloodkit.sqlite.sql_int(now_ms),
+            bloodkit.sqlite.sql_text(queue),
+        ]
+        let requeued = exec_stmt(mut db, SQL_RECLAIM_REQUEUE, params.view_of())?
+        let dead_n = exec_stmt(mut db, SQL_RECLAIM_DEAD, params.view_of())?
+        let _ = db.exec("COMMIT")?
+        (requeued + dead_n).to_u64()
+    }
+    match res {
+        .Ok(n) => n
+        .Err(e) => {
+            rollback_quiet(mut db)
+            fail e
+        }
+    }
+}
+
+/// Requeues expired leases with remaining attempts and dead-letters those at `max_attempts`.
+pub fn reclaim_expired(
+    mut db: bsqlite.Database,
+    queue: str,
+    now_ms: i64,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    if queue.trim().is_empty() { return .Err("queue name is required") }
+    match try reclaim_expired_tx(mut db, queue, now_ms) {
+        .Ok(n) => .Ok(n)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Lists dead-lettered jobs in `queue`, newest updates first, bounded by `limit`.
+pub fn list_dead_letters(
+    mut db: bsqlite.Database,
+    queue: str,
+    limit: i64,
+) -> Result<Vec<JobRecord>, str> needs { std.sys.Fs } {
+    if queue.trim().is_empty() { return .Err("queue name is required") }
+    let cap = if limit <= 0i64 { 50i64 } else if limit > 1000i64 { 1000i64 } else { limit }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(queue),
+        bloodkit.sqlite.sql_int(cap),
+    ]
+    match try query_stmt(mut db, SQL_LIST_DEAD, params.view_of(), 12u32) {
+        .Ok(rows) => {
+            let out: Vec<JobRecord> = []
+            for r in rows {
+                out.push(row_to_job(r))
+            }
+            .Ok(out)
+        }
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Resets a `'dead'` job to `'queued'` with `attempts = 0` so it can be retried.
+pub fn retry_dead_letter(
+    mut db: bsqlite.Database,
+    job_id: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if job_id.trim().is_empty() { return .Err("job_id is required") }
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_int(now_ms),
+        bloodkit.sqlite.sql_text(job_id),
+    ]
+    match try exec_in_tx(mut db, SQL_RETRY_DEAD, params.view_of()) {
+        .Ok(n) => .Ok(n > 0i64)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+/// Returns per-status counts for all jobs in `queue`.
+pub fn queue_stats(
+    mut db: bsqlite.Database,
+    queue: str,
+) -> Result<QueueStats, str> needs { std.sys.Fs } {
+    if queue.trim().is_empty() { return .Err("queue name is required") }
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(queue)]
+    match try query_stmt(mut db, SQL_QUEUE_STATS, params.view_of(), 2u32) {
+        .Ok(rows) => {
+            let st = QueueStats {}
+            for r in rows {
+                let status = bloodkit.sqlite.row_str(r, 0u64)
+                let cnt = bloodkit.sqlite.row_i64(r, 1u64).to_u64()
+                if status == "queued" { st.queued += cnt }
+                else if status == "leased" { st.leased += cnt }
+                else if status == "done" { st.done += cnt }
+                else if status == "dead" { st.dead += cnt }
+                st.total += cnt
+            }
+            .Ok(st)
+        }
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}

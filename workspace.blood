@@ -11,6 +11,7 @@ Workspace {
         "packages/resilience",
         "packages/extract",
         "packages/search",
+        "packages/queue",
     ]
     toolchain: "0.0.23"
 }
