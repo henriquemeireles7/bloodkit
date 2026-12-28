@@ -10,6 +10,9 @@ pub const DEFAULT_READ_TIMEOUT_MS: i64 = 5_000i64
 pub const DEFAULT_IDLE_TIMEOUT_MS: i64 = 15_000i64
 pub const DEFAULT_IDLE_CONN_CAP: u64 = 64u64
 pub const DEFAULT_MAX_KEEPALIVE_REQS: u64 = 100u64
+pub const DEFAULT_MAX_CONNS: u64 = 256u64
+pub const DEFAULT_WRITE_TIMEOUT_MS: i64 = 5_000i64
+pub const DEFAULT_MAX_WRITE_BUF_BYTES: u64 = 16_777_216u64
 
 /// Hardened default security headers (strict CSP with NO 'unsafe-inline' in script-src).
 pub const DEFAULT_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\n"
@@ -68,6 +71,10 @@ pub struct ServerConfig {
     pub idle_conn_cap: u64 = DEFAULT_IDLE_CONN_CAP
     pub max_keepalive_requests: u64 = DEFAULT_MAX_KEEPALIVE_REQS
     pub require_origin_for_mutations: bool = false
+    pub max_connections: u64 = DEFAULT_MAX_CONNS
+    pub write_timeout_ms: i64 = DEFAULT_WRITE_TIMEOUT_MS
+    pub max_read_buf_bytes: u64 = 0u64
+    pub max_write_buf_bytes: u64 = DEFAULT_MAX_WRITE_BUF_BYTES
 }
 
 @derive(Eq, Show)
