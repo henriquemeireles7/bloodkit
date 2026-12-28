@@ -294,21 +294,32 @@ priv fn match_prefixed_key_end(bs: [u8], pos: u64, b0: u8) -> u64 {
     scan_prefixed_token(bs, pos, plen, min_tail)
 }
 
-priv fn match_jwt_end(bs: [u8], pos: u64) -> u64 {
-    if !is_boundary_before(bs, pos) { return pos }
-    if !starts_with_exact(bs, pos, "eyJ") { return pos }
+// Forward-only failure memo that keeps every scan O(N): when an email or JWT probe
+// at `pos` scans a run up to `run_end` and fails, every later start inside that run
+// reaches the same `run_end` and fails identically, so it is skipped.
+priv struct ScanMemo {
+    email_skip: u64 = 0u64
+    jwt_skip: u64 = 0u64
+}
+
+// Returns `(end, run_end)`: `end > pos` on a match, else `end == pos` and every start in
+// `[pos, run_end)` is a guaranteed non-match.
+priv fn match_jwt_end(bs: [u8], pos: u64) -> (u64, u64) {
+    if !is_boundary_before(bs, pos) { return (pos, pos) }
+    if !starts_with_exact(bs, pos, "eyJ") { return (pos, pos) }
     let n = bs.len
     let i = pos + 3u64
     while i < n && is_b64url_char(bs[i]) { i += 1u64 }
-    if i - pos < 10u64 || i >= n || bs[i] != '.' { return pos }
+    let run_end = i
+    if i - pos < 10u64 || i >= n || bs[i] != '.' { return (pos, run_end) }
     let s2 = i + 1u64
     i = s2
     while i < n && is_b64url_char(bs[i]) { i += 1u64 }
-    if i - s2 < 6u64 || i >= n || bs[i] != '.' { return pos }
+    if i - s2 < 6u64 || i >= n || bs[i] != '.' { return (pos, run_end) }
     let s3 = i + 1u64
     i = s3
     while i < n && is_b64url_char(bs[i]) { i += 1u64 }
-    i
+    (i, run_end)
 }
 
 priv fn find_pem_header_end(bs: [u8], start: u64) -> Option<u64> {
@@ -383,17 +394,27 @@ priv fn match_url_cred_end(bs: [u8], pos: u64) -> u64 {
     i + 1u64
 }
 
-priv fn match_email_end(bs: [u8], pos: u64) -> u64 {
-    if !is_boundary_before(bs, pos) { return pos }
+// Returns `(end, run_end)`: `end > pos` on a match, else `end == pos` and every start in
+// `[pos, run_end)` is a guaranteed non-match (same local-part run, same '@', same domain).
+priv fn match_email_end(bs: [u8], pos: u64) -> (u64, u64) {
+    if !is_boundary_before(bs, pos) { return (pos, pos) }
     let b0 = bs[pos]
-    if !is_email_local_char(b0) || b0 == '.' { return pos }
+    if !is_email_local_char(b0) || b0 == '.' { return (pos, pos) }
     let n = bs.len
     let i = pos
     while i < n && is_email_local_char(bs[i]) {
         i += 1u64
     }
-    if i == pos || i >= n || bs[i] != '@' { return pos }
-    let dom_start = i + 1u64
+    let run_end = i
+    let end = match_email_domain_end(bs, run_end)
+    if end > run_end { (end, run_end) } else { (pos, run_end) }
+}
+
+// Validates the domain after the '@' at `at`; returns the domain end, or `at` on failure.
+priv fn match_email_domain_end(bs: [u8], at: u64) -> u64 {
+    let n = bs.len
+    if at >= n || bs[at] != '@' { return at }
+    let dom_start = at + 1u64
     let j = dom_start
     while j < n && is_domain_char(bs[j]) {
         j += 1u64
@@ -406,13 +427,13 @@ priv fn match_email_end(bs: [u8], pos: u64) -> u64 {
     let last_dot: u64 = 0u64
     while k < j {
         if bs[k] == '.' {
-            if k == dom_start || bs[k - 1u64] == '.' { return pos }
+            if k == dom_start || bs[k - 1u64] == '.' { return at }
             has_dot = true
             last_dot = k
         }
         k += 1u64
     }
-    if !has_dot || j - last_dot < 3u64 { return pos }
+    if !has_dot || j - last_dot < 3u64 { return at }
     j
 }
 
@@ -468,7 +489,7 @@ priv fn match_card_end(bs: [u8], pos: u64) -> u64 {
     best_end
 }
 
-priv fn match_flagged_secret(bs: [u8], pos: u64, b: u8, flags: u8) -> (u64, u64, str) {
+priv fn match_flagged_secret(mut memo: ScanMemo, bs: [u8], pos: u64, b: u8, flags: u8) -> (u64, u64, str) {
     if (flags & TRIG_HDR) != 0u8 {
         let (hs, he, hrepl) = match_header_or_query_secret(bs, pos)
         if he > hs { return (hs, he, hrepl) }
@@ -480,8 +501,11 @@ priv fn match_flagged_secret(bs: [u8], pos: u64, b: u8, flags: u8) -> (u64, u64,
         let (a_end, a_repl) = match_auth_header(bs, pos)
         if a_end > pos { return (pos, a_end, a_repl) }
     } else if (flags & TRIG_JWT) != 0u8 {
-        let j_end = match_jwt_end(bs, pos)
-        if j_end > pos { return (pos, j_end, REDACTED_MARKER) }
+        if pos >= memo.jwt_skip {
+            let (j_end, j_run) = match_jwt_end(bs, pos)
+            if j_end > pos { return (pos, j_end, REDACTED_MARKER) }
+            memo.jwt_skip = j_run
+        }
     } else if (flags & TRIG_KEY) != 0u8 {
         let k_end = match_prefixed_key_end(bs, pos, b)
         if k_end > pos { return (pos, k_end, REDACTED_MARKER) }
@@ -492,11 +516,11 @@ priv fn match_flagged_secret(bs: [u8], pos: u64, b: u8, flags: u8) -> (u64, u64,
     (pos, pos, "")
 }
 
-priv fn match_secret_at(bs: [u8], pos: u64, has_at: bool) -> (u64, u64, str) {
+priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, has_at: bool) -> (u64, u64, str) {
     let b = bs[pos]
     let flags = REDACT_TRIGGER_LUT[b.to_u64()]
     if flags != 0u8 {
-        let (s, e, repl) = match_flagged_secret(bs, pos, b, flags)
+        let (s, e, repl) = match_flagged_secret(mut memo, bs, pos, b, flags)
         if e > s { return (s, e, repl) }
     }
     if has_at {
@@ -504,30 +528,31 @@ priv fn match_secret_at(bs: [u8], pos: u64, has_at: bool) -> (u64, u64, str) {
             let u_end = match_url_cred_end(bs, pos)
             if u_end > pos { return (pos, u_end, "://[REDACTED]@") }
         }
-        let e_end = match_email_end(bs, pos)
-        if e_end > pos { return (pos, e_end, REDACTED_MARKER) }
+        if pos >= memo.email_skip {
+            let (e_end, e_run) = match_email_end(bs, pos)
+            if e_end > pos { return (pos, e_end, REDACTED_MARKER) }
+            memo.email_skip = e_run
+        }
     }
     (pos, pos, "")
 }
 
-priv fn find_first_secret(bs: [u8], has_at: bool) -> (u64, u64, str) {
+// Exact cheap gate: `false` only where `match_secret_at` is a guaranteed non-match
+// (no trigger byte, and no URL-cred ':' / unskipped email-local start when '@' exists).
+@inline
+priv fn may_match_at(memo: ScanMemo, b: u8, pos: u64, has_at: bool) -> bool {
+    if REDACT_TRIGGER_LUT[b.to_u64()] != 0u8 { return true }
+    has_at && (b == ':' || (pos >= memo.email_skip && is_email_local_char(b)))
+}
+
+priv fn find_first_secret(mut memo: ScanMemo, bs: [u8], has_at: bool) -> (u64, u64, str) {
     let n = bs.len
     let i: u64 = 0u64
-    if !has_at {
-        while i < n {
-            let b = bs[i]
-            let flags = REDACT_TRIGGER_LUT[b.to_u64()]
-            if flags != 0u8 {
-                let (s, e, repl) = match_flagged_secret(bs, i, b, flags)
-                if e > s { return (s, e, repl) }
-            }
-            i += 1u64
-        }
-        return (0u64, 0u64, "")
-    }
     while i < n {
-        let (s, e, repl) = match_secret_at(bs, i, true)
-        if e > s { return (s, e, repl) }
+        if may_match_at(memo, bs[i], i, has_at) {
+            let (s, e, repl) = match_secret_at(mut memo, bs, i, has_at)
+            if e > s { return (s, e, repl) }
+        }
         i += 1u64
     }
     (0u64, 0u64, "")
@@ -538,7 +563,8 @@ pub fn needs_redaction(text: str) -> bool {
     let bs: [u8] = text
     if bs.len < 5u64 { return false }
     let has_at = std.bytes.rfind_byte(bs, '@').is_some()
-    let (start, end, _) = find_first_secret(bs, has_at)
+    let memo = ScanMemo {}
+    let (start, end, _) = find_first_secret(mut memo, bs, has_at)
     end > start
 }
 
@@ -551,7 +577,8 @@ pub fn redact_secrets(text: str) -> str {
     let n = bs.len
     if n < 5u64 { return text.clone() }
     let has_at = std.bytes.rfind_byte(bs, '@').is_some()
-    let (first_start, first_end, first_repl) = find_first_secret(bs, has_at)
+    let memo = ScanMemo {}
+    let (first_start, first_end, first_repl) = find_first_secret(mut memo, bs, has_at)
     if first_end == 0u64 {
         return text.clone()
     }
@@ -561,12 +588,10 @@ pub fn redact_secrets(text: str) -> str {
     let i = first_end
     let copy_from = i
     while i < n {
-        let (start, end, repl) = if has_at {
-            match_secret_at(bs, i, true)
+        let (start, end, repl) = if may_match_at(memo, bs[i], i, has_at) {
+            match_secret_at(mut memo, bs, i, has_at)
         } else {
-            let b = bs[i]
-            let flags = REDACT_TRIGGER_LUT[b.to_u64()]
-            if flags != 0u8 { match_flagged_secret(bs, i, b, flags) } else { (i, i, "") }
+            (i, i, "")
         }
         if end > start {
             if start > copy_from { out.push_bytes(bs[copy_from..start]) }

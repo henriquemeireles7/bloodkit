@@ -367,3 +367,10 @@ test "wave3: needs_redaction matches redact_secrets on clean strings and all tri
     assert needs_redaction("contact alice@example.com")
     assert needs_redaction("postgres://admin:s3cr3t@localhost:5432/db")
 }
+
+test "failed email and token probes preserve later matches across separators" {
+    let line = "x-x-x-x-x@bad eyJ-eyJ-eyJ- user@example.org"
+    assert needs_redaction(line)
+    assert redact_secrets(line) == "x-x-x-x-x@bad eyJ-eyJ-eyJ- [REDACTED]"
+    assert !needs_redaction("x-x-x-x-x@bad eyJ-eyJ-eyJ-")
+}

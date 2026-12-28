@@ -477,3 +477,16 @@ test "security hardening: duplicate worker_id attempt fencing, expired-lease rej
         assert st is .Ok(s) && s.done == 1u64 && s.leased == 0u64 && s.total == 1u64
     }
 }
+
+test "existing queues acquire the dead letter ordering index on reopen" {
+    provide { std.sys.Host } {
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_queue(mut db) is .Ok(true)
+        let _ = db.exec("DROP INDEX idx_bk_jobs_dead")?
+        assert init_queue(mut db) is .Ok(true)
+        let rs = db.query("PRAGMA index_info(idx_bk_jobs_dead)")?
+        assert rs.rows.len() == 4u64
+        assert bloodkit.sqlite.row_str(rs.rows[2u64], 2u64) == "updated_at_ms"
+    }
+}
