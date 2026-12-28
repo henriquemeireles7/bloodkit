@@ -1,0 +1,256 @@
+namespace bloodkit.extract
+
+priv fn build_minimal_pdf(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let off1 = out.len()
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    let off2 = out.len()
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    let off3 = out.len()
+    out.push_str("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n")
+    let stream = "BT /F1 12 Tf 72 720 Td (${text}) Tj ET\n"
+    let off4 = out.len()
+    out.push_str("4 0 obj\n<< /Length ${stream.len()} >>\nstream\n${stream}endstream\nendobj\n")
+    let off5 = out.len()
+    out.push_str("5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    let off6 = out.len()
+    out.push_str("6 0 obj\n<< /Title (BloodKit Spec) /Author (Blood Team) >>\nendobj\n")
+    let xref_pos = out.len()
+    out.push_str("xref\n0 7\n0000000000 65535 f \n")
+    push_xref_entry(mut out, off1)
+    push_xref_entry(mut out, off2)
+    push_xref_entry(mut out, off3)
+    push_xref_entry(mut out, off4)
+    push_xref_entry(mut out, off5)
+    push_xref_entry(mut out, off6)
+    out.push_str("trailer\n<< /Size 7 /Root 1 0 R /Info 6 0 R >>\nstartxref\n${xref_pos}\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_xref_entry(mut out: std.bytes.Bytes, off: u64) {
+    let digits = "${off}"
+    let pad = if digits.len() < 10u64 { 10u64 - digits.len() } else { 0u64 }
+    for _ in 0u64..pad { out.push_byte(48u8) }
+    out.push_str(digits)
+    out.push_str(" 00000 n \n")
+}
+
+priv fn add_zip_entry(mut a: zip.Archive, path: str, text: str) {
+    let b: [u8] = text
+    let _ = try a.put(path, b, .Deflated)
+}
+
+priv fn build_sample_xlsx() -> Vec<u8> {
+    let a = zip.Archive.new()
+    add_zip_entry(mut a, "[Content_Types].xml", "<?xml version=\"1.0\"?><Types/>")
+    add_zip_entry(
+        mut a,
+        "xl/workbook.xml",
+        "<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Revenue\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+    )
+    add_zip_entry(
+        mut a,
+        "xl/_rels/workbook.xml.rels",
+        "<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"ws\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+    )
+    add_zip_entry(
+        mut a,
+        "xl/sharedStrings.xml",
+        "<sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"2\" uniqueCount=\"2\"><si><t>Product</t></si><si><t>Eddy</t></si></sst>",
+    )
+    add_zip_entry(
+        mut a,
+        "xl/worksheets/sheet1.xml",
+        "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\"><c r=\"A1\" t=\"s\"><v>0</v></c><c r=\"B1\" t=\"inlineStr\"><is><t>MRR</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"s\"><v>1</v></c><c r=\"B2\"><v>4200</v></c></row></sheetData></worksheet>",
+    )
+    a.to_bytes()
+}
+
+test "bootstrap bloodkit.extract package_name" {
+    assert package_name() == "bloodkit.extract"
+}
+
+test "detect_kind catches spoofed extensions via magic bytes" {
+    let pdf_bytes = build_minimal_pdf("Magic Check")
+    assert detect_kind(pdf_bytes.view_of(), "notes.txt", "text/plain") == "pdf"
+    let xlsx_bytes = build_sample_xlsx()
+    assert detect_kind(xlsx_bytes.view_of(), "fake.csv", "text/csv") == "xlsx"
+    let png_magic: [u8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    assert detect_kind(png_magic, "spoofed.html", "text/html") == "unknown"
+    let html_bytes: [u8] = "<!DOCTYPE html><html><body><h1>Hi</h1></body></html>"
+    assert detect_kind(html_bytes, "disguised.txt", "text/plain") == "html"
+}
+
+test "extract_bytes converts HTML to Markdown with links and metadata" {
+    let html = "<!DOCTYPE html><html><head><title>BloodKit Guide</title><meta name=\"description\" content=\"Fast zero-runtime extractors\"><link rel=\"canonical\" href=\"https://getzeny.com/guide\"></head><body><h1>BloodKit Extract</h1><p>Read the <a href=\"https://getzeny.com/docs\">docs</a> for details.</p></body></html>"
+    let bytes: [u8] = html
+    let doc = match extract_bytes(bytes, "guide.html", "text/html") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert doc.kind == "html"
+    assert doc.title == "BloodKit Guide"
+    assert doc.markdown.contains("BloodKit Extract")
+    assert doc.markdown.contains("docs")
+    assert doc.links.contains("https://getzeny.com/docs")
+    assert doc.byte_len == bytes.len()
+    let meta = std.json.Cursor.new(doc.metadata_json)
+    assert meta.field("kind").as_str()? == "html"
+    assert meta.field("canonical_url").as_str()? == "https://getzeny.com/guide"
+    assert meta.field("description").as_str()? == "Fast zero-runtime extractors"
+}
+
+test "extract_bytes parses minimal PDF with page_count, Info metadata, and text stream" {
+    let pdf_bytes = build_minimal_pdf("Hello BloodKit PDF")
+    let doc = match extract_bytes(pdf_bytes.view_of(), "spec.pdf", "application/pdf") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert doc.kind == "pdf"
+    assert doc.title == "BloodKit Spec"
+    assert doc.markdown.contains("Hello BloodKit PDF")
+    let meta = std.json.Cursor.new(doc.metadata_json)
+    assert meta.field("kind").as_str()? == "pdf"
+    assert meta.field("pdf_version").as_str()? == "1.4"
+    assert meta.field("page_count").as_u64()? == 1u64
+    assert meta.field("author").as_str()? == "Blood Team"
+}
+
+test "extract_bytes converts CSV to Markdown table with row and col metadata" {
+    let csv = "name,role,score\nAlice,Engineer,98\n\"Bob, Jr\",Designer,95\n"
+    let bytes: [u8] = csv
+    let doc = match extract_bytes(bytes, "team.csv", "text/csv") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert doc.kind == "csv"
+    assert doc.title == "team"
+    assert doc.markdown.contains("| name | role | score |")
+    assert doc.markdown.contains("| --- | --- | --- |")
+    assert doc.markdown.contains("| Alice | Engineer | 98 |")
+    assert doc.markdown.contains("| Bob, Jr | Designer | 95 |")
+    let meta = std.json.Cursor.new(doc.metadata_json)
+    assert meta.field("row_count").as_u64()? == 3u64
+    assert meta.field("col_count").as_u64()? == 3u64
+}
+
+test "extract_bytes extracts XML text, entities, links, and metadata" {
+    let xml_src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed><title>Release &amp; Notes</title><entry><link href=\"https://getzeny.com/releases/1\"/><summary>Zero runtime &lt;fast&gt;</summary></entry></feed>"
+    let bytes: [u8] = xml_src
+    let doc = match extract_bytes(bytes, "feed.xml", "application/xml") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert doc.kind == "xml"
+    assert doc.title == "Release & Notes"
+    assert doc.markdown.contains("Release & Notes")
+    assert doc.markdown.contains("Zero runtime <fast>")
+    assert doc.links.contains("https://getzeny.com/releases/1")
+    let meta = std.json.Cursor.new(doc.metadata_json)
+    assert meta.field("root_tag").as_str()? == "feed"
+    assert meta.field("element_count").as_u64()? == 5u64
+}
+
+test "extract_bytes converts real XLSX archive to Markdown table" {
+    let xlsx_bytes = build_sample_xlsx()
+    let doc = match extract_bytes(xlsx_bytes.view_of(), "metrics.xlsx", "") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert doc.kind == "xlsx"
+    assert doc.title == "metrics"
+    assert doc.markdown.contains("## Revenue")
+    assert doc.markdown.contains("| Product | MRR |")
+    assert doc.markdown.contains("| Eddy | 4200 |")
+    let meta = std.json.Cursor.new(doc.metadata_json)
+    assert meta.field("sheet_count").as_u64()? == 1u64
+    assert meta.field("row_count").as_u64()? == 2u64
+}
+
+test "extract_bytes formats TOML, Markdown, and plain text" {
+    let toml_b: [u8] = "title = \"App Config\"\nport = 8080\n"
+    let toml_doc = match extract_bytes(toml_b, "config.toml", "") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert toml_doc.kind == "toml"
+    assert toml_doc.title == "App Config"
+    assert toml_doc.markdown.contains("```toml")
+    let tmeta = std.json.Cursor.new(toml_doc.metadata_json)
+    assert tmeta.field("key_count").as_u64()? == 2u64
+
+    let md_b: [u8] = "# Welcome\n\nBody text here.\n"
+    let md_doc = match extract_bytes(md_b, "readme.md", "") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert md_doc.kind == "markdown"
+    assert md_doc.title == "Welcome"
+    assert md_doc.markdown.contains("Body text here.")
+}
+
+test "extract_bytes and extract_file fail closed on traversal, secrets, and oversized inputs" {
+    let tiny: [u8] = "hello world"
+    assert extract_bytes_with_limit(tiny, "a.txt", "text/plain", 5u64).is_err()
+
+    let png_magic: [u8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    assert extract_bytes(png_magic, "image.html", "text/html").is_err()
+
+    provide { std.sys.Host } {
+        assert extract_file("../etc/passwd", 4096u64).is_err()
+        assert extract_file("/tmp/../etc/passwd", 4096u64).is_err()
+        assert extract_file("bad\0path.txt", 4096u64).is_err()
+        assert extract_file("/home/user/.env", 4096u64).is_err()
+
+        let tmp = std.r#test.TempDir.with_prefix("bk-extract-test-")?
+        let dir_path = tmp.path().clone()
+        let file_path = std.path.join(dir_path, "sample.csv")
+        let write_ok = (try std.sys.write_text(file_path, "col1,col2\nfoo,bar\n")).is_ok()
+        let ok_res = extract_file(file_path, 4096u64)
+        let oversize_res = extract_file(file_path, 4u64)
+        let dir_res = extract_file(dir_path, 4096u64)
+        tmp.close()?
+        assert write_ok
+        let ok_doc = match ok_res {
+            .Ok(d) => d
+            .Err(_) => { assert false; return }
+        }
+        assert ok_doc.kind == "csv"
+        assert ok_doc.markdown.contains("| foo | bar |")
+        assert oversize_res.is_err()
+        assert dir_res.is_err()
+    }
+}
+
+test "extract_bytes handles invalid PDF, malformed XML, bad paths, and plain text" {
+    let bad_pdf: [u8] = "%PDF-1.4\nnot a valid pdf body"
+    assert extract_bytes(bad_pdf, "broken.pdf", "application/pdf").is_err()
+
+    let malformed_xml: [u8] = "<?xml version=\"1.0\"?><root attr=unquoted/>"
+    assert extract_bytes(malformed_xml, "broken.xml", "application/xml").is_err()
+
+    let unclosed_xml: [u8] = "<?xml version=\"1.0\"?><root><item>Hi"
+    let unclosed_doc = match extract_bytes(unclosed_xml, "partial.xml", "application/xml") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert unclosed_doc.warnings.contains("xml_unclosed_elements")
+
+    let tj_ops: [u8] = "BT [(Blood) -20 (Kit)] TJ (Line Two) Tj ET"
+    let scanned = scan_pdf_text_ops(tj_ops)
+    assert scanned.contains("BloodKit")
+    assert scanned.contains("Line Two")
+
+    let plain: [u8] = "Line one\r\n\r\n\r\nLine two\r\n"
+    let txt_doc = match extract_bytes(plain, "notes.txt", "text/plain") {
+        .Ok(d) => d
+        .Err(_) => { assert false; return }
+    }
+    assert txt_doc.kind == "text"
+    assert txt_doc.title == "notes"
+    assert txt_doc.markdown == "Line one\n\nLine two"
+    let tmeta = std.json.Cursor.new(txt_doc.metadata_json)
+    assert tmeta.field("line_count").as_u64()? == 3u64
+    assert tmeta.field("word_count").as_u64()? == 4u64
+}

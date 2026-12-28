@@ -1,0 +1,302 @@
+namespace bloodkit.extract
+
+const PDF_MAX_DECODE_BYTES: u64 = 33_554_432u64
+const PDF_MAX_TEXT_OUTPUT: u64 = 16_777_216u64
+
+priv struct PdfMeta {
+    version: str
+    page_count: u64
+    title: str
+    author: str
+    subject: str
+    creator: str
+    producer: str
+}
+
+priv fn decode_pdf_info_bytes(raw: [u8]) -> str {
+    // Handle UTF-16BE BOM (0xFE 0xFF) commonly used in PDF Info strings.
+    if raw.len() >= 2u64 && raw[0u64] == 0xFEu8 && raw[1u64] == 0xFFu8 {
+        let out = std.text.Builder.with_capacity(raw.len())
+        let i: u64 = 2u64
+        while i + 1u64 < raw.len() {
+            let hi = raw[i].to_u32()
+            let lo = raw[i + 1u64].to_u32()
+            let cp = (hi << 8u32) | lo
+            if cp >= 32u32 && cp < 127u32 {
+                out.push_byte(cp.to_u8())
+            } else if cp == 9u32 || cp == 10u32 || cp == 13u32 {
+                out.push_byte(32u8)
+            }
+            i += 2u64
+        }
+        return out.finish().trim()
+    }
+    std.text.from_utf8_lossy(raw).trim()
+}
+
+priv fn read_pdf_info_field(data: [u8], mut doc: pdf.Doc, info_id: pdf.ObjId, key: [u8]) -> str {
+    let val_id = match pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), info_id, key) {
+        .Some(id) => id
+        .None => return ""
+    }
+    let resolved = pdf.resolve_obj(data, mut doc, val_id) catch { _ => return "" }
+    match pdf.arena_get(doc.arena, resolved) {
+        pdf.Obj.Str(span) => {
+            let buf = std.bytes.Bytes.new()
+            pdf.push_span(mut buf, data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+            decode_pdf_info_bytes(buf.view_of())
+        }
+        _ => ""
+    }
+}
+
+priv fn extract_pdf_meta(data: [u8], mut doc: pdf.Doc, page_count: u64) -> PdfMeta {
+    let version = "${doc.version.major}.${doc.version.minor}"
+    let info_num = match doc.info_ref {
+        .Some((num, _)) => num
+        .None => return PdfMeta {
+            version,
+            page_count,
+            title: "",
+            author: "",
+            subject: "",
+            creator: "",
+            producer: "",
+        }
+    }
+    let raw_id = pdf.get_obj(data, mut doc, info_num) catch {
+        _ => return PdfMeta {
+            version,
+            page_count,
+            title: "",
+            author: "",
+            subject: "",
+            creator: "",
+            producer: "",
+        }
+    }
+    let info_id = pdf.resolve_obj(data, mut doc, raw_id) catch {
+        _ => return PdfMeta {
+            version,
+            page_count,
+            title: "",
+            author: "",
+            subject: "",
+            creator: "",
+            producer: "",
+        }
+    }
+    PdfMeta {
+        version,
+        page_count,
+        title: read_pdf_info_field(data, mut doc, info_id, b"Title"),
+        author: read_pdf_info_field(data, mut doc, info_id, b"Author"),
+        subject: read_pdf_info_field(data, mut doc, info_id, b"Subject"),
+        creator: read_pdf_info_field(data, mut doc, info_id, b"Creator"),
+        producer: read_pdf_info_field(data, mut doc, info_id, b"Producer"),
+    }
+}
+
+priv fn unescape_pdf_literal(raw: [u8]) -> str {
+    let out = std.text.Builder.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = raw[i]
+        if c == 92u8 && i + 1u64 < n {
+            i += 1u64
+            let esc = raw[i]
+            match esc {
+                110u8 => out.push_byte(10u8)
+                114u8 => out.push_byte(13u8)
+                116u8 => out.push_byte(9u8)
+                98u8 => out.push_byte(8u8)
+                102u8 => out.push_byte(12u8)
+                40u8 | 41u8 | 92u8 => out.push_byte(esc)
+                _ => out.push_byte(esc)
+            }
+        } else if c >= 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            out.push_byte(c)
+        }
+        i += 1u64
+    }
+    out.finish()
+}
+
+priv fn scan_pdf_paren_string(src: [u8], open_at: u64) -> (str, u64) {
+    let n = src.len()
+    let start = open_at + 1u64
+    let depth: u64 = 1u64
+    let i = start
+    while i < n && depth > 0u64 {
+        let c = src[i]
+        if c == 92u8 && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if c == 40u8 { depth += 1u64 }
+        else if c == 41u8 { depth -= 1u64 }
+        i += 1u64
+    }
+    let end = if depth == 0u64 && i > start { i - 1u64 } else { n }
+    (unescape_pdf_literal(src[start..end]), i)
+}
+
+priv fn skip_pdf_ws(src: [u8], start: u64) -> u64 {
+    let i = start
+    while i < src.len() {
+        let c = src[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 || c == 12u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn extract_pdf_tj_array(src: [u8], open_at: u64) -> (str, u64) {
+    let out = std.text.Builder.new()
+    let i = open_at + 1u64
+    let n = src.len()
+    while i < n && src[i] != 93u8 {
+        if src[i] == 40u8 {
+            let (piece, next) = scan_pdf_paren_string(src, i)
+            out.push_str(piece)
+            i = next
+        } else {
+            i += 1u64
+        }
+    }
+    let end = if i < n { i + 1u64 } else { n }
+    (out.finish(), end)
+}
+
+priv fn append_pdf_piece(mut out: std.text.Builder, piece: str) {
+    if piece.is_empty() { return }
+    if out.len() > 0u64 { out.push_byte(10u8) }
+    out.push_str(piece)
+}
+
+priv fn has_two_byte_op(src: [u8], at: u64, b0: u8, b1: u8) -> bool {
+    at + 1u64 < src.len() && src[at] == b0 && src[at + 1u64] == b1
+}
+
+priv fn scan_pdf_literal_op(src: [u8], at: u64, mut out: std.text.Builder) -> u64 {
+    let (piece, next) = scan_pdf_paren_string(src, at)
+    let op = skip_pdf_ws(src, next)
+    if has_two_byte_op(src, op, 84u8, 106u8) {
+        append_pdf_piece(mut out, piece)
+        return op + 2u64
+    }
+    next
+}
+
+priv fn scan_pdf_array_op(src: [u8], at: u64, mut out: std.text.Builder) -> u64 {
+    let (piece, next) = extract_pdf_tj_array(src, at)
+    let op = skip_pdf_ws(src, next)
+    if has_two_byte_op(src, op, 84u8, 74u8) {
+        append_pdf_piece(mut out, piece)
+        return op + 2u64
+    }
+    next
+}
+
+/// Fallback content-stream scanner for plain uncompressed `(text) Tj` / `[...] TJ` operators.
+priv fn scan_pdf_text_ops(src: [u8]) -> str {
+    let out = std.text.Builder.new()
+    let n = src.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c = src[i]
+        if c == 40u8 {
+            i = scan_pdf_literal_op(src, i, mut out)
+        } else if c == 91u8 {
+            i = scan_pdf_array_op(src, i, mut out)
+        } else {
+            i += 1u64
+        }
+    }
+    out.finish()
+}
+
+priv fn build_pdf_metadata_json(meta: PdfMeta, byte_len: u64) -> str {
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("kind", "pdf")
+    w.field_str("pdf_version", meta.version)
+    w.field_u64("page_count", meta.page_count)
+    if !meta.title.is_empty() { w.field_str("title", meta.title) }
+    if !meta.author.is_empty() { w.field_str("author", meta.author) }
+    if !meta.subject.is_empty() { w.field_str("subject", meta.subject) }
+    if !meta.creator.is_empty() { w.field_str("creator", meta.creator) }
+    if !meta.producer.is_empty() { w.field_str("producer", meta.producer) }
+    w.field_u64("byte_len", byte_len)
+    w.end_object()
+    w.finish()
+}
+
+priv fn format_pdf_markdown(title: str, raw_text: str) -> str {
+    let clean = normalize_markdown_whitespace(raw_text)
+    if title.is_empty() {
+        return clean
+    }
+    if clean.is_empty() {
+        return "# ${title}"
+    }
+    "# ${title}\n\n${clean}"
+}
+
+priv fn extract_pdf_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, str> {
+    let doc = pdf.parse_doc(bytes) catch {
+        e => return .Err("pdf parse failed: ${pdf.format_pdf_error(e)}")
+    }
+    let pages = pdf.collect_pages(bytes, mut doc) catch {
+        e => return .Err("pdf page collection failed: ${pdf.format_pdf_error(e)}")
+    }
+    let meta = extract_pdf_meta(bytes, mut doc, pages.len())
+    let warnings: Vec<str> = []
+    if pages.is_empty() {
+        warnings.push("pdf_has_zero_pages")
+    }
+    let raw_out = std.bytes.Bytes.new()
+    let extracted_ok = true
+    pdf.extract_all_text_with_limits(
+        bytes,
+        mut doc,
+        pages.view_of(),
+        mut raw_out,
+        PDF_MAX_DECODE_BYTES,
+        PDF_MAX_TEXT_OUTPUT,
+    ) catch {
+        e => {
+            extracted_ok = false
+            warnings.push("pdf_text_stream_warning: ${pdf.format_pdf_error(e)}")
+        }
+    }
+    let text = if extracted_ok {
+        std.text.from_utf8_lossy(raw_out.view_of()).trim()
+    } else {
+        ""
+    }
+    let final_text = if text.is_empty() {
+        scan_pdf_text_ops(bytes).trim()
+    } else {
+        text
+    }
+    if final_text.is_empty() {
+        warnings.push("pdf_no_extractable_text")
+    }
+    let title = if !meta.title.is_empty() { meta.title.clone() } else { filename_stem(filename) }
+    let md = format_pdf_markdown(meta.title, final_text)
+    let metadata_json = build_pdf_metadata_json(meta, bytes.len())
+    .Ok(ExtractedDoc {
+        kind: "pdf",
+        title,
+        markdown: md,
+        metadata_json,
+        links: [],
+        warnings,
+        byte_len: bytes.len(),
+    })
+}

@@ -1,0 +1,678 @@
+namespace bloodkit.extract
+
+pub const DEFAULT_MAX_BYTES: u64 = 16_777_216u64
+
+@derive(Eq, Show)
+pub struct ExtractedDoc {
+    pub kind: str
+    pub title: str
+    pub markdown: str
+    pub metadata_json: str
+    pub links: Vec<str>
+    pub warnings: Vec<str>
+    pub byte_len: u64
+}
+
+pub fn package_name() -> str {
+    "bloodkit.extract"
+}
+
+// ---------- Byte & String Utilities ----------
+
+priv fn has_nul_in_head(bytes: [u8], limit: u64) -> bool {
+    let n = std.num.min(bytes.len(), limit)
+    std.bytes.find_byte(bytes, 0u64, n, 0u8) < n
+}
+
+priv fn skip_bom_and_ws(bytes: [u8]) -> u64 {
+    let i: u64 = 0u64
+    let n = bytes.len()
+    if n >= 3u64 && bytes[0u64] == 0xEFu8 && bytes[1u64] == 0xBBu8 && bytes[2u64] == 0xBFu8 {
+        i = 3u64
+    }
+    while i < n {
+        let c = bytes[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn starts_with_ascii_ci(bytes: [u8], at: u64, needle: [u8]) -> bool {
+    if at + needle.len() > bytes.len() { return false }
+    for j in 0u64..needle.len() {
+        if std.text.ascii_lower(bytes[at + j]) != std.text.ascii_lower(needle[j]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ascii_ci(bytes: [u8], limit: u64, needle: [u8]) -> bool {
+    let end = std.num.min(bytes.len(), limit)
+    if needle.is_empty() || needle.len() > end { return false }
+    let max_start = end - needle.len()
+    let i: u64 = 0u64
+    while i <= max_start {
+        if starts_with_ascii_ci(bytes, i, needle) { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn decode_utf8_with_warning(bytes: [u8], mut warnings: Vec<str>) -> str {
+    std.text.from_utf8_slice(bytes) catch {
+        _ => {
+            warnings.push("lossy_utf8_decoded")
+            std.text.from_utf8_lossy(bytes)
+        }
+    }
+}
+
+priv fn filename_basename(path: str) -> str {
+    let b: [u8] = path
+    let n = b.len()
+    if n == 0u64 { return "" }
+    let end = n
+    while end > 0u64 && (b[end - 1u64] == 47u8 || b[end - 1u64] == 92u8) {
+        end -= 1u64
+    }
+    let start = end
+    while start > 0u64 && b[start - 1u64] != 47u8 && b[start - 1u64] != 92u8 {
+        start -= 1u64
+    }
+    path[start..end].clone()
+}
+
+priv fn filename_ext_lower(filename: str) -> str {
+    let base = filename_basename(filename)
+    let b: [u8] = base
+    let n = b.len()
+    if n == 0u64 { return "" }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 46u8 {
+            if i == 0u64 || i + 1u64 >= n { return "" }
+            return std.text.ascii_lower_str(base[(i + 1u64)..n].clone())
+        }
+    }
+    ""
+}
+
+priv fn filename_stem(filename: str) -> str {
+    let base = filename_basename(filename)
+    let b: [u8] = base
+    let n = b.len()
+    if n == 0u64 { return "" }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if b[i] == 46u8 && i > 0u64 {
+            return base[0u64..i].clone()
+        }
+    }
+    base
+}
+
+priv fn normalize_markdown_whitespace(raw: str) -> str {
+    let b: [u8] = raw
+    let out = std.text.Builder.with_capacity(b.len())
+    let blank_run: u64 = 0u64
+    let n = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        let end = std.bytes.find_byte(b, i, n, 10u8)
+        let line_end = if end > i && b[end - 1u64] == 13u8 { end - 1u64 } else { end }
+        let line = raw[i..line_end].trim()
+        if line.is_empty() {
+            blank_run += 1u64
+        } else {
+            if out.len() > 0u64 {
+                if blank_run > 0u64 { out.push_str("\n\n") } else { out.push_byte(10u8) }
+            }
+            out.push_str(line)
+            blank_run = 0u64
+        }
+        i = if end < n { end + 1u64 } else { n }
+    }
+    out.finish()
+}
+
+// ---------- Kind Detection ----------
+
+priv fn kind_from_mime(mime_hint: str) -> str {
+    let raw = std.text.ascii_lower_str(mime_hint.trim())
+    if raw.is_empty() { return "" }
+    let rb: [u8] = raw
+    let semi = std.bytes.find_byte(rb, 0u64, rb.len(), 59u8)
+    let mime = raw[0u64..semi].trim()
+    match mime {
+        "text/html" | "application/xhtml+xml" => "html"
+        "application/pdf" => "pdf"
+        "application/xml" | "text/xml" => "xml"
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx"
+        "text/csv" | "application/csv" => "csv"
+        "application/toml" | "text/toml" => "toml"
+        "text/markdown" | "text/x-markdown" => "markdown"
+        "text/plain" => "text"
+        _ => if mime.ends_with("+xml") { "xml" } else { "" }
+    }
+}
+
+priv fn kind_from_ext(filename: str) -> str {
+    match filename_ext_lower(filename) {
+        "html" | "htm" | "xhtml" => "html"
+        "pdf" => "pdf"
+        "xml" | "rss" | "atom" | "svg" => "xml"
+        "xlsx" => "xlsx"
+        "csv" => "csv"
+        "toml" => "toml"
+        "md" | "markdown" | "mdx" => "markdown"
+        "txt" | "text" | "log" => "text"
+        _ => ""
+    }
+}
+
+priv fn sniff_text_markup(bytes: [u8]) -> str {
+    let start = skip_bom_and_ws(bytes)
+    if start >= bytes.len() { return "" }
+    if starts_with_ascii_ci(bytes, start, b"<!doctype html") || starts_with_ascii_ci(bytes, start, b"<html") {
+        return "html"
+    }
+    if starts_with_ascii_ci(bytes, start, b"<?xml") {
+        return "xml"
+    }
+    ""
+}
+
+priv fn sniff_body_fallback(bytes: [u8]) -> str {
+    let start = skip_bom_and_ws(bytes)
+    if start >= bytes.len() { return "text" }
+    if contains_ascii_ci(bytes, 4096u64, b"<body")
+        || contains_ascii_ci(bytes, 4096u64, b"<head")
+        || contains_ascii_ci(bytes, 4096u64, b"<article")
+        || contains_ascii_ci(bytes, 4096u64, b"<div")
+    {
+        return "html"
+    }
+    if bytes[start] == 60u8 {
+        let end = bytes.len()
+        while end > start && (bytes[end - 1u64] == 32u8 || bytes[end - 1u64] == 9u8 || bytes[end - 1u64] == 10u8 || bytes[end - 1u64] == 13u8) {
+            end -= 1u64
+        }
+        if end > start && bytes[end - 1u64] == 62u8 {
+            return "xml"
+        }
+    }
+    if (try std.text.from_utf8_slice(bytes)).is_ok() { "text" } else { "unknown" }
+}
+
+/// Detects the true document kind using magic-byte sniffing first (`clot.lib.filetype`)
+/// to catch spoofed extensions, then markup sniffing, MIME hint, filename extension, and fallback.
+pub fn detect_kind(bytes: [u8], filename: str, mime_hint: str) -> str {
+    if clot.lib.filetype.detect(bytes) is .Some(magic) {
+        if magic.ext == "pdf" { return "pdf" }
+        if magic.ext == "xlsx" { return "xlsx" }
+        if magic.ext == "zip" && contains_ascii_ci(bytes, bytes.len(), b"xl/workbook.xml") {
+            return "xlsx"
+        }
+        return "unknown"
+    }
+    if has_nul_in_head(bytes, 8192u64) {
+        return "unknown"
+    }
+    let markup = sniff_text_markup(bytes)
+    if markup == "html" { return "html" }
+    let from_mime = kind_from_mime(mime_hint)
+    let from_ext = kind_from_ext(filename)
+    if markup == "xml" {
+        if from_mime == "html" || from_ext == "html" { return "html" }
+        return "xml"
+    }
+    if !from_mime.is_empty() { return from_mime }
+    if !from_ext.is_empty() { return from_ext }
+    sniff_body_fallback(bytes)
+}
+
+// ---------- Markdown Table Rendering (Shared by CSV & XLSX) ----------
+
+priv fn push_md_cell(mut out: std.text.Builder, cell: str) {
+    let trimmed = cell.trim()
+    let b: [u8] = trimmed
+    for c in b {
+        if c == 124u8 {
+            out.push_str("\\|")
+        } else if c == 10u8 || c == 13u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn max_row_cols(rows: [Vec<str>]) -> u64 {
+    let cols: u64 = 0u64
+    for r in rows {
+        if r.len() > cols { cols = r.len() }
+    }
+    cols
+}
+
+priv fn push_md_table_row(mut out: std.text.Builder, row: [str], cols: u64) {
+    out.push_byte(124u8)
+    for c in 0u64..cols {
+        out.push_byte(32u8)
+        if c < row.len() {
+            push_md_cell(mut out, row[c])
+        }
+        out.push_str(" |")
+    }
+    out.push_byte(10u8)
+}
+
+priv fn render_markdown_table(mut out: std.text.Builder, rows: [Vec<str>]) -> u64 {
+    let cols = max_row_cols(rows)
+    if rows.is_empty() || cols == 0u64 { return 0u64 }
+    push_md_table_row(mut out, rows[0u64].view_of(), cols)
+    out.push_byte(124u8)
+    for _ in 0u64..cols {
+        out.push_str(" --- |")
+    }
+    out.push_byte(10u8)
+    for r in 1u64..rows.len() {
+        push_md_table_row(mut out, rows[r].view_of(), cols)
+    }
+    cols
+}
+
+// ---------- Format-Specific Extractors ----------
+
+priv fn extract_html_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, str> {
+    let warnings: Vec<str> = []
+    let raw = decode_utf8_with_warning(bytes, mut warnings)
+    let res = clot.lib.html.html_to_markdown(raw)
+    if res.is_thin_js_shell {
+        warnings.push("thin_js_shell_detected")
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("kind", "html")
+    if !res.title.is_empty() { w.field_str("title", res.title) }
+    if !res.canonical_url.is_empty() { w.field_str("canonical_url", res.canonical_url) }
+    if !res.description.is_empty() { w.field_str("description", res.description) }
+    w.field_u64("link_count", res.links.len())
+    w.field_u64("text_bytes", res.text_bytes)
+    w.field_u64("script_count", res.script_count)
+    w.field_bool("is_thin_js_shell", res.is_thin_js_shell)
+    w.field_u64("byte_len", bytes.len())
+    w.end_object()
+    let title = if !res.title.is_empty() { res.title.clone() } else { filename_stem(filename) }
+    .Ok(ExtractedDoc {
+        kind: "html",
+        title,
+        markdown: res.markdown,
+        metadata_json: w.finish(),
+        links: res.links,
+        warnings,
+        byte_len: bytes.len(),
+    })
+}
+
+priv fn extract_xlsx_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, str> {
+    let book = clot.lib.xlsx.open(bytes) catch {
+        _ => return .Err("xlsx parse failed: invalid workbook archive")
+    }
+    let names = book.sheet_names()
+    let out = std.text.Builder.with_capacity(512u64)
+    let total_rows: u64 = 0u64
+    let max_cols: u64 = 0u64
+    for i in 0u64..names.len() {
+        let sheet = book.sheet_at(i) catch {
+            _ => return .Err("xlsx parse failed: unreadable sheet ${i}")
+        }
+        if out.len() > 0u64 { out.push_byte(10u8) }
+        out.push_str("## ")
+        out.push_str(sheet.name)
+        out.push_str("\n\n")
+        let rows = sheet.to_rows()
+        total_rows += rows.len()
+        let cols = render_markdown_table(mut out, rows.view_of())
+        if cols > max_cols { max_cols = cols }
+    }
+    let w = std.json.Writer.with_capacity(256u64)
+    w.begin_object()
+    w.field_str("kind", "xlsx")
+    w.field_u64("sheet_count", names.len())
+    w.field_u64("row_count", total_rows)
+    w.field_u64("col_count", max_cols)
+    w.field_u64("byte_len", bytes.len())
+    w.end_object()
+    let stem = filename_stem(filename)
+    let title = if !stem.is_empty() {
+        stem
+    } else if !names.is_empty() {
+        names[0u64].clone()
+    } else {
+        ""
+    }
+    .Ok(ExtractedDoc {
+        kind: "xlsx",
+        title,
+        markdown: out.finish().trim(),
+        metadata_json: w.finish(),
+        links: [],
+        warnings: [],
+        byte_len: bytes.len(),
+    })
+}
+
+priv fn extract_csv_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, str> {
+    let warnings: Vec<str> = []
+    let text = decode_utf8_with_warning(bytes, mut warnings)
+    let rows = clot.lib.structured.parse_csv(text)
+    let out = std.text.Builder.with_capacity(bytes.len() + 64u64)
+    let cols = render_markdown_table(mut out, rows.view_of())
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_str("kind", "csv")
+    w.field_u64("row_count", rows.len())
+    w.field_u64("col_count", cols)
+    w.field_u64("byte_len", bytes.len())
+    w.end_object()
+    .Ok(ExtractedDoc {
+        kind: "csv",
+        title: filename_stem(filename),
+        markdown: out.finish().trim(),
+        metadata_json: w.finish(),
+        links: [],
+        warnings,
+        byte_len: bytes.len(),
+    })
+}
+
+priv fn is_url_str(s: str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+priv fn collect_xml_token_links(tok: xml.Token, buf: [u8], mut links: Vec<str>) {
+    let attrs = tok.attrs(buf)
+    while attrs.next(buf) is .Some(attr) {
+        if attr.named(buf, "href") || attr.named(buf, "url") || attr.named(buf, "src") {
+            let val = attr.value(buf).trim()
+            if is_url_str(val) && !links.contains(val) {
+                links.push(val)
+            }
+        }
+    }
+}
+
+priv fn push_xml_text_line(mut out: std.text.Builder, text: str, tag: str) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return }
+    if out.len() > 0u64 { out.push_byte(10u8) }
+    if !tag.is_empty() {
+        out.push_str("**")
+        out.push_str(tag)
+        out.push_str(":** ")
+    }
+    out.push_str(trimmed)
+}
+
+priv struct XmlAccum {
+    out: std.text.Builder
+    stack: Vec<str>
+    links: Vec<str>
+    root_tag: str
+    title: str
+    element_count: u64
+}
+
+priv fn xml_top_tag(stack: [str]) -> str {
+    if stack.is_empty() { "" } else { stack[stack.len() - 1u64].clone() }
+}
+
+priv fn record_xml_tag(mut st: XmlAccum, token: xml.Token, buf: [u8], push_stack: bool) {
+    let name = std.text.from_utf8_lossy(token.local(buf))
+    if st.root_tag.is_empty() { st.root_tag = name.clone() }
+    st.element_count += 1u64
+    collect_xml_token_links(token, buf, mut st.links)
+    if push_stack { st.stack.push(name) }
+}
+
+priv fn apply_xml_token(mut st: XmlAccum, token: xml.Token, buf: [u8]) {
+    match token.kind {
+        xml.TokenKind.StartTag => record_xml_tag(mut st, token, buf, true)
+        xml.TokenKind.EmptyTag => record_xml_tag(mut st, token, buf, false)
+        xml.TokenKind.EndTag => {
+            if !st.stack.is_empty() { let _ = try st.stack.pop() }
+        }
+        xml.TokenKind.Text => {
+            let decoded = xml.decode(token.content(buf))
+            let cur_tag = xml_top_tag(st.stack.view_of())
+            if st.title.is_empty() && std.text.ascii_lower_str(cur_tag) == "title" {
+                st.title = decoded.trim()
+            }
+            push_xml_text_line(mut st.out, decoded, cur_tag)
+        }
+        xml.TokenKind.Cdata => {
+            let raw = std.text.from_utf8_lossy(token.content(buf))
+            push_xml_text_line(mut st.out, raw, xml_top_tag(st.stack.view_of()))
+        }
+        xml.TokenKind.Comment | xml.TokenKind.Pi | xml.TokenKind.Declaration => {}
+    }
+}
+
+priv fn extract_xml_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, str> {
+    let sc = xml.Scanner.with_options(xml.Options.standard())
+    sc.try_push(bytes) catch {
+        _ => return .Err("xml parse failed: input exceeds scanner buffer limits")
+    }
+    sc.finish()
+    let st = XmlAccum {
+        out: std.text.Builder.with_capacity(bytes.len()),
+        stack: [],
+        links: [],
+        root_tag: "",
+        title: "",
+        element_count: 0u64,
+    }
+    loop {
+        let step = sc.next() catch {
+            _ => return .Err("xml parse failed: malformed xml markup")
+        }
+        match step {
+            xml.Step.Eof | xml.Step.NeedMore => break
+            xml.Step.Token { token } => apply_xml_token(mut st, token, sc.buffer())
+        }
+    }
+    let warnings: Vec<str> = []
+    if !st.stack.is_empty() {
+        warnings.push("xml_unclosed_elements")
+    }
+    let w = std.json.Writer.with_capacity(192u64)
+    w.begin_object()
+    w.field_str("kind", "xml")
+    if !st.root_tag.is_empty() { w.field_str("root_tag", st.root_tag) }
+    w.field_u64("element_count", st.element_count)
+    w.field_u64("link_count", st.links.len())
+    w.field_u64("byte_len", bytes.len())
+    w.end_object()
+    let final_title = if !st.title.is_empty() { st.title } else { filename_stem(filename) }
+    .Ok(ExtractedDoc {
+        kind: "xml",
+        title: final_title,
+        markdown: st.out.finish().trim(),
+        metadata_json: w.finish(),
+        links: st.links,
+        warnings,
+        byte_len: bytes.len(),
+    })
+}
+
+priv fn extract_toml_bytes(bytes: [u8], filename: str) -> Result<ExtractedDoc, str> {
+    let warnings: Vec<str> = []
+    let text = decode_utf8_with_warning(bytes, mut warnings)
+    let key_count: u64 = 0u64
+    let parsed_title = ""
+    if clot.lib.structured.parse_toml_kv(text) is .Some(doc) {
+        key_count = doc.entries.len()
+        if clot.lib.structured.toml_get_str(doc, "title") is .Some(t) {
+            parsed_title = t
+        } else if clot.lib.structured.toml_get_str(doc, "name") is .Some(nm) {
+            parsed_title = nm
+        }
+    } else {
+        warnings.push("toml_parse_fallback")
+    }
+    let clean = normalize_markdown_whitespace(text)
+    let md = if clean.is_empty() { "" } else { "```toml\n${clean}\n```" }
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_str("kind", "toml")
+    w.field_u64("key_count", key_count)
+    w.field_u64("byte_len", bytes.len())
+    w.end_object()
+    let title = if !parsed_title.is_empty() { parsed_title } else { filename_stem(filename) }
+    .Ok(ExtractedDoc {
+        kind: "toml",
+        title,
+        markdown: md,
+        metadata_json: w.finish(),
+        links: [],
+        warnings,
+        byte_len: bytes.len(),
+    })
+}
+
+priv fn count_lines_and_words(s: str) -> (u64, u64) {
+    let b: [u8] = s
+    if b.is_empty() { return (0u64, 0u64) }
+    let lines: u64 = 1u64
+    let words: u64 = 0u64
+    let in_word = false
+    for c in b {
+        if c == 10u8 { lines += 1u64 }
+        let ws = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+        if !ws && !in_word {
+            words += 1u64
+            in_word = true
+        } else if ws {
+            in_word = false
+        }
+    }
+    (lines, words)
+}
+
+priv fn extract_md_heading_title(md: str) -> str {
+    for line in md.lines() {
+        let t = line.trim()
+        if t.starts_with("# ") {
+            return t[2u64..t.len()].trim()
+        }
+    }
+    ""
+}
+
+priv fn extract_text_or_md(bytes: [u8], filename: str, kind: str) -> Result<ExtractedDoc, str> {
+    let warnings: Vec<str> = []
+    let raw = decode_utf8_with_warning(bytes, mut warnings)
+    let clean = normalize_markdown_whitespace(raw)
+    let (line_count, word_count) = count_lines_and_words(clean)
+    let heading = if kind == "markdown" { extract_md_heading_title(clean) } else { "" }
+    let title = if !heading.is_empty() { heading } else { filename_stem(filename) }
+    let w = std.json.Writer.with_capacity(160u64)
+    w.begin_object()
+    w.field_str("kind", kind)
+    w.field_u64("line_count", line_count)
+    w.field_u64("word_count", word_count)
+    w.field_u64("byte_len", bytes.len())
+    w.end_object()
+    .Ok(ExtractedDoc {
+        kind: kind.clone(),
+        title,
+        markdown: clean,
+        metadata_json: w.finish(),
+        links: [],
+        warnings,
+        byte_len: bytes.len(),
+    })
+}
+
+// ---------- Public Entry Points ----------
+
+/// Extracts an in-memory document with an explicit byte size cap.
+pub fn extract_bytes_with_limit(bytes: [u8], filename: str, mime_hint: str, max_bytes: u64) -> Result<ExtractedDoc, str> {
+    let cap = if max_bytes == 0u64 { DEFAULT_MAX_BYTES } else { max_bytes }
+    if bytes.len() > cap {
+        return .Err("input exceeds safety limit of ${cap} bytes (got ${bytes.len()} bytes)")
+    }
+    let kind = detect_kind(bytes, filename, mime_hint)
+    match kind {
+        "html" => extract_html_bytes(bytes, filename)
+        "pdf" => extract_pdf_bytes(bytes, filename)
+        "xlsx" => extract_xlsx_bytes(bytes, filename)
+        "csv" => extract_csv_bytes(bytes, filename)
+        "xml" => extract_xml_bytes(bytes, filename)
+        "toml" => extract_toml_bytes(bytes, filename)
+        "markdown" => extract_text_or_md(bytes, filename, "markdown")
+        "text" => extract_text_or_md(bytes, filename, "text")
+        _ => .Err("unsupported or binary document format")
+    }
+}
+
+/// Extracts an in-memory document into LLM-ready Markdown and structured JSON metadata
+/// using the default 16 MiB safety limit.
+pub fn extract_bytes(bytes: [u8], filename: str, mime_hint: str) -> Result<ExtractedDoc, str> {
+    extract_bytes_with_limit(bytes, filename, mime_hint, DEFAULT_MAX_BYTES)
+}
+
+priv fn validate_extract_path(path: str) -> Result<str, str> {
+    let b: [u8] = path
+    if b.is_empty() {
+        return .Err("path must not be empty")
+    }
+    if clot.lib.pathguard.is_sensitive_secret_path(path) {
+        return .Err("refusing to extract sensitive secret path")
+    }
+    if b[0u64] == 47u8 {
+        if b.len() == 1u64 { return .Err("path must point to a file, not root directory") }
+        let rest = path[1u64..b.len()].clone()
+        let norm = clot.lib.pathguard.normalize_rel_path(rest) ?? return .Err("unsafe or traversal path rejected")
+        return .Ok("/${norm}")
+    }
+    let norm = clot.lib.pathguard.normalize_rel_path(path) ?? return .Err("unsafe or traversal path rejected")
+    .Ok(norm)
+}
+
+/// Safely reads and extracts a local file, rejecting traversal, NUL/control bytes,
+/// sensitive credential paths, symlinks, non-regular files, and oversized inputs.
+pub fn extract_file(path: str, max_bytes: u64) -> Result<ExtractedDoc, str> needs { std.sys.Fs } {
+    let clean = match validate_extract_path(path) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if (try std.sys.Fs.read_link(clean)).is_ok() {
+        return .Err("symlinks are not permitted for extract_file")
+    }
+    let st = std.sys.Fs.stat(clean) catch {
+        _ => return .Err("failed to stat file: ${clean}")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Err("target is not a regular file: ${clean}")
+    }
+    let cap = if max_bytes == 0u64 { DEFAULT_MAX_BYTES } else { max_bytes }
+    if st.len > cap {
+        return .Err("file exceeds max_bytes limit of ${cap} bytes (size ${st.len} bytes)")
+    }
+    let data = std.sys.Fs.read(clean) catch {
+        _ => return .Err("failed to read file: ${clean}")
+    }
+    if data.len() > cap {
+        return .Err("file grew past max_bytes limit of ${cap} bytes")
+    }
+    extract_bytes_with_limit(data.view_of(), filename_basename(clean), "", cap)
+}
