@@ -487,6 +487,22 @@ priv fn cap_utf8(s: str, max_bytes: u64) -> str {
     s[0u64..cut].clone()
 }
 
+/// Seconds added to `timeout_secs` before the engine is killed.
+pub const BAREWEB_KILL_GRACE_SECS: u64 = 5u64
+
+/// A run killed at its total budget is a timeout (`timed_out: true`), never `spawn_failed`.
+priv fn killed_at_budget_result(bin: str, kill_secs: u64) -> BarewebRunResult {
+    BarewebRunResult {
+        ok: false,
+        exit_code: -1i32,
+        stderr: "bareweb killed after ${kill_secs} s total budget",
+        timed_out: true,
+        elapsed_ms: kill_secs * 1000u64,
+        binary_used: bin.clone(),
+        escalation: .Tier1Failed,
+    }
+}
+
 priv fn exec_bareweb_raw(
     bin_path: str,
     args: [str],
@@ -500,14 +516,18 @@ priv fn exec_bareweb_raw(
     }
     let cmd = std.sys.command(clean_bin)
     for a in args { cmd.args.push(a.clone()) }
-    let t_secs = clamp_u32(timeout_secs, 1u32, 300u32, 15u32).to_u64()
-    std.sys.timeout(mut cmd, (t_secs + 5u64) * 1_000_000_000u64)
+    // `bareweb --timeout` is a network idle timeout; this kill is the only total cap.
+    let kill_secs = clamp_u32(timeout_secs, 1u32, 300u32, 15u32).to_u64() + BAREWEB_KILL_GRACE_SECS
+    std.sys.timeout(mut cmd, kill_secs * 1_000_000_000u64)
     let env_vars = std.sys.Env.vars()
     cmd.env = .Some(scrub_browser_env_pairs(env_vars.view_of()))
 
     let out = match try std.sys.Process.run_status(cmd) {
         .Ok(o) => o
-        .Err(std.sys.IoError { .. }) => {
+        .Err(e) => {
+            if e.kind is .TimedOut {
+                return killed_at_budget_result(clean_bin, kill_secs)
+            }
             fail browser_err("spawn_failed", "failed spawning bareweb binary")
         }
     }

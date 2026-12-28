@@ -570,7 +570,10 @@ pub fn run_sandboxed(
 
     let out = match try std.sys.Process.run_status(cmd) {
         .Ok(o) => o
-        .Err(std.sys.IoError { path, .. }) => {
+        .Err(std.sys.IoError { kind, path }) => {
+            if kind is .TimedOut {
+                return ProcResult { ok: false, exit_code: -1i32, timed_out: true, elapsed_ms: t_ms }
+            }
             return ProcResult { ok: false, exit_code: -1i32, blocked_reason: "spawn failed: ${path}" }
         }
     }

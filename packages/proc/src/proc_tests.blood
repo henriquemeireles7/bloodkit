@@ -283,3 +283,15 @@ test "cl-8188: capture_scrubbed_env snapshot strips sensitive vars and reuses cl
         assert cmd.env is .Some(_)
     }
 }
+
+test "cl-bd8e: a child killed at timeout_ms reports timed_out, not spawn failed" {
+    provide { std.sys.Host } {
+        let pol = ProcPolicy { allowed_bins: ["sleep", "bk-no-such-binary-bd8e"], timeout_ms: 300u64 }
+        let slow = run_sandboxed(pol, "sleep", ["5"])
+        assert !slow.ok && slow.timed_out && slow.exit_code == -1i32
+        assert slow.blocked_reason.is_empty()
+
+        let missing = run_sandboxed(pol, "bk-no-such-binary-bd8e", [])
+        assert !missing.ok && !missing.timed_out && missing.blocked_reason.starts_with("spawn failed")
+    }
+}

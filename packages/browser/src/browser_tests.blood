@@ -459,3 +459,22 @@ test "wave3 defense-in-depth: validate_bareweb_final_url rejects SSRF/metadata/l
     assert validate_bareweb_final_url("file:///etc/passwd", true) is .Err(_)
     assert validate_bareweb_final_url("http://[::ffff:127.0.0.1]/admin", false) is .Err(_)
 }
+
+test "cl-bd8e: engine killed at timeout_secs + grace returns timed_out, not spawn_failed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-bw-kill-")?
+        defer { let _ = try td.close() }
+        let slow = std.path.join(td.path(), "bareweb-slow")
+        write_executable_stub(slow, "#!/bin/sh\nexec sleep 30\n")?
+        let cfg = BarewebConfig { allow_loopback: true, timeout_secs: 1u32 }
+
+        let killed = run_bareweb_dump(slow, "http://127.0.0.1:9/slow", .Markdown, cfg)?
+        assert !killed.ok && killed.timed_out && killed.exit_code == -1i32
+        assert killed.escalation is .Tier1Failed
+        assert killed.elapsed_ms == (1u64 + BAREWEB_KILL_GRACE_SECS) * 1000u64
+        assert killed.binary_used == slow
+
+        let missing = try run_bareweb_dump(std.path.join(td.path(), "no-such-bareweb"), "http://127.0.0.1:9/x", .Markdown, cfg)
+        assert missing is .Err(e) && e.code == "spawn_failed"
+    }
+}
