@@ -1,0 +1,12 @@
+Package {
+    name: "bloodkit.crawl_cli"
+    version: "0.1.0"
+    entry: "bloodkit.crawl_cli.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodkit.sqlite", caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.mcp", caps: [.Stdio] }
+        Dep { name: "bloodkit.crawl", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+    ]
+}

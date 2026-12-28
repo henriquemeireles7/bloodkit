@@ -1,0 +1,320 @@
+namespace bloodkit.crawl
+
+// ---------------------------------------------------------------------------
+// Phase 1C: Native Blood Mini-Firecrawl Engine (Scrape, Smart JS Fallback, Cache)
+// ---------------------------------------------------------------------------
+
+pub fn package_name() -> str {
+    "bloodkit.crawl"
+}
+
+@derive(Eq, Show)
+pub struct ScrapeOptions {
+    pub allow_loopback: bool = false
+    pub render_js: bool = false
+    pub auto_js_fallback: bool = true
+    pub screenshot: bool = false
+    pub cache_ttl_ms: i64 = 300_000i64
+    pub timeout_ms: i64 = 15_000i64
+    pub user_agent: str = "BloodKitCrawl/0.1"
+    pub browser_backend: bloodkit.browser.BrowserBackend = .Auto
+    pub browser_binary: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ScrapeResult {
+    pub ok: bool = false
+    pub url: str = ""
+    pub final_url: str = ""
+    pub status: u16 = 0u16
+    pub title: str = ""
+    pub description: str = ""
+    pub canonical_url: str = ""
+    pub markdown: str = ""
+    pub links: Vec<str> = []
+    pub fetched_via: str = ""
+    pub cached: bool = false
+    pub etag: str = ""
+    pub elapsed_ms: i64 = 0i64
+    pub screenshot_bytes: u64 = 0u64
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct MapOptions {
+    pub allow_loopback: bool = false
+    pub max_urls: u64 = 200u64
+    pub timeout_ms: i64 = 10_000i64
+    pub user_agent: str = "BloodKitCrawl/0.1"
+}
+
+@derive(Eq, Show)
+pub struct MapResult {
+    pub root_url: str = ""
+    pub urls: Vec<str> = []
+    pub sitemaps_checked: u64 = 0u64
+    pub robots_loaded: bool = false
+}
+
+@derive(Eq, Show)
+pub struct CrawlOptions {
+    pub allow_loopback: bool = false
+    pub max_pages: u64 = 20u64
+    pub max_depth: u64 = 2u64
+    pub same_domain_only: bool = true
+    pub auto_js_fallback: bool = true
+    pub rate_limit_ms: i64 = 50i64
+    pub cache_ttl_ms: i64 = 300_000i64
+    pub user_agent: str = "BloodKitCrawl/0.1"
+}
+
+@derive(Eq, Show)
+pub struct CrawlResult {
+    pub root_url: str = ""
+    pub pages: Vec<ScrapeResult> = []
+    pub visited: u64 = 0u64
+    pub cache_hits: u64 = 0u64
+    pub js_escalations: u64 = 0u64
+    pub skipped_robots: u64 = 0u64
+    pub errors: u64 = 0u64
+    pub elapsed_ms: i64 = 0i64
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000i64
+}
+
+priv fn scrape_err(url: str, status: u16, msg: str, t0: i64) -> ScrapeResult needs { std.sys.Clock } {
+    ScrapeResult {
+        ok: false,
+        url: url.clone(),
+        final_url: url.clone(),
+        status: status,
+        fetched_via: "error",
+        elapsed_ms: now_ms() - t0,
+        error: msg.clone(),
+    }
+}
+
+priv fn validate_crawl_url_safe(url: str, allow_loopback: bool) -> Result<bool, str> {
+    if !bloodkit.browser.is_safe_navigation_url(url, allow_loopback) {
+        return .Err("ssrf_blocked: URL rejected by browser navigation guard")
+    }
+    match bloodkit.http.parse_client_url_parts(url, allow_loopback) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err("ssrf_blocked: ${e}")
+    }
+}
+
+priv fn strip_fragment(url: str) -> str {
+    let b: [u8] = url
+    let hash = std.bytes.find_byte(b, 0u64, b.len(), 35u8)
+    if hash < b.len() { url[0u64..hash].clone() } else { url.clone() }
+}
+
+priv fn resolve_dedup_links(base_url: str, raw_links: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Map<str, u8> = Map.new()
+    for raw in raw_links {
+        let resolved = strip_fragment(clot.lib.html.resolve_url(base_url, raw))
+        if resolved.is_empty() { continue }
+        if seen.lookup_str(resolved) is .None {
+            seen.insert(resolved.clone(), 1u8)
+            out.push(resolved)
+        }
+    }
+    out
+}
+
+priv fn build_scrape_http_opts(opts: ScrapeOptions, if_none_match: str) -> bloodkit.http.ClientOptions {
+    let headers: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Accept", value: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8" },
+    ]
+    if !if_none_match.trim().is_empty() {
+        headers.push(bloodkit.http.HttpHeader { name: "If-None-Match", value: if_none_match.trim() })
+    }
+    bloodkit.http.ClientOptions {
+        allow_loopback: opts.allow_loopback,
+        timeout_ms: if opts.timeout_ms <= 0i64 { 15_000i64 } else { opts.timeout_ms },
+        max_response_bytes: 4_194_304u64,
+        max_redirects: 5u64,
+        headers: headers,
+    }
+}
+
+priv fn browser_available(opts: ScrapeOptions) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !opts.browser_binary.trim().is_empty() {
+        let st = try std.sys.Fs.stat(opts.browser_binary.trim())
+        return st is .Ok(_)
+    }
+    bloodkit.browser.discover_browser_for(opts.browser_backend).is_some()
+}
+
+priv fn make_browser_launch_opts(opts: ScrapeOptions) -> bloodkit.browser.BrowserLaunchOpts {
+    bloodkit.browser.BrowserLaunchOpts {
+        binary_path: opts.browser_binary.clone(),
+        backend: opts.browser_backend,
+        profile_name: "bk-crawl",
+        headless: true,
+        no_sandbox: true,
+        allow_loopback: opts.allow_loopback,
+        timeout_ms: if opts.timeout_ms <= 0i64 { 15_000i64 } else { opts.timeout_ms },
+    }
+}
+
+priv fn render_with_pool(
+    mut pool: bloodkit.browser.BrowserPool,
+    url: str,
+    take_screenshot: bool,
+) -> Result<(str, u64), str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let html_res = try pool.eval_on_url(url, "document.documentElement.outerHTML")
+    let .Ok(html) = html_res else {
+        return .Err("browser JS render failed")
+    }
+    let shot_bytes: u64 = 0u64
+    if take_screenshot {
+        let png_res = try pool.capture_png(url, 1280u32, 800u32, false)
+        if png_res is .Ok(png) {
+            if (try bloodkit.visual.inspect_png_bytes(png.view_of())) is .Ok(info) {
+                if info.width > 0u32 && info.height > 0u32 {
+                    shot_bytes = png.len()
+                }
+            }
+        }
+    }
+    .Ok((html, shot_bytes))
+}
+
+priv fn try_cache_hit(
+    mut db: bsqlite.Database,
+    url: str,
+    opts: ScrapeOptions,
+    t0: i64,
+) -> (Option<ScrapeResult>, Option<CachedPage>) needs { std.sys.Fs, std.sys.Clock } {
+    let cached_opt = lookup_crawl_cache(mut db, url)
+    let .Some(cached) = cached_opt else { return (.None, .None) }
+    let age_ms = t0 - cached.cached_at_ms
+    let usable_mode = !opts.screenshot && (!opts.render_js || cached.fetched_via == "browser")
+    if opts.cache_ttl_ms > 0i64 && usable_mode && age_ms >= 0i64 && age_ms <= opts.cache_ttl_ms {
+        return (.Some(cached_page_to_result(cached, 0u16, "cache", now_ms() - t0)), .None)
+    }
+    (.None, .Some(cached))
+}
+
+priv fn finish_304_revalidation(
+    mut db: bsqlite.Database,
+    url: str,
+    cached: CachedPage,
+    resp: bloodkit.http.ClientResponse,
+    t0: i64,
+) -> ScrapeResult needs { std.sys.Fs, std.sys.Clock } {
+    let resp_etag = bloodkit.http.response_header(resp, "etag")
+    let effective_etag = if !resp_etag.trim().is_empty() { resp_etag } else { cached.etag.clone() }
+    let _ = refresh_crawl_cache_ttl(mut db, url, effective_etag.clone(), now_ms())
+    let updated = cached
+    updated.etag = effective_etag
+    cached_page_to_result(updated, 304u16, "cache-304", now_ms() - t0)
+}
+
+priv fn is_html_content_type(ct: str) -> bool {
+    let low = std.text.ascii_lower_str(ct.trim())
+    low.is_empty() || low.contains("text/html") || low.contains("application/xhtml")
+}
+
+priv fn extract_http_body(url: str, resp: bloodkit.http.ClientResponse) -> clot.lib.html.HtmlExtract {
+    let ct = bloodkit.http.response_header(resp, "content-type")
+    if is_html_content_type(ct) {
+        return clot.lib.html.html_to_markdown(resp.body)
+    }
+    let body_bs: [u8] = resp.body
+    match bloodkit.extract.extract_bytes(body_bs, url, ct) {
+        .Ok(doc) => clot.lib.html.HtmlExtract {
+            title: doc.title,
+            description: "",
+            canonical_url: "",
+            markdown: doc.markdown,
+            links: doc.links,
+            text_bytes: doc.byte_len,
+            script_count: 0u64,
+            is_thin_js_shell: false,
+        }
+        .Err(_) => clot.lib.html.html_to_markdown(resp.body)
+    }
+}
+
+priv fn scrape_page_with_pool(
+    mut db: bsqlite.Database,
+    url: str,
+    opts: ScrapeOptions,
+    mut pool: bloodkit.browser.BrowserPool,
+) -> ScrapeResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let t0 = now_ms()
+    if validate_crawl_url_safe(url, opts.allow_loopback) is .Err(err_msg) {
+        return scrape_err(url, 0u16, err_msg, t0)
+    }
+    let _ = init_crawl_cache(mut db)
+    let (hit_opt, stale_opt) = try_cache_hit(mut db, url, opts, t0)
+    if hit_opt is .Some(hit) { return hit }
+
+    let stale_etag = match stale_opt {
+        .Some(c) => c.etag.clone()
+        .None => ""
+    }
+    let http_opts = build_scrape_http_opts(opts, stale_etag)
+    let resp = match bloodkit.http.http_get_safe(url, http_opts) {
+        .Ok(r) => r
+        .Err(e) => return scrape_err(url, 0u16, e, t0)
+    }
+    if resp.status == 304u16 {
+        if stale_opt is .Some(cached) {
+            return finish_304_revalidation(mut db, url, cached, resp, t0)
+        }
+    }
+    let extracted = extract_http_body(url, resp)
+    let fetched_via = "http"
+    let shot_bytes: u64 = 0u64
+    let need_js = opts.render_js || (opts.auto_js_fallback && extracted.is_thin_js_shell) || opts.screenshot
+    if need_js && browser_available(opts) {
+        if render_with_pool(mut pool, url, opts.screenshot) is .Ok((dom_html, sbytes)) {
+            extracted = clot.lib.html.html_to_markdown(dom_html)
+            fetched_via = "browser"
+            shot_bytes = sbytes
+        }
+    }
+    let links = resolve_dedup_links(url, extracted.links.view_of())
+    let etag = bloodkit.http.response_header(resp, "etag")
+    let ok = resp.status >= 200u16 && resp.status < 400u16
+    let res = ScrapeResult {
+        ok: ok,
+        url: url.clone(),
+        final_url: url.clone(),
+        status: resp.status,
+        title: extracted.title,
+        description: extracted.description,
+        canonical_url: extracted.canonical_url,
+        markdown: extracted.markdown,
+        links: links,
+        fetched_via: fetched_via,
+        cached: false,
+        etag: etag,
+        elapsed_ms: now_ms() - t0,
+        screenshot_bytes: shot_bytes,
+        error: if ok { "" } else { "HTTP status ${resp.status}" },
+    }
+    if ok {
+        let _ = save_crawl_cache(mut db, res.clone(), now_ms())
+    }
+    res
+}
+
+/// Scrapes a single URL into clean Markdown with SSRF enforcement, SQLite ETag/TTL cache,
+/// and automatic live Chromium CDP escalation for thin JS shells or screenshots.
+pub fn scrape_page(
+    mut db: bsqlite.Database,
+    url: str,
+    opts: ScrapeOptions,
+) -> ScrapeResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let pool = bloodkit.browser.BrowserPool.new(make_browser_launch_opts(opts))
+    defer bloodkit.browser.BrowserPool.close(move pool)
+    scrape_page_with_pool(mut db, url, opts, mut pool)
+}

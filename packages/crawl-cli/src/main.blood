@@ -1,0 +1,203 @@
+namespace bloodkit.crawl_cli
+
+// ---------------------------------------------------------------------------
+// bloodkit-crawl: Native Standalone CLI & Stdio MCP Server Binary
+// ---------------------------------------------------------------------------
+
+priv struct CrawlCliOpts {
+    cmd: str = ""
+    target_url: str = ""
+    db_path: str = ":memory:"
+    render_js: bool = false
+    no_js_fallback: bool = false
+    screenshot: bool = false
+    allow_loopback: bool = false
+    markdown_only: bool = false
+    max_urls: u64 = 200u64
+    max_pages: u64 = 20u64
+    max_depth: u64 = 2u64
+    show_help: bool = false
+    show_version: bool = false
+}
+
+priv fn help_text() -> str {
+    "bloodkit-crawl 0.1.0 — Native Blood Mini-Firecrawl CLI & MCP Server\n\nUsage:\n  bloodkit-crawl scrape <url> [--js] [--no-js-fallback] [--screenshot] [--allow-loopback] [--db <path>] [--markdown]\n  bloodkit-crawl map <url> [--max-urls N] [--allow-loopback]\n  bloodkit-crawl crawl <url> [--max-pages N] [--max-depth N] [--allow-loopback] [--db <path>]\n  bloodkit-crawl mcp [--db <path>]\n"
+}
+
+priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
+    let v = try { std.num.parse_u64(s.trim())? } catch { std.Malformed { .. } | std.Overflow { .. } => fallback }
+    v
+}
+
+priv fn apply_bool_flag(mut opts: CrawlCliOpts, tok: str) -> bool {
+    if tok == "--help" || tok == "-h" { opts.show_help = true; return true }
+    if tok == "--version" || tok == "-V" { opts.show_version = true; return true }
+    if tok == "--js" { opts.render_js = true; return true }
+    if tok == "--no-js-fallback" { opts.no_js_fallback = true; return true }
+    if tok == "--screenshot" { opts.screenshot = true; return true }
+    if tok == "--allow-loopback" { opts.allow_loopback = true; return true }
+    if tok == "--markdown" { opts.markdown_only = true; return true }
+    false
+}
+
+priv fn apply_val_flag(mut opts: CrawlCliOpts, argv: [str], i: u64) -> u64 {
+    let tok = argv[i]
+    if tok.starts_with("--db=") { opts.db_path = tok[5u64..tok.len()].clone(); return 1u64 }
+    if i + 1u64 >= argv.len() { return 0u64 }
+    let next = argv[i + 1u64]
+    if tok == "--db" { opts.db_path = next.clone(); return 2u64 }
+    if tok == "--max-urls" { opts.max_urls = parse_u64_or(next, 200u64); return 2u64 }
+    if tok == "--max-pages" { opts.max_pages = parse_u64_or(next, 20u64); return 2u64 }
+    if tok == "--max-depth" { opts.max_depth = parse_u64_or(next, 2u64); return 2u64 }
+    0u64
+}
+
+priv fn parse_crawl_cli_args(argv: [str]) -> CrawlCliOpts {
+    let opts = CrawlCliOpts {}
+    let i: u64 = 0u64
+    while i < argv.len() {
+        let tok = argv[i]
+        if apply_bool_flag(mut opts, tok) { i += 1u64; continue }
+        let consumed = apply_val_flag(mut opts, argv, i)
+        if consumed > 0u64 { i += consumed; continue }
+        if !tok.starts_with("-") {
+            if opts.cmd.is_empty() { opts.cmd = tok.clone() }
+            else if opts.target_url.is_empty() { opts.target_url = tok.clone() }
+        }
+        i += 1u64
+    }
+    opts
+}
+
+priv fn open_db_or_err(db_path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    match move try bloodkit.sqlite.open_wal_db(db_path) {
+        .Ok(d) => .Some(move d)
+        .Err(_) => {
+            std.sys.Stdio.eprintln("error: failed opening SQLite cache DB")
+            .None
+        }
+    }
+}
+
+priv fn write_out_line(s: str) needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(s.len() + 1u64)
+    buf.push_str(s)
+    buf.push_byte('\n')
+    let _ = try std.sys.Stdio.write_out(buf.view_of())
+}
+
+priv fn cmd_scrape(opts: CrawlCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let url = opts.target_url.trim()
+    if url.is_empty() {
+        std.sys.Stdio.eprintln("error: scrape requires <url>")
+        return 2u8
+    }
+    let .Some(db) = move open_db_or_err(opts.db_path) else { return 1u8 }
+    defer bsqlite.Database.close(move db)
+    let s_opts = bloodkit.crawl.ScrapeOptions {
+        allow_loopback: opts.allow_loopback,
+        render_js: opts.render_js,
+        auto_js_fallback: !opts.no_js_fallback,
+        screenshot: opts.screenshot,
+    }
+    let res = bloodkit.crawl.scrape_page(mut db, url, s_opts)
+    if opts.markdown_only {
+        write_out_line(res.markdown)
+    } else {
+        write_out_line(bloodkit.crawl.scrape_result_to_json(res))
+    }
+    if res.ok { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_map(opts: CrawlCliOpts) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let url = opts.target_url.trim()
+    if url.is_empty() {
+        std.sys.Stdio.eprintln("error: map requires <url>")
+        return 2u8
+    }
+    let m_opts = bloodkit.crawl.MapOptions {
+        allow_loopback: opts.allow_loopback,
+        max_urls: if opts.max_urls == 0u64 { 200u64 } else { opts.max_urls },
+    }
+    let res = bloodkit.crawl.map_site(url, m_opts)
+    write_out_line(bloodkit.crawl.map_result_to_json(res))
+    0u8
+}
+
+priv fn cmd_crawl(opts: CrawlCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let url = opts.target_url.trim()
+    if url.is_empty() {
+        std.sys.Stdio.eprintln("error: crawl requires <url>")
+        return 2u8
+    }
+    let .Some(db) = move open_db_or_err(opts.db_path) else { return 1u8 }
+    defer bsqlite.Database.close(move db)
+    let c_opts = bloodkit.crawl.CrawlOptions {
+        allow_loopback: opts.allow_loopback,
+        max_pages: if opts.max_pages == 0u64 { 20u64 } else { opts.max_pages },
+        max_depth: opts.max_depth,
+    }
+    let res = bloodkit.crawl.crawl_site(mut db, url, c_opts)
+    write_out_line(bloodkit.crawl.crawl_result_to_json(res))
+    if res.visited > 0u64 { 0u8 } else { 1u8 }
+}
+
+priv fn cmd_mcp(opts: CrawlCliOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let .Some(db) = move open_db_or_err(opts.db_path) else { return 1u8 }
+    defer bsqlite.Database.close(move db)
+    let info = bloodkit.mcp.McpServerInfo { name: "bloodkit-crawl", version: "0.1.0" }
+    let server = bloodkit.mcp.new_mcp_server(info, bloodkit.crawl.register_crawl_mcp_tools())
+    let reader = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        let next = try {
+            reader.next_line()?
+        } catch {
+            std.sys.IoError { .. } => break
+            std.Malformed { .. } => {
+                write_out_line(bloodkit.mcp.encode_jsonrpc_error("null", -32700i64, "Invalid UTF-8 in JSON-RPC frame"))
+                continue
+            }
+            std.io.TooLong { .. } => {
+                write_out_line(bloodkit.mcp.encode_jsonrpc_error("null", -32700i64, "JSON-RPC frame exceeds max_line_bytes"))
+                break
+            }
+        }
+        match next {
+            .None => break
+            .Some(line) => {
+                if bloodkit.crawl.handle_crawl_mcp_line(server, mut db, line) is .Some(resp) {
+                    write_out_line(resp)
+                }
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let raw_args = std.os.args()
+        let opts = parse_crawl_cli_args(raw_args.view_of())
+        if opts.show_help || opts.cmd.is_empty() || opts.cmd == "help" {
+            write_out_line(help_text())
+            return
+        }
+        if opts.show_version || opts.cmd == "version" {
+            write_out_line("bloodkit-crawl 0.1.0")
+            return
+        }
+        let code = if opts.cmd == "scrape" {
+            cmd_scrape(opts)
+        } else if opts.cmd == "map" {
+            cmd_map(opts)
+        } else if opts.cmd == "crawl" {
+            cmd_crawl(opts)
+        } else if opts.cmd == "mcp" {
+            cmd_mcp(opts)
+        } else {
+            std.sys.Stdio.eprintln("error: unknown command '${opts.cmd}'. Run `bloodkit-crawl --help`.")
+            2u8
+        }
+        if code != 0u8 { std.sys.Process.exit(code) }
+    }
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "bloodkit.crawl"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodkit.sqlite", caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.http", caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
+        Dep { name: "bloodkit.browser", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random] }
+        Dep { name: "bloodkit.visual" }
+        Dep { name: "bloodkit.mcp", caps: [.Stdio] }
+        Dep { name: "bloodkit.extract", caps: [.Fs] }
+        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", path: "lib", rev: "d52d305bb88fdb3fcd2fdbfd5e524c8f9eb2931e" }, caps: [] }
+    ]
+}

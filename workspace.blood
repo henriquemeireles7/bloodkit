@@ -12,6 +12,8 @@ Workspace {
         "packages/extract",
         "packages/search",
         "packages/queue",
+        "packages/crawl",
+        "packages/crawl-cli",
     ]
     toolchain: "0.0.23"
 }

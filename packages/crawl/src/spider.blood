@@ -1,0 +1,285 @@
+namespace bloodkit.crawl
+
+// ---------------------------------------------------------------------------
+// Site Mapper (robots.txt + sitemap.xml + root links) & Polite BFS Spider
+// ---------------------------------------------------------------------------
+
+priv struct QueueEntry {
+    url: str
+    depth: u64
+}
+
+priv fn url_origin(url: str) -> str {
+    let sep = std.text.find(url, "://") ?? return ""
+    let rest = url[(sep + 3u64)..url.len()].clone()
+    let rb: [u8] = rest
+    let auth_end = std.bytes.find_byte3(rb, 0u64, rb.len(), 47u8, 63u8, 35u8)
+    let auth = rest[0u64..auth_end].clone()
+    if auth.is_empty() { return "" }
+    let scheme = std.text.ascii_lower_str(url[0u64..sep].clone())
+    "${scheme}://${std.text.ascii_lower_str(auth)}"
+}
+
+priv fn url_path_and_query(url: str) -> str {
+    let no_frag = strip_fragment(url)
+    let sep = std.text.find(no_frag, "://") ?? return "/"
+    let rest = no_frag[(sep + 3u64)..no_frag.len()].clone()
+    let rb: [u8] = rest
+    let slash = std.bytes.find_byte(rb, 0u64, rb.len(), 47u8)
+    if slash >= rb.len() { return "/" }
+    rest[slash..rb.len()].clone()
+}
+
+priv fn normalize_crawl_url(url: str) -> str {
+    let clean = strip_fragment(url.trim())
+    let origin = url_origin(clean)
+    if origin.is_empty() { return clean }
+    let pq = url_path_and_query(clean)
+    "${origin}${pq}"
+}
+
+priv fn same_origin(a: str, b: str) -> bool {
+    let oa = url_origin(a)
+    !oa.is_empty() && oa == url_origin(b)
+}
+
+priv fn empty_robots_policy() -> clot.lib.html.RobotsPolicy {
+    clot.lib.html.RobotsPolicy { disallow: [], allow: [], sitemaps: [], crawl_delay_ms: 0u64 }
+}
+
+priv fn fetch_text_safe(
+    url: str,
+    allow_loopback: bool,
+    timeout_ms: i64,
+) -> Option<str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if validate_crawl_url_safe(url, allow_loopback) is .Err(_) {
+        return .None
+    }
+    let http_opts = bloodkit.http.ClientOptions {
+        allow_loopback: allow_loopback,
+        timeout_ms: if timeout_ms <= 0i64 { 10_000i64 } else { timeout_ms },
+        max_response_bytes: 2_097_152u64,
+        max_redirects: 5u64,
+        headers: [],
+    }
+    match bloodkit.http.http_get_safe(url, http_opts) {
+        .Ok(resp) => if resp.status >= 200u16 && resp.status < 300u16 { .Some(resp.body) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn load_robots_for(
+    root_url: str,
+    allow_loopback: bool,
+    timeout_ms: i64,
+    user_agent: str,
+) -> (clot.lib.html.RobotsPolicy, bool) needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let origin = url_origin(root_url)
+    if origin.is_empty() { return (empty_robots_policy(), false) }
+    let robots_url = "${origin}/robots.txt"
+    match fetch_text_safe(robots_url, allow_loopback, timeout_ms) {
+        .Some(body) => (clot.lib.html.parse_robots_txt(body, user_agent), true)
+        .None => (empty_robots_policy(), false)
+    }
+}
+
+priv fn push_allowed_map_url(
+    mut out: Vec<str>,
+    mut seen: Map<str, u8>,
+    root_origin: str,
+    policy: clot.lib.html.RobotsPolicy,
+    cand: str,
+    max_urls: u64,
+) {
+    if out.len() >= max_urls { return }
+    let norm = normalize_crawl_url(cand)
+    if norm.is_empty() || url_origin(norm) != root_origin { return }
+    if !clot.lib.html.robots_allows(policy, url_path_and_query(norm)) { return }
+    if seen.lookup_str(norm) is .None {
+        seen.insert(norm.clone(), 1u8)
+        out.push(norm)
+    }
+}
+
+priv fn collect_sitemap_urls(
+    policy: clot.lib.html.RobotsPolicy,
+    root_origin: str,
+    opts: MapOptions,
+    mut urls: Vec<str>,
+    mut seen: Map<str, u8>,
+) -> u64 needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let queue: Vec<str> = []
+    let seen_sm: Map<str, u8> = Map.new()
+    for sm in policy.sitemaps.view_of() {
+        if seen_sm.lookup_str(sm) is .None {
+            seen_sm.insert(sm.clone(), 1u8)
+            queue.push(sm.clone())
+        }
+    }
+    let default_sm = "${root_origin}/sitemap.xml"
+    if seen_sm.lookup_str(default_sm) is .None {
+        seen_sm.insert(default_sm.clone(), 1u8)
+        queue.push(default_sm)
+    }
+    let checked: u64 = 0u64
+    let idx: u64 = 0u64
+    while idx < queue.len() && checked < 10u64 && urls.len() < opts.max_urls {
+        let sm_url = queue[idx].clone()
+        idx += 1u64
+        let .Some(xml) = fetch_text_safe(sm_url, opts.allow_loopback, opts.timeout_ms) else { continue }
+        checked += 1u64
+        let locs = clot.lib.html.parse_sitemap_xml(xml)
+        for loc in locs.view_of() {
+            if std.text.ascii_lower_str(loc.clone()).ends_with(".xml") && seen_sm.lookup_str(loc) is .None && queue.len() < 16u64 {
+                seen_sm.insert(loc.clone(), 1u8)
+                queue.push(loc.clone())
+                continue
+            }
+            push_allowed_map_url(mut urls, mut seen, root_origin, policy, loc.clone(), opts.max_urls)
+        }
+    }
+    checked
+}
+
+/// Discovers URLs on a site from `/robots.txt`, declared/default sitemaps, and links on `root_url`,
+/// filtered by same-origin and RFC 9309 `robots_allows`, deduplicated up to `opts.max_urls`.
+pub fn map_site(
+    root_url: str,
+    opts: MapOptions,
+) -> MapResult needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let norm_root = normalize_crawl_url(root_url)
+    if validate_crawl_url_safe(norm_root, opts.allow_loopback) is .Err(_) {
+        return MapResult { root_url: root_url.clone() }
+    }
+    let root_origin = url_origin(norm_root)
+    let limit = if opts.max_urls == 0u64 { 200u64 } else { opts.max_urls }
+    let eff_opts = opts.clone()
+    eff_opts.max_urls = limit
+    let (policy, robots_loaded) = load_robots_for(norm_root, opts.allow_loopback, opts.timeout_ms, opts.user_agent)
+    let urls: Vec<str> = []
+    let seen: Map<str, u8> = Map.new()
+    let sitemaps_checked = collect_sitemap_urls(policy, root_origin, eff_opts, mut urls, mut seen)
+    push_allowed_map_url(mut urls, mut seen, root_origin, policy, norm_root, limit)
+    if urls.len() < limit {
+        if fetch_text_safe(norm_root, opts.allow_loopback, opts.timeout_ms) is .Some(body) {
+            let ex = clot.lib.html.html_to_markdown(body)
+            let links = resolve_dedup_links(norm_root, ex.links.view_of())
+            for link in links.view_of() {
+                push_allowed_map_url(mut urls, mut seen, root_origin, policy, link.clone(), limit)
+            }
+        }
+    }
+    MapResult {
+        root_url: norm_root,
+        urls: urls,
+        sitemaps_checked: sitemaps_checked,
+        robots_loaded: robots_loaded,
+    }
+}
+
+priv fn wait_rate_limit(
+    mut last_fetch_ms: i64,
+    min_interval_ms: i64,
+    mut rl_window: clot.lib.ratelimit.SlidingWindow,
+) needs { std.sys.Clock } {
+    if min_interval_ms <= 0i64 { return }
+    let now = now_ms()
+    if last_fetch_ms > 0i64 {
+        let elapsed = now - last_fetch_ms
+        if elapsed >= 0i64 && elapsed < min_interval_ms {
+            std.time.sleep(std.time.millis(min_interval_ms - elapsed))
+        }
+    }
+    let after = now_ms()
+    if !rl_window.check_and_record(after.to_u64()) {
+        std.time.sleep(std.time.millis(min_interval_ms))
+        let _ = rl_window.check_and_record(now_ms().to_u64())
+    }
+    last_fetch_ms = now_ms()
+}
+
+priv fn enqueue_discovered_links(
+    mut queue: Vec<QueueEntry>,
+    mut seen: Map<str, u8>,
+    links: [str],
+    root_url: str,
+    same_domain_only: bool,
+    next_depth: u64,
+) {
+    for raw in links {
+        let norm = normalize_crawl_url(raw)
+        if norm.is_empty() { continue }
+        if same_domain_only && !same_origin(root_url, norm) { continue }
+        if seen.lookup_str(norm) is .None {
+            seen.insert(norm.clone(), 1u8)
+            queue.push(QueueEntry { url: norm, depth: next_depth })
+        }
+    }
+}
+
+/// Runs a polite BFS site crawl honoring `robots.txt`, `same_domain_only`, `max_pages`,
+/// `max_depth`, per-host rate limiting, SQLite cache, and warm BrowserPool JS fallback.
+pub fn crawl_site(
+    mut db: bsqlite.Database,
+    root_url: str,
+    opts: CrawlOptions,
+) -> CrawlResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let t0 = now_ms()
+    let norm_root = normalize_crawl_url(root_url)
+    let out = CrawlResult { root_url: norm_root.clone() }
+    if validate_crawl_url_safe(norm_root, opts.allow_loopback) is .Err(_) {
+        out.errors = 1u64
+        out.elapsed_ms = now_ms() - t0
+        return out
+    }
+    let _ = init_crawl_cache(mut db)
+    let (policy, _) = load_robots_for(norm_root, opts.allow_loopback, 10_000i64, opts.user_agent)
+    let delay_ms = std.num.max(opts.rate_limit_ms, policy.crawl_delay_ms.to_i64())
+    let rl_win_ms: u64 = if delay_ms > 0i64 { delay_ms.to_u64() } else { 1u64 }
+    let rl_window = clot.lib.ratelimit.SlidingWindow.new(1u64, rl_win_ms)
+    let last_fetch_ms: i64 = 0i64
+
+    let scrape_opts = ScrapeOptions {
+        allow_loopback: opts.allow_loopback,
+        render_js: false,
+        auto_js_fallback: opts.auto_js_fallback,
+        screenshot: false,
+        cache_ttl_ms: opts.cache_ttl_ms,
+        timeout_ms: 15_000i64,
+        user_agent: opts.user_agent.clone(),
+    }
+    let pool = bloodkit.browser.BrowserPool.new(make_browser_launch_opts(scrape_opts))
+    defer bloodkit.browser.BrowserPool.close(move pool)
+
+    let queue: Vec<QueueEntry> = [QueueEntry { url: norm_root.clone(), depth: 0u64 }]
+    let seen: Map<str, u8> = Map.new()
+    seen.insert(norm_root.clone(), 1u8)
+    let max_pages = if opts.max_pages == 0u64 { 1u64 } else { opts.max_pages }
+    let head: u64 = 0u64
+
+    while head < queue.len() && out.visited < max_pages {
+        let cur = queue[head].clone()
+        head += 1u64
+        if opts.same_domain_only && !same_origin(norm_root, cur.url) { continue }
+        if !clot.lib.html.robots_allows(policy, url_path_and_query(cur.url)) {
+            out.skipped_robots += 1u64
+            continue
+        }
+        if out.visited > 0u64 {
+            wait_rate_limit(mut last_fetch_ms, delay_ms, mut rl_window)
+        } else {
+            last_fetch_ms = now_ms()
+        }
+        let res = scrape_page_with_pool(mut db, cur.url, scrape_opts, mut pool)
+        out.visited += 1u64
+        if res.cached { out.cache_hits += 1u64 }
+        if res.fetched_via == "browser" { out.js_escalations += 1u64 }
+        if !res.ok { out.errors += 1u64 }
+        if res.ok && cur.depth < opts.max_depth {
+            enqueue_discovered_links(mut queue, mut seen, res.links.view_of(), norm_root, opts.same_domain_only, cur.depth + 1u64)
+        }
+        out.pages.push(res)
+    }
+    out.elapsed_ms = now_ms() - t0
+    out
+}
