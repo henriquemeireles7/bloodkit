@@ -212,13 +212,14 @@ priv fn has_invalid_env_key_byte(bs: [u8]) -> bool {
     false
 }
 
+@derive(Eq, Show)
+pub struct ScrubbedEnv {
+    pub entries: Vec<str> = []
+}
+
+@inline
 priv fn has_nul_byte(bs: [u8]) -> bool {
-    let i: u64 = 0u64
-    while i < bs.len {
-        if bs[i] == 0u8 { return true }
-        i += 1u64
-    }
-    false
+    std.bytes.find_byte(bs, 0u64, bs.len, 0u8) < bs.len
 }
 
 /// Returns true if an environment variable key holds secrets, provider credentials,
@@ -241,20 +242,40 @@ pub fn is_sensitive_env_key(key: str) -> bool {
 }
 
 /// Pure helper filtering `(key, value)` env pairs into `"KEY=VALUE"` entries with
-/// all sensitive or malformed variables stripped.
+/// all sensitive or malformed variables stripped (skips redundant UTF-8 re-validation).
 pub fn filter_env_pairs(pairs: [(str, str)]) -> Vec<str> {
     let kept = Vec.with_capacity<str>(pairs.len)
     for pair in pairs {
         let vb: [u8] = pair.1
         if !is_sensitive_env_key(pair.0) && !has_nul_byte(vb) {
-            let buf = std.bytes.Bytes.with_capacity(pair.0.len() + pair.1.len() + 1u64)
-            buf.push_str(pair.0)
-            buf.push_byte('=')
-            buf.push_str(pair.1)
-            kept.push(std.bytes.Bytes.into_str_lossy(move buf))
+            let b = std.text.Builder.with_capacity(pair.0.len() + pair.1.len() + 1u64)
+            b.push_str(pair.0)
+            b.push_byte('=')
+            b.push_str(pair.1)
+            kept.push(b.finish())
         }
     }
     kept
+}
+
+/// Captures and scrubs the process environment once for reuse across repeated child spawns.
+pub fn capture_scrubbed_env() -> ScrubbedEnv needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    ScrubbedEnv { entries: filter_env_pairs(vars.view_of()) }
+}
+
+/// Returns a cloned list of `"KEY=VALUE"` entries from a captured `ScrubbedEnv` snapshot.
+pub fn scrubbed_env_pairs(e: ScrubbedEnv) -> Vec<str> {
+    let out = Vec.with_capacity<str>(e.entries.len())
+    for item in e.entries {
+        out.push(item.clone())
+    }
+    out
+}
+
+/// Applies a pre-captured `ScrubbedEnv` snapshot to a `std.sys.Command`.
+pub fn apply_scrubbed_env(mut cmd: std.sys.Command, e: ScrubbedEnv) {
+    cmd.env = .Some(scrubbed_env_pairs(e))
 }
 
 /// Strips sensitive tokens, keys, passwords, and loader hooks from a `std.sys.Command`.
@@ -403,24 +424,21 @@ pub fn has_path_traversal(s: str) -> bool {
 }
 
 priv fn list_contains_range(items: [str], bs: [u8], s: u64, e: u64) -> bool {
+    let slice = bs[s..e]
     let want_len = e - s
     for it in items {
         let ib: [u8] = it
-        if ib.len != want_len { continue }
-        let matched = true
-        let i: u64 = 0u64
-        while i < want_len {
-            if ib[i] != bs[s + i] { matched = false; break }
-            i += 1u64
-        }
-        if matched { return true }
+        if ib.len == want_len && std.bytes.eq(ib, slice) { return true }
     }
     false
 }
 
 priv fn list_contains_exact(items: [str], needle: str) -> bool {
+    let nb: [u8] = needle
+    let nlen = nb.len
     for it in items {
-        if it == needle { return true }
+        let ib: [u8] = it
+        if ib.len == nlen && std.bytes.eq(ib, nb) { return true }
     }
     false
 }
@@ -450,29 +468,58 @@ priv fn validate_one_arg(policy: ProcPolicy, arg: str) -> Result<bool, str> {
     .Ok(true)
 }
 
-priv fn has_invalid_program_byte(bs: [u8]) -> bool {
+priv fn scan_program_bytes(bs: [u8]) -> Result<u64, str> {
+    let n = bs.len
+    let base_s: u64 = 0u64
     let i: u64 = 0u64
-    while i < bs.len {
+    while i < n {
         let b = bs[i]
         if b <= 32u8 || b == 127u8 || b == '\\' || is_meta_byte(b) {
-            return true
+            return .Err("blocked shell metacharacter, whitespace, or control byte in executable")
+        }
+        if b == '/' {
+            base_s = i + 1u64
+        } else if b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+            let before_sep = i == 0u64 || bs[i - 1u64] == '/'
+            let after_sep = i + 2u64 == n || bs[i + 2u64] == '/'
+            if before_sep && after_sep {
+                return .Err("blocked path traversal or trailing slash in executable")
+            }
         }
         i += 1u64
     }
-    false
+    if bs[n - 1u64] == '/' {
+        return .Err("blocked path traversal or trailing slash in executable")
+    }
+    .Ok(base_s)
+}
+
+priv fn is_safe_cwd(cwd: str) -> bool {
+    let bs: [u8] = cwd
+    let n = bs.len
+    let has_non_ws = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b > 32u8 { has_non_ws = true }
+        if is_meta_byte(b) { return false }
+        if b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+            let before_sep = i == 0u64 || bs[i - 1u64] == '/' || bs[i - 1u64] == '\\'
+            let after_sep = i + 2u64 == n || bs[i + 2u64] == '/' || bs[i + 2u64] == '\\'
+            if (before_sep && after_sep) || (i + 2u64 < n && bs[i + 2u64] == '\\') || (i > 0u64 && bs[i - 1u64] == '\\') {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    has_non_ws
 }
 
 /// Validates a subprocess invocation against `ProcPolicy` before spawning.
 pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result<bool, str> {
     let bs: [u8] = program
     if bs.len == 0u64 { return .Err("empty executable") }
-    if has_invalid_program_byte(bs) {
-        return .Err("blocked shell metacharacter, whitespace, or control byte in executable")
-    }
-    if bs[bs.len - 1u64] == '/' || has_path_traversal_bytes(bs, 0u64, bs.len) {
-        return .Err("blocked path traversal or trailing slash in executable")
-    }
-    let base_s = basename_start(bs, 0u64, bs.len)
+    let base_s = scan_program_bytes(bs)?
     if is_blocked_shell_range(bs, base_s, bs.len) {
         return .Err("shell/privilege wrapper executable is unconditionally blocked: ${program}")
     }
@@ -483,10 +530,8 @@ pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result
     if !list_contains_range(bins, bs, 0u64, bs.len) {
         return .Err("executable not in allowlist: ${program}")
     }
-    if !policy.cwd.is_empty() {
-        if policy.cwd.trim().is_empty() || has_shell_metachars(policy.cwd) || has_path_traversal(policy.cwd) {
-            return .Err("unsafe cwd in ProcPolicy")
-        }
+    if !policy.cwd.is_empty() && !is_safe_cwd(policy.cwd) {
+        return .Err("unsafe cwd in ProcPolicy")
     }
     if !policy.allowed_subcommands.is_empty() {
         if args.is_empty() || !list_contains_exact(policy.allowed_subcommands.view_of(), args[0u64]) {

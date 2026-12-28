@@ -3,6 +3,55 @@ namespace bloodkit.vault
 const REDACTED_MARKER: str = "[REDACTED]"
 const MAX_PEM_SCAN_BYTES: u64 = 16_384u64
 
+// Single-load 256-byte trigger flag LUT for secret start bytes:
+//   bit 0 (1):  header/query secret ('a','A','k','K','x','X')
+//   bit 1 (2):  PEM private key ('-')
+//   bit 2 (4):  Bearer/Basic auth ('b','B')
+//   bit 3 (8):  JWT ('e')
+//   bit 4 (16): prefixed API key ('A','g','p','r','s','w','x')
+//   bit 5 (32): Luhn card start digit ('3'..'6')
+const TRIG_HDR: u8 = 1u8
+const TRIG_PEM: u8 = 2u8
+const TRIG_AUTH: u8 = 4u8
+const TRIG_JWT: u8 = 8u8
+const TRIG_KEY: u8 = 16u8
+const TRIG_CARD: u8 = 32u8
+
+const REDACT_TRIGGER_LUT: [u8; 256] = [
+    // 0..15
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 16..31
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 32..47 (45 = '-')
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8,
+    // 48..63 (51..54 = '3'..'6')
+    0u8, 0u8, 0u8, 32u8, 32u8, 32u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79 (65='A'[1|16=17], 66='B'[4], 75='K'[1])
+    0u8, 17u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+    // 80..95 (88='X'[1])
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111 (97='a'[1], 98='b'[4], 101='e'[8], 103='g'[16], 107='k'[1])
+    0u8, 1u8, 4u8, 0u8, 0u8, 8u8, 0u8, 16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
+    // 112..127 (112='p'[16], 114='r'[16], 115='s'[16], 119='w'[16], 120='x'[1|16=17])
+    16u8, 0u8, 16u8, 16u8, 0u8, 0u8, 0u8, 16u8, 17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 128..143
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 144..159
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 160..175
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 176..191
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 192..207
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 208..223
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 224..239
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 240..255
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
 @inline
 priv fn is_ascii_digit(b: u8) -> bool {
     b >= '0' && b <= '9'
@@ -419,17 +468,24 @@ priv fn match_card_end(bs: [u8], pos: u64) -> u64 {
     best_end
 }
 
-priv fn match_token_or_card_at(bs: [u8], pos: u64, b: u8) -> (u64, u64, str) {
-    if b == 'B' || b == 'b' {
+priv fn match_flagged_secret(bs: [u8], pos: u64, b: u8, flags: u8) -> (u64, u64, str) {
+    if (flags & TRIG_HDR) != 0u8 {
+        let (hs, he, hrepl) = match_header_or_query_secret(bs, pos)
+        if he > hs { return (hs, he, hrepl) }
+    }
+    if (flags & TRIG_PEM) != 0u8 {
+        let p_end = match_pem_end(bs, pos)
+        if p_end > pos { return (pos, p_end, REDACTED_MARKER) }
+    } else if (flags & TRIG_AUTH) != 0u8 {
         let (a_end, a_repl) = match_auth_header(bs, pos)
         if a_end > pos { return (pos, a_end, a_repl) }
-    } else if b == 'e' {
+    } else if (flags & TRIG_JWT) != 0u8 {
         let j_end = match_jwt_end(bs, pos)
         if j_end > pos { return (pos, j_end, REDACTED_MARKER) }
-    } else if b == 's' || b == 'p' || b == 'g' || b == 'x' || b == 'A' || b == 'w' || b == 'r' {
+    } else if (flags & TRIG_KEY) != 0u8 {
         let k_end = match_prefixed_key_end(bs, pos, b)
         if k_end > pos { return (pos, k_end, REDACTED_MARKER) }
-    } else if b >= '3' && b <= '6' {
+    } else if (flags & TRIG_CARD) != 0u8 {
         let c_end = match_card_end(bs, pos)
         if c_end > pos { return (pos, c_end, REDACTED_MARKER) }
     }
@@ -438,25 +494,52 @@ priv fn match_token_or_card_at(bs: [u8], pos: u64, b: u8) -> (u64, u64, str) {
 
 priv fn match_secret_at(bs: [u8], pos: u64, has_at: bool) -> (u64, u64, str) {
     let b = bs[pos]
-    if b == 'x' || b == 'X' || b == 'a' || b == 'A' || b == 'k' || b == 'K' {
-        let (hs, he, hrepl) = match_header_or_query_secret(bs, pos)
-        if he > hs { return (hs, he, hrepl) }
-    }
-    if b == '-' {
-        let p_end = match_pem_end(bs, pos)
-        if p_end > pos { return (pos, p_end, REDACTED_MARKER) }
-    } else if b == ':' && has_at {
-        let u_end = match_url_cred_end(bs, pos)
-        if u_end > pos { return (pos, u_end, "://[REDACTED]@") }
-    } else {
-        let (ts, te, trepl) = match_token_or_card_at(bs, pos, b)
-        if te > ts { return (ts, te, trepl) }
+    let flags = REDACT_TRIGGER_LUT[b.to_u64()]
+    if flags != 0u8 {
+        let (s, e, repl) = match_flagged_secret(bs, pos, b, flags)
+        if e > s { return (s, e, repl) }
     }
     if has_at {
+        if b == ':' {
+            let u_end = match_url_cred_end(bs, pos)
+            if u_end > pos { return (pos, u_end, "://[REDACTED]@") }
+        }
         let e_end = match_email_end(bs, pos)
         if e_end > pos { return (pos, e_end, REDACTED_MARKER) }
     }
     (pos, pos, "")
+}
+
+priv fn find_first_secret(bs: [u8], has_at: bool) -> (u64, u64, str) {
+    let n = bs.len
+    let i: u64 = 0u64
+    if !has_at {
+        while i < n {
+            let b = bs[i]
+            let flags = REDACT_TRIGGER_LUT[b.to_u64()]
+            if flags != 0u8 {
+                let (s, e, repl) = match_flagged_secret(bs, i, b, flags)
+                if e > s { return (s, e, repl) }
+            }
+            i += 1u64
+        }
+        return (0u64, 0u64, "")
+    }
+    while i < n {
+        let (s, e, repl) = match_secret_at(bs, i, true)
+        if e > s { return (s, e, repl) }
+        i += 1u64
+    }
+    (0u64, 0u64, "")
+}
+
+/// Zero-allocation fast predicate returning `true` iff `redact_secrets(text)` would modify `text`.
+pub fn needs_redaction(text: str) -> bool {
+    let bs: [u8] = text
+    if bs.len < 5u64 { return false }
+    let has_at = std.bytes.rfind_byte(bs, '@').is_some()
+    let (start, end, _) = find_first_secret(bs, has_at)
+    end > start
 }
 
 /// Scrubs Bearer/Basic auth headers, API key headers/query params (`x-api-key`, `x-goog-api-key`,
@@ -468,30 +551,23 @@ pub fn redact_secrets(text: str) -> str {
     let n = bs.len
     if n < 5u64 { return text.clone() }
     let has_at = std.bytes.rfind_byte(bs, '@').is_some()
-    let i: u64 = 0u64
-    let first_start: u64 = 0u64
-    let first_end: u64 = 0u64
-    let first_repl = ""
-    while i < n {
-        let (start, end, repl) = match_secret_at(bs, i, has_at)
-        if end > start {
-            first_start = start
-            first_end = end
-            first_repl = repl
-            break
-        }
-        i += 1u64
-    }
+    let (first_start, first_end, first_repl) = find_first_secret(bs, has_at)
     if first_end == 0u64 {
         return text.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n)
     if first_start > 0u64 { out.push_bytes(bs[0u64..first_start]) }
     out.push_str(first_repl)
-    i = first_end
+    let i = first_end
     let copy_from = i
     while i < n {
-        let (start, end, repl) = match_secret_at(bs, i, has_at)
+        let (start, end, repl) = if has_at {
+            match_secret_at(bs, i, true)
+        } else {
+            let b = bs[i]
+            let flags = REDACT_TRIGGER_LUT[b.to_u64()]
+            if flags != 0u8 { match_flagged_secret(bs, i, b, flags) } else { (i, i, "") }
+        }
         if end > start {
             if start > copy_from { out.push_bytes(bs[copy_from..start]) }
             out.push_str(repl)

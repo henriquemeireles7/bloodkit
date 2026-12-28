@@ -24,6 +24,9 @@ pub linear struct ResilienceStore {
     priv st_quota_count: bsqlite.Statement
     priv st_quota_ins: bsqlite.Statement
     priv st_quota_prune: bsqlite.Statement
+    priv st_begin_imm: bsqlite.Statement
+    priv st_commit: bsqlite.Statement
+    priv st_rollback: bsqlite.Statement
     priv quota_ops: u64 = 0u64
 }
 
@@ -34,6 +37,9 @@ priv const SQL_IDEM_COMPLETE: str = "UPDATE bk_idempotency_keys SET status = 'co
 priv const SQL_QUOTA_COUNT: str = "SELECT COUNT(*), COALESCE(MIN(ts_ms), 0) FROM bk_rate_limit_hits WHERE bucket_key = ?1 AND ts_ms > ?2"
 priv const SQL_QUOTA_INS: str = "INSERT INTO bk_rate_limit_hits (bucket_key, ts_ms) VALUES (?1, ?2)"
 priv const SQL_QUOTA_PRUNE: str = "DELETE FROM bk_rate_limit_hits WHERE bucket_key = ?1 AND ts_ms <= ?2"
+priv const SQL_BEGIN_IMM: str = "BEGIN IMMEDIATE"
+priv const SQL_COMMIT: str = "COMMIT"
+priv const SQL_ROLLBACK: str = "ROLLBACK"
 
 priv fn sql_text(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.Text(std.bytes.of_str(s))
@@ -96,16 +102,95 @@ priv fn finish_stmt_quiet(move st: bsqlite.Statement, mut db: bsqlite.Database) 
     }
 }
 
-priv fn build_store_from_db(move db: bsqlite.Database) -> ResilienceStore needs { std.sys.Fs } fails { ResilienceError } {
+priv linear struct TxStmts {
+    begin_imm: bsqlite.Statement
+    commit: bsqlite.Statement
+    rollback: bsqlite.Statement
+}
+
+priv fn prepare_tx_stmts(mut db: bsqlite.Database) -> TxStmts needs { std.sys.Fs } fails { ResilienceError } {
+    let b = match move try db.prepare(SQL_BEGIN_IMM) {
+        .Ok(st) => move st
+        .Err(_) => fail res_err("db_prepare", "failed preparing BEGIN IMMEDIATE")
+    }
+    let c = match move try db.prepare(SQL_COMMIT) {
+        .Ok(st) => move st
+        .Err(_) => {
+            finish_stmt_quiet(move b, mut db)
+            fail res_err("db_prepare", "failed preparing COMMIT")
+        }
+    }
+    let r = match move try db.prepare(SQL_ROLLBACK) {
+        .Ok(st) => move st
+        .Err(_) => {
+            finish_stmt_quiet(move b, mut db)
+            finish_stmt_quiet(move c, mut db)
+            fail res_err("db_prepare", "failed preparing ROLLBACK")
+        }
+    }
+    TxStmts { begin_imm: move b, commit: move c, rollback: move r }
+}
+
+priv linear struct QuotaStmts {
+    count: bsqlite.Statement
+    ins: bsqlite.Statement
+    prune: bsqlite.Statement
+}
+
+priv fn finish_quota_stmts(move qs: QuotaStmts, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let QuotaStmts { count, ins, prune } = move qs
+    finish_stmt_quiet(move count, mut db)
+    finish_stmt_quiet(move ins, mut db)
+    finish_stmt_quiet(move prune, mut db)
+}
+
+priv fn prepare_quota_stmts(mut db: bsqlite.Database) -> QuotaStmts needs { std.sys.Fs } fails { ResilienceError } {
+    let s5 = match move try db.prepare(SQL_QUOTA_COUNT) {
+        .Ok(st) => move st
+        .Err(_) => fail res_err("db_prepare", "failed preparing quota count")
+    }
+    let s6 = match move try db.prepare(SQL_QUOTA_INS) {
+        .Ok(st) => move st
+        .Err(_) => {
+            finish_stmt_quiet(move s5, mut db)
+            fail res_err("db_prepare", "failed preparing quota insert")
+        }
+    }
+    let s7 = match move try db.prepare(SQL_QUOTA_PRUNE) {
+        .Ok(st) => move st
+        .Err(_) => {
+            finish_stmt_quiet(move s5, mut db)
+            finish_stmt_quiet(move s6, mut db)
+            fail res_err("db_prepare", "failed preparing quota prune")
+        }
+    }
+    QuotaStmts { count: move s5, ins: move s6, prune: move s7 }
+}
+
+priv linear struct IdemStmts {
+    ins: bsqlite.Statement
+    sel: bsqlite.Statement
+    reclaim: bsqlite.Statement
+    complete: bsqlite.Statement
+}
+
+priv fn finish_idem_stmts(move ids: IdemStmts, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let IdemStmts { ins, sel, reclaim, complete } = move ids
+    finish_stmt_quiet(move ins, mut db)
+    finish_stmt_quiet(move sel, mut db)
+    finish_stmt_quiet(move reclaim, mut db)
+    finish_stmt_quiet(move complete, mut db)
+}
+
+priv fn prepare_idem_stmts(mut db: bsqlite.Database) -> IdemStmts needs { std.sys.Fs } fails { ResilienceError } {
     let s1 = match move try db.prepare(SQL_IDEM_INS) {
         .Ok(st) => move st
-        .Err(_) => { bsqlite.Database.close(move db); fail res_err("db_prepare", "failed preparing idem insert") }
+        .Err(_) => fail res_err("db_prepare", "failed preparing idem insert")
     }
     let s2 = match move try db.prepare(SQL_IDEM_SEL) {
         .Ok(st) => move st
         .Err(_) => {
             finish_stmt_quiet(move s1, mut db)
-            bsqlite.Database.close(move db)
             fail res_err("db_prepare", "failed preparing idem select")
         }
     }
@@ -114,7 +199,6 @@ priv fn build_store_from_db(move db: bsqlite.Database) -> ResilienceStore needs 
         .Err(_) => {
             finish_stmt_quiet(move s1, mut db)
             finish_stmt_quiet(move s2, mut db)
-            bsqlite.Database.close(move db)
             fail res_err("db_prepare", "failed preparing idem reclaim")
         }
     }
@@ -124,56 +208,63 @@ priv fn build_store_from_db(move db: bsqlite.Database) -> ResilienceStore needs 
             finish_stmt_quiet(move s1, mut db)
             finish_stmt_quiet(move s2, mut db)
             finish_stmt_quiet(move s3, mut db)
-            bsqlite.Database.close(move db)
             fail res_err("db_prepare", "failed preparing idem complete")
         }
     }
-    let s5 = match move try db.prepare(SQL_QUOTA_COUNT) {
-        .Ok(st) => move st
-        .Err(_) => {
-            finish_stmt_quiet(move s1, mut db)
-            finish_stmt_quiet(move s2, mut db)
-            finish_stmt_quiet(move s3, mut db)
-            finish_stmt_quiet(move s4, mut db)
+    IdemStmts { ins: move s1, sel: move s2, reclaim: move s3, complete: move s4 }
+}
+
+priv fn build_store_from_db(move db: bsqlite.Database) -> ResilienceStore needs { std.sys.Fs } fails { ResilienceError } {
+    let ids = match move try prepare_idem_stmts(mut db) {
+        .Ok(x) => move x
+        .Err(e) => { bsqlite.Database.close(move db); fail e }
+    }
+    let qs = match move try prepare_quota_stmts(mut db) {
+        .Ok(x) => move x
+        .Err(e) => {
+            finish_idem_stmts(move ids, mut db)
             bsqlite.Database.close(move db)
-            fail res_err("db_prepare", "failed preparing quota count")
+            fail e
         }
     }
-    let s6 = match move try db.prepare(SQL_QUOTA_INS) {
-        .Ok(st) => move st
-        .Err(_) => {
-            finish_stmt_quiet(move s1, mut db)
-            finish_stmt_quiet(move s2, mut db)
-            finish_stmt_quiet(move s3, mut db)
-            finish_stmt_quiet(move s4, mut db)
-            finish_stmt_quiet(move s5, mut db)
+    let tx = match move try prepare_tx_stmts(mut db) {
+        .Ok(x) => move x
+        .Err(e) => {
+            finish_idem_stmts(move ids, mut db)
+            finish_quota_stmts(move qs, mut db)
             bsqlite.Database.close(move db)
-            fail res_err("db_prepare", "failed preparing quota insert")
+            fail e
         }
     }
-    let s7 = match move try db.prepare(SQL_QUOTA_PRUNE) {
-        .Ok(st) => move st
-        .Err(_) => {
-            finish_stmt_quiet(move s1, mut db)
-            finish_stmt_quiet(move s2, mut db)
-            finish_stmt_quiet(move s3, mut db)
-            finish_stmt_quiet(move s4, mut db)
-            finish_stmt_quiet(move s5, mut db)
-            finish_stmt_quiet(move s6, mut db)
-            bsqlite.Database.close(move db)
-            fail res_err("db_prepare", "failed preparing quota prune")
-        }
-    }
+    let IdemStmts { ins, sel, reclaim, complete } = move ids
+    let QuotaStmts { count, ins: qins, prune } = move qs
+    let TxStmts { begin_imm, commit, rollback } = move tx
     ResilienceStore {
         db: move db,
-        st_idem_ins: move s1,
-        st_idem_sel: move s2,
-        st_idem_reclaim: move s3,
-        st_idem_complete: move s4,
-        st_quota_count: move s5,
-        st_quota_ins: move s6,
-        st_quota_prune: move s7,
+        st_idem_ins: move ins,
+        st_idem_sel: move sel,
+        st_idem_reclaim: move reclaim,
+        st_idem_complete: move complete,
+        st_quota_count: move count,
+        st_quota_ins: move qins,
+        st_quota_prune: move prune,
+        st_begin_imm: move begin_imm,
+        st_commit: move commit,
+        st_rollback: move rollback,
         quota_ops: 0u64,
+    }
+}
+
+priv fn apply_optional_store_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match try db.exec("PRAGMA temp_store=MEMORY") {
+        .Ok(_) => ()
+        .Err(.Unsupported) => { let _ = db.exec("PRAGMA temp_store=DEFAULT")? }
+        .Err(e) => fail e
+    }
+    match try db.exec("PRAGMA cache_size=-8000") {
+        .Ok(_) => ()
+        .Err(.Unsupported) => ()
+        .Err(e) => fail e
     }
 }
 
@@ -222,6 +313,7 @@ pub fn ResilienceStore.open(db_path: str) -> ResilienceStore needs { std.sys.Fs,
     let setup = try {
         let _ = db.exec("PRAGMA journal_mode=WAL")?
         let _ = db.exec("PRAGMA synchronous=NORMAL")?
+        apply_optional_store_pragmas(mut db)?
         init_resilience_schema(mut db)?
     }
     if setup is .Err(_) {
@@ -241,6 +333,9 @@ pub fn ResilienceStore.close(move store: ResilienceStore) needs { std.sys.Fs } {
         st_quota_count,
         st_quota_ins,
         st_quota_prune,
+        st_begin_imm,
+        st_commit,
+        st_rollback,
         quota_ops: _,
     } = move store
     finish_stmt_quiet(move st_idem_ins, mut db)
@@ -250,11 +345,20 @@ pub fn ResilienceStore.close(move store: ResilienceStore) needs { std.sys.Fs } {
     finish_stmt_quiet(move st_quota_count, mut db)
     finish_stmt_quiet(move st_quota_ins, mut db)
     finish_stmt_quiet(move st_quota_prune, mut db)
+    finish_stmt_quiet(move st_begin_imm, mut db)
+    finish_stmt_quiet(move st_commit, mut db)
+    finish_stmt_quiet(move st_rollback, mut db)
     bsqlite.Database.close(move db)
 }
 
 priv fn drain_stmt(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     while st.step(mut db)? is .Row { () }
+}
+
+priv fn run_tx_stmt(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    drain_stmt(mut st, mut db)?
+    st.reset(mut db)?
 }
 
 priv fn run_idem_insert(
@@ -292,7 +396,7 @@ priv fn claim_existing_in_tx(
     now_ms: i64,
 ) -> IdempotencyClaim needs { std.sys.Fs } fails { bsqlite.Error } {
     let expires_ms_new = sat_add_i64(now_ms, ttl_ms)
-    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    run_tx_stmt(mut store.st_begin_imm, mut store.db)?
     let res = try {
         store.st_idem_sel.reset(mut store.db)?
         store.st_idem_sel.bind(1u32, sql_text(scope))?
@@ -322,7 +426,7 @@ priv fn claim_existing_in_tx(
             let _ = run_idem_insert(mut store, scope, key, now_ms, ttl_ms)?
             IdempotencyClaim.Claimed
         }
-        let _ = store.db.exec("COMMIT")?
+        run_tx_stmt(mut store.st_commit, mut store.db)?
         out
     }
     match res {
@@ -331,7 +435,7 @@ priv fn claim_existing_in_tx(
             let _ = try store.st_idem_sel.reset(mut store.db)
             let _ = try store.st_idem_reclaim.reset(mut store.db)
             let _ = try store.st_idem_ins.reset(mut store.db)
-            let _ = try store.db.exec("ROLLBACK")
+            let _ = try run_tx_stmt(mut store.st_rollback, mut store.db)
             fail e
         }
     }
@@ -435,18 +539,19 @@ priv fn quota_in_tx(
     now_ms: i64,
 ) -> QuotaResult needs { std.sys.Fs } fails { bsqlite.Error } {
     let cutoff = sat_sub_i64(now_ms, window_ms)
-    let _ = store.db.exec("BEGIN IMMEDIATE")?
+    let bk_val = sql_text(bucket_key)
+    run_tx_stmt(mut store.st_begin_imm, mut store.db)?
     let res = try {
         store.quota_ops += 1u64
         if (store.quota_ops & 63u64) == 0u64 {
             store.st_quota_prune.reset(mut store.db)?
-            store.st_quota_prune.bind(1u32, sql_text(bucket_key))?
+            store.st_quota_prune.bind(1u32, bk_val)?
             store.st_quota_prune.bind(2u32, sql_int(cutoff))?
             drain_stmt(mut store.st_quota_prune, mut store.db)?
             store.st_quota_prune.reset(mut store.db)?
         }
         store.st_quota_count.reset(mut store.db)?
-        store.st_quota_count.bind(1u32, sql_text(bucket_key))?
+        store.st_quota_count.bind(1u32, bk_val)?
         store.st_quota_count.bind(2u32, sql_int(cutoff))?
         let cur_count: u64 = 0u64
         let oldest: i64 = now_ms
@@ -457,7 +562,7 @@ priv fn quota_in_tx(
         store.st_quota_count.reset(mut store.db)?
         let out = if cur_count < limit {
             store.st_quota_ins.reset(mut store.db)?
-            store.st_quota_ins.bind(1u32, sql_text(bucket_key))?
+            store.st_quota_ins.bind(1u32, bk_val)?
             store.st_quota_ins.bind(2u32, sql_int(now_ms))?
             drain_stmt(mut store.st_quota_ins, mut store.db)?
             store.st_quota_ins.reset(mut store.db)?
@@ -480,7 +585,7 @@ priv fn quota_in_tx(
                 retry_after_ms: if wait_ms > 0i64 { wait_ms } else { 1i64 },
             }
         }
-        let _ = store.db.exec("COMMIT")?
+        run_tx_stmt(mut store.st_commit, mut store.db)?
         out
     }
     match res {
@@ -489,7 +594,7 @@ priv fn quota_in_tx(
             let _ = try store.st_quota_prune.reset(mut store.db)
             let _ = try store.st_quota_count.reset(mut store.db)
             let _ = try store.st_quota_ins.reset(mut store.db)
-            let _ = try store.db.exec("ROLLBACK")
+            let _ = try run_tx_stmt(mut store.st_rollback, mut store.db)
             fail e
         }
     }

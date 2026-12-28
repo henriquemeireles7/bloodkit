@@ -337,3 +337,15 @@ test "red-team: migration ordering/dup/bounds, partial rollback, batch arity, ba
         assert stats.rows_affected == 1u64
     }
 }
+
+test "cl-8188: busy_backoff_ms_jittered preserves lower bound, stays capped, and spreads entropy" {
+    assert busy_backoff_ms_jittered(0i64, 0u64) == 1i64
+    assert busy_backoff_ms_jittered(0i64, 99u64) == 1i64
+    let lo4 = busy_backoff_ms_jittered(4i64, 0u64)
+    let hi4 = busy_backoff_ms_jittered(4i64, 8u64)
+    assert lo4 == 16i64
+    assert hi4 == 24i64
+    assert busy_backoff_ms_jittered(99i64, 0u64) == 50i64
+    assert busy_backoff_ms_jittered(99i64, 25u64) == 75i64
+    assert busy_backoff_ms_jittered(99i64, 26u64) == 50i64
+}

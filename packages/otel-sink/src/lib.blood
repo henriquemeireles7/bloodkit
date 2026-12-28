@@ -68,7 +68,20 @@ priv fn sink_err(code: str, message: str) -> OtelSinkError {
 
 @inline
 priv fn scrub(s: str) -> str {
-    bloodkit.vault.redact_secrets(s)
+    if bloodkit.vault.needs_redaction(s) {
+        bloodkit.vault.redact_secrets(s)
+    } else {
+        s
+    }
+}
+
+@inline
+priv fn write_scrubbed_field(mut w: std.json.Writer, key: str, val: str) {
+    if bloodkit.vault.needs_redaction(val) {
+        w.field_str(key, bloodkit.vault.redact_secrets(val))
+    } else {
+        w.field_str(key, val)
+    }
 }
 
 @inline
@@ -84,15 +97,15 @@ pub fn format_span_jsonl(span: OtelSpan) -> str {
     w.begin_object()
     w.field_str("schema", OTEL_SCHEMA_VERSION)
     w.field_str("kind", "span")
-    w.field_str("id", scrub(span.id))
-    w.field_str("project_id", scrub(span.project_id))
-    w.field_str("trace_id", scrub(span.trace_id))
-    w.field_str("parent_span_id", scrub(span.parent_span_id))
-    w.field_str("service", scrub(span.service))
-    w.field_str("name", scrub(span.name))
-    w.field_str("status", scrub(span.status))
+    write_scrubbed_field(mut w, "id", span.id)
+    write_scrubbed_field(mut w, "project_id", span.project_id)
+    write_scrubbed_field(mut w, "trace_id", span.trace_id)
+    write_scrubbed_field(mut w, "parent_span_id", span.parent_span_id)
+    write_scrubbed_field(mut w, "service", span.service)
+    write_scrubbed_field(mut w, "name", span.name)
+    write_scrubbed_field(mut w, "status", span.status)
     w.field_f64("duration_ms", safe_f64(span.duration_ms))
-    w.field_str("attrs_json", scrub(span.attrs_json))
+    write_scrubbed_field(mut w, "attrs_json", span.attrs_json)
     w.field_i64("ts_ms", span.ts_ms)
     w.end_object()
     w.finish()
@@ -106,13 +119,13 @@ pub fn format_metric_jsonl(metric: OtelMetric) -> str {
     w.begin_object()
     w.field_str("schema", OTEL_SCHEMA_VERSION)
     w.field_str("kind", "metric")
-    w.field_str("id", scrub(metric.id))
-    w.field_str("project_id", scrub(metric.project_id))
-    w.field_str("service", scrub(metric.service))
-    w.field_str("name", scrub(metric.name))
+    write_scrubbed_field(mut w, "id", metric.id)
+    write_scrubbed_field(mut w, "project_id", metric.project_id)
+    write_scrubbed_field(mut w, "service", metric.service)
+    write_scrubbed_field(mut w, "name", metric.name)
     w.field_f64("value", safe_f64(metric.value))
-    w.field_str("unit", scrub(metric.unit))
-    w.field_str("labels_json", scrub(metric.labels_json))
+    write_scrubbed_field(mut w, "unit", metric.unit)
+    write_scrubbed_field(mut w, "labels_json", metric.labels_json)
     w.field_i64("ts_ms", metric.ts_ms)
     w.end_object()
     w.finish()

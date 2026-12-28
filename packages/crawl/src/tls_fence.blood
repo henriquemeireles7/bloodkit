@@ -23,12 +23,15 @@ pub struct TlsFenceReport {
     pub requires_verified_tls: bool
 }
 
-priv struct FenceUrlParts {
-    scheme: str
-    authority: str
-    host: str
-    path: str
-    query: str
+priv struct FenceUrlRanges {
+    scheme_is_http: bool
+    has_at: bool
+    host_s: u64
+    host_e: u64
+    path_s: u64
+    path_e: u64
+    query_s: u64
+    query_e: u64
 }
 
 priv fn fence_allow(reason: str) -> TlsFenceReport {
@@ -49,6 +52,32 @@ priv fn fence_block(decision: TlsFenceDecision, reason: str, requires_verified_t
     }
 }
 
+@inline
+priv fn fence_lower_b(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline
+priv fn fence_trim_range(bs: [u8], start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    while s < e && bs[s] <= 32u8 { s += 1u64 }
+    while e > s && bs[e - 1u64] <= 32u8 { e -= 1u64 }
+    (s, e)
+}
+
+@inline
+priv fn fence_eq_ci(bs: [u8], s: u64, e: u64, lit_lower: str) -> bool {
+    let lb: [u8] = lit_lower
+    if e - s != lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if fence_lower_b(bs[s + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
 priv fn has_ctl_or_space(s: str) -> bool {
     let bs: [u8] = s
     for b in bs {
@@ -57,47 +86,79 @@ priv fn has_ctl_or_space(s: str) -> bool {
     false
 }
 
-priv fn strip_host_from_authority(auth: str) -> str {
-    let lower = std.text.ascii_lower_str(auth)
-    if lower.starts_with("[") {
-        let close = std.text.find(lower, "]") ?? return ""
-        return lower[0u64..(close + 1u64)].clone()
+priv fn find_scheme_sep(bs: [u8], s: u64, e: u64) -> u64 {
+    let i = s
+    while i + 2u64 < e {
+        if bs[i] == ':' && bs[i + 1u64] == '/' && bs[i + 2u64] == '/' { return i }
+        i += 1u64
     }
-    let colon = std.text.find(lower, ":") ?? return lower
-    lower[0u64..colon].clone()
+    e
 }
 
-priv fn split_fence_url(url: str) -> Option<FenceUrlParts> {
-    let u = std.text.trim(url)
-    if u.is_empty() || has_ctl_or_space(u) { return .None }
-    let sep = std.text.find(u, "://") ?? return .None
-    let scheme = std.text.ascii_lower_str(u[0u64..sep].clone())
-    if scheme != "http" && scheme != "https" { return .None }
-    let rest = u[(sep + 3u64)..u.len()].clone()
-    let rb: [u8] = rest
-    let auth_end = std.bytes.find_byte3(rb, 0u64, rb.len(), 47u8, 63u8, 35u8)
-    let authority = rest[0u64..auth_end].clone()
-    if authority.is_empty() { return .None }
-    let (path, query) = split_path_and_query_tail(rest[auth_end..rest.len()].clone())
-    let host = strip_host_from_authority(authority)
-    .Some(FenceUrlParts { scheme, authority, host, path, query })
+priv fn parse_fence_url_ranges(bs: [u8]) -> Option<FenceUrlRanges> {
+    let (s, e) = fence_trim_range(bs, 0u64, bs.len)
+    if s >= e { return .None }
+    let k = s
+    while k < e {
+        let b = bs[k]
+        if b <= 32u8 || b == 127u8 { return .None }
+        k += 1u64
+    }
+    let sep = find_scheme_sep(bs, s, e)
+    if sep >= e { return .None }
+    let scheme_is_http = if fence_eq_ci(bs, s, sep, "http") {
+        true
+    } else if fence_eq_ci(bs, s, sep, "https") {
+        false
+    } else {
+        return .None
+    }
+    let auth_s = sep + 3u64
+    let auth_e = std.bytes.find_byte3(bs, auth_s, e, 47u8, 63u8, 35u8)
+    if auth_e <= auth_s { return .None }
+    let has_at = std.bytes.find_byte(bs, auth_s, auth_e, '@') < auth_e
+    let (host_s, host_e) = if bs[auth_s] == '[' {
+        let close = std.bytes.find_byte(bs, auth_s + 1u64, auth_e, ']')
+        if close >= auth_e { (auth_s, auth_s) } else { (auth_s, close + 1u64) }
+    } else {
+        let colon = std.bytes.find_byte(bs, auth_s, auth_e, ':')
+        (auth_s, colon)
+    }
+    let frag = std.bytes.find_byte(bs, auth_e, e, '#')
+    let q_idx = std.bytes.find_byte(bs, auth_e, frag, '?')
+    let query_s = if q_idx < frag { q_idx + 1u64 } else { frag }
+    .Some(FenceUrlRanges {
+        scheme_is_http,
+        has_at,
+        host_s,
+        host_e,
+        path_s: auth_e,
+        path_e: q_idx,
+        query_s,
+        query_e: frag,
+    })
 }
 
-priv fn is_loopback_host(host: str) -> bool {
-    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+priv fn is_loopback_host_range(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    (len == 9u64 && (fence_eq_ci(bs, s, e, "127.0.0.1") || fence_eq_ci(bs, s, e, "localhost")))
+        || (len == 5u64 && fence_eq_ci(bs, s, e, "[::1]"))
 }
 
 priv fn is_sensitive_auth_header(name: str) -> bool {
-    let lower = std.text.ascii_lower_str(std.text.trim(name))
-    match lower {
-        "authorization"
-        | "proxy-authorization"
-        | "cookie"
-        | "set-cookie"
-        | "x-api-key"
-        | "x-auth-token"
-        | "x-session-token"
-        | "api-key" => true
+    let bs: [u8] = name
+    let (s, e) = fence_trim_range(bs, 0u64, bs.len)
+    if s >= e { return false }
+    let len = e - s
+    match fence_lower_b(bs[s]) {
+        'a' => (len == 13u64 && fence_eq_ci(bs, s, e, "authorization"))
+            || (len == 7u64 && fence_eq_ci(bs, s, e, "api-key"))
+        'c' => len == 6u64 && fence_eq_ci(bs, s, e, "cookie")
+        'p' => len == 19u64 && fence_eq_ci(bs, s, e, "proxy-authorization")
+        's' => len == 10u64 && fence_eq_ci(bs, s, e, "set-cookie")
+        'x' => (len == 9u64 && fence_eq_ci(bs, s, e, "x-api-key"))
+            || (len == 12u64 && fence_eq_ci(bs, s, e, "x-auth-token"))
+            || (len == 15u64 && fence_eq_ci(bs, s, e, "x-session-token"))
         _ => false
     }
 }
@@ -109,92 +170,158 @@ priv fn has_auth_headers(headers: [bloodkit.http.HttpHeader]) -> bool {
     false
 }
 
-priv fn is_auth_surface_token(tok: str) -> bool {
-    match tok {
-        "login" | "signin" | "sign-in" | "signup" | "sign-up" | "auth" | "oauth"
-        | "sso" | "session" | "token" | "account" | "accounts" | "admin"
-        | "settings" | "vault" | "secrets" | "private" | "internal" | "dashboard" => true
+priv fn is_auth_token_range(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len < 3u64 || len > 9u64 { return false }
+    match fence_lower_b(bs[s]) {
+        'a' => (len == 4u64 && fence_eq_ci(bs, s, e, "auth"))
+            || (len == 5u64 && fence_eq_ci(bs, s, e, "admin"))
+            || (len == 7u64 && fence_eq_ci(bs, s, e, "account"))
+            || (len == 8u64 && fence_eq_ci(bs, s, e, "accounts"))
+        'd' => len == 9u64 && fence_eq_ci(bs, s, e, "dashboard")
+        'i' => len == 8u64 && fence_eq_ci(bs, s, e, "internal")
+        'l' => len == 5u64 && fence_eq_ci(bs, s, e, "login")
+        'o' => len == 5u64 && fence_eq_ci(bs, s, e, "oauth")
+        'p' => len == 7u64 && fence_eq_ci(bs, s, e, "private")
+        's' => (len == 3u64 && fence_eq_ci(bs, s, e, "sso"))
+            || (len == 6u64 && (fence_eq_ci(bs, s, e, "signin") || fence_eq_ci(bs, s, e, "signup")))
+            || (len == 7u64 && (fence_eq_ci(bs, s, e, "sign-in") || fence_eq_ci(bs, s, e, "sign-up") || fence_eq_ci(bs, s, e, "session") || fence_eq_ci(bs, s, e, "secrets")))
+            || (len == 8u64 && fence_eq_ci(bs, s, e, "settings"))
+        't' => len == 5u64 && fence_eq_ci(bs, s, e, "token")
+        'v' => len == 5u64 && fence_eq_ci(bs, s, e, "vault")
         _ => false
     }
 }
 
-priv fn is_payment_surface_token(tok: str, is_mutation: bool) -> bool {
-    if is_mutation && tok == "pricing" { return true }
-    match tok {
-        "pay" | "payment" | "payments" | "checkout" | "billing" | "invoice"
-        | "invoices" | "stripe" | "paypal" | "card" | "wallet" | "bank"
-        | "refund" | "payout" | "subscribe" => true
+priv fn is_payment_token_range(bs: [u8], s: u64, e: u64, is_mutation: bool) -> bool {
+    let len = e - s
+    if len < 3u64 || len > 9u64 { return false }
+    match fence_lower_b(bs[s]) {
+        'b' => (len == 4u64 && fence_eq_ci(bs, s, e, "bank"))
+            || (len == 7u64 && fence_eq_ci(bs, s, e, "billing"))
+        'c' => (len == 4u64 && fence_eq_ci(bs, s, e, "card"))
+            || (len == 8u64 && fence_eq_ci(bs, s, e, "checkout"))
+        'i' => (len == 7u64 && fence_eq_ci(bs, s, e, "invoice"))
+            || (len == 8u64 && fence_eq_ci(bs, s, e, "invoices"))
+        'p' => (len == 3u64 && fence_eq_ci(bs, s, e, "pay"))
+            || (len == 6u64 && (fence_eq_ci(bs, s, e, "paypal") || fence_eq_ci(bs, s, e, "payout")))
+            || (len == 7u64 && (fence_eq_ci(bs, s, e, "payment") || (is_mutation && fence_eq_ci(bs, s, e, "pricing"))))
+            || (len == 8u64 && fence_eq_ci(bs, s, e, "payments"))
+        'r' => len == 6u64 && fence_eq_ci(bs, s, e, "refund")
+        's' => (len == 6u64 && fence_eq_ci(bs, s, e, "stripe"))
+            || (len == 9u64 && fence_eq_ci(bs, s, e, "subscribe"))
+        'w' => len == 6u64 && fence_eq_ci(bs, s, e, "wallet")
         _ => false
     }
 }
 
-priv fn is_sensitive_query_key(key: str) -> bool {
-    match key {
-        "token" | "code" | "key" | "api_key" | "apikey" | "secret"
-        | "password" | "passwd" | "session" | "auth" | "card" | "cvv"
-        | "access_token" | "refresh_token" | "client_secret" => true
+priv fn is_sensitive_query_key_range(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len < 3u64 || len > 13u64 { return false }
+    match fence_lower_b(bs[s]) {
+        'a' => (len == 4u64 && fence_eq_ci(bs, s, e, "auth"))
+            || (len == 6u64 && fence_eq_ci(bs, s, e, "apikey"))
+            || (len == 7u64 && fence_eq_ci(bs, s, e, "api_key"))
+            || (len == 12u64 && fence_eq_ci(bs, s, e, "access_token"))
+        'c' => (len == 3u64 && fence_eq_ci(bs, s, e, "cvv"))
+            || (len == 4u64 && (fence_eq_ci(bs, s, e, "code") || fence_eq_ci(bs, s, e, "card")))
+            || (len == 13u64 && fence_eq_ci(bs, s, e, "client_secret"))
+        'k' => len == 3u64 && fence_eq_ci(bs, s, e, "key")
+        'p' => (len == 6u64 && fence_eq_ci(bs, s, e, "passwd"))
+            || (len == 8u64 && fence_eq_ci(bs, s, e, "password"))
+        'r' => len == 13u64 && fence_eq_ci(bs, s, e, "refresh_token")
+        's' => (len == 6u64 && fence_eq_ci(bs, s, e, "secret"))
+            || (len == 7u64 && fence_eq_ci(bs, s, e, "session"))
+        't' => len == 5u64 && fence_eq_ci(bs, s, e, "token")
         _ => false
     }
 }
 
-priv fn split_surface_tokens(text: str) -> Vec<str> {
-    let lower = std.text.ascii_lower_str(text)
-    let out: Vec<str> = []
-    let bs: [u8] = lower
-    let start: u64 = 0u64
-    let i: u64 = 0u64
-    while i <= bs.len {
-        let is_sep = i == bs.len || bs[i] == '/' || bs[i] == '.' || bs[i] == '_'
+priv fn scan_segment_tokens(
+    bs: [u8],
+    seg_s: u64,
+    seg_e: u64,
+    want_pay: bool,
+    is_mutation: bool,
+) -> (u64, u64) {
+    let matched = if want_pay {
+        is_payment_token_range(bs, seg_s, seg_e, is_mutation)
+    } else {
+        is_auth_token_range(bs, seg_s, seg_e)
+    }
+    if matched { return (seg_s, seg_e) }
+    let dash = std.bytes.find_byte(bs, seg_s, seg_e, '-')
+    if dash >= seg_e { return (0u64, 0u64) }
+    let sub_s = seg_s
+    while sub_s < seg_e {
+        let sub_e = std.bytes.find_byte(bs, sub_s, seg_e, '-')
+        if sub_e > sub_s {
+            let sub_ok = if want_pay {
+                is_payment_token_range(bs, sub_s, sub_e, is_mutation)
+            } else {
+                is_auth_token_range(bs, sub_s, sub_e)
+            }
+            if sub_ok { return (sub_s, sub_e) }
+        }
+        sub_s = if sub_e < seg_e { sub_e + 1u64 } else { seg_e }
+    }
+    (0u64, 0u64)
+}
+
+priv fn scan_surface_range(
+    bs: [u8],
+    s: u64,
+    e: u64,
+    want_pay: bool,
+    is_mutation: bool,
+) -> (u64, u64) {
+    let start = s
+    let i = s
+    while i <= e {
+        let is_sep = i == e || bs[i] == '/' || bs[i] == '.' || bs[i] == '_'
         if is_sep {
             if i > start {
-                let seg = lower[start..i].clone()
-                out.push(seg.clone())
-                if seg.contains("-") {
-                    for sub in std.text.split(seg, "-") {
-                        if !sub.is_empty() { out.push(sub.clone()) }
-                    }
-                }
+                let (ms, me) = scan_segment_tokens(bs, start, i, want_pay, is_mutation)
+                if me > ms { return (ms, me) }
             }
             start = i + 1u64
         }
         i += 1u64
     }
-    out
+    (0u64, 0u64)
 }
 
-priv fn find_auth_surface(host: str, path: str) -> str {
-    for tok in split_surface_tokens(host) {
-        if is_auth_surface_token(tok) { return tok.clone() }
+priv fn find_sensitive_query_range(bs: [u8], qs: u64, qe: u64) -> (u64, u64) {
+    let pos = qs
+    while pos < qe {
+        let amp = std.bytes.find_byte(bs, pos, qe, '&')
+        if amp > pos {
+            let eq = std.bytes.find_byte(bs, pos, amp, '=')
+            let (ks, ke) = fence_trim_range(bs, pos, eq)
+            if ke > ks && is_sensitive_query_key_range(bs, ks, ke) {
+                return (ks, ke)
+            }
+        }
+        pos = if amp < qe { amp + 1u64 } else { qe }
     }
-    for tok in split_surface_tokens(path) {
-        if is_auth_surface_token(tok) { return tok.clone() }
-    }
-    ""
+    (0u64, 0u64)
 }
 
-priv fn find_payment_surface(host: str, path: str, is_mutation: bool) -> str {
-    for tok in split_surface_tokens(host) {
-        if is_payment_surface_token(tok, is_mutation) { return tok.clone() }
-    }
-    for tok in split_surface_tokens(path) {
-        if is_payment_surface_token(tok, is_mutation) { return tok.clone() }
-    }
-    ""
+priv fn is_mutating_method_ci(method: str) -> bool {
+    let bs: [u8] = method
+    let (s, e) = fence_trim_range(bs, 0u64, bs.len)
+    !(fence_eq_ci(bs, s, e, "get")
+        || fence_eq_ci(bs, s, e, "head")
+        || fence_eq_ci(bs, s, e, "options"))
 }
 
-priv fn find_sensitive_query_param(query: str) -> str {
-    if query.is_empty() { return "" }
-    for pair in std.text.split(query, "&") {
-        if pair.is_empty() { continue }
-        let eq = std.text.find(pair, "=") ?? pair.len()
-        let key = std.text.ascii_lower_str(std.text.trim(pair[0u64..eq].clone()))
-        if is_sensitive_query_key(key) { return key }
-    }
-    ""
-}
-
-priv fn check_host_ssrf_safety(url: str, parts: FenceUrlParts, allow_loopback_http: bool) -> Option<TlsFenceReport> {
-    if allow_loopback_http && parts.scheme == "http" && is_loopback_host(parts.host) {
+priv fn check_host_ssrf_safety(
+    url: str,
+    bs: [u8],
+    r: FenceUrlRanges,
+    allow_loopback_http: bool,
+) -> Option<TlsFenceReport> {
+    if allow_loopback_http && r.scheme_is_http && is_loopback_host_range(bs, r.host_s, r.host_e) {
         if bloodkit.browser.is_safe_navigation_url(url, true) {
             return .None
         }
@@ -217,30 +344,38 @@ pub fn check_public_only_tls_fence_for_method(
     has_cookies: bool,
     allow_loopback_http: bool,
 ) -> TlsFenceReport {
-    let .Some(parts) = split_fence_url(url) else {
+    let bs: [u8] = url
+    let .Some(r) = parse_fence_url_ranges(bs) else {
         return fence_block(.BlockPrivateOrUnsafeHost, "invalid URL or unsupported scheme", false)
     }
-    if parts.authority.contains("@") {
+    if r.has_at {
         return fence_block(.BlockAuthOrSession, "URL userinfo credentials blocked on unaudited pure-Blood TLS", true)
     }
-    if check_host_ssrf_safety(url, parts.clone(), allow_loopback_http) is .Some(ssrf_block) {
+    if check_host_ssrf_safety(url, bs, r, allow_loopback_http) is .Some(ssrf_block) {
         return ssrf_block
     }
     if has_cookies || has_auth_headers(headers) {
         return fence_block(.BlockAuthOrSession, "auth/session headers or cookies blocked on unaudited pure-Blood TLS", true)
     }
-    let auth_hit = find_auth_surface(parts.host, parts.path)
-    if !auth_hit.is_empty() {
+    let (as1, ae1) = scan_surface_range(bs, r.host_s, r.host_e, false, false)
+    let (auth_s, auth_e) = if ae1 > as1 { (as1, ae1) } else { scan_surface_range(bs, r.path_s, r.path_e, false, false) }
+    if auth_e > auth_s {
+        let auth_hit = std.text.ascii_lower_str(url[auth_s..auth_e].clone())
         return fence_block(.BlockAuthOrSession, "auth/account/admin surface '${auth_hit}' blocked on unaudited pure-Blood TLS", true)
     }
-    let is_mutation = bloodkit.http.is_mutating_method(std.text.ascii_upper_str(std.text.trim(method)))
-    let pay_hit = find_payment_surface(parts.host, parts.path, is_mutation)
-    if !pay_hit.is_empty() {
+    let is_mutation = is_mutating_method_ci(method)
+    let (ps1, pe1) = scan_surface_range(bs, r.host_s, r.host_e, true, is_mutation)
+    let (pay_s, pay_e) = if pe1 > ps1 { (ps1, pe1) } else { scan_surface_range(bs, r.path_s, r.path_e, true, is_mutation) }
+    if pay_e > pay_s {
+        let pay_hit = std.text.ascii_lower_str(url[pay_s..pay_e].clone())
         return fence_block(.BlockPaymentOrBilling, "payment/billing surface '${pay_hit}' blocked on unaudited pure-Blood TLS", true)
     }
-    let q_hit = find_sensitive_query_param(parts.query)
-    if !q_hit.is_empty() {
-        return fence_block(.BlockSensitiveQuery, "sensitive query parameter '${q_hit}' blocked on unaudited pure-Blood TLS", true)
+    if r.query_e > r.query_s {
+        let (qs, qe) = find_sensitive_query_range(bs, r.query_s, r.query_e)
+        if qe > qs {
+            let q_hit = std.text.ascii_lower_str(url[qs..qe].clone())
+            return fence_block(.BlockSensitiveQuery, "sensitive query parameter '${q_hit}' blocked on unaudited pure-Blood TLS", true)
+        }
     }
     fence_allow("public non-sensitive URL allowed for pure-Blood crawl")
 }

@@ -98,6 +98,65 @@ priv fn lower_slice_to_str(bs: [u8], start: u64, end: u64) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+priv fn intern_c_header_name(bs: [u8], s: u64, e: u64, len: u64) -> str {
+    if len == 10u64 && eq_ci_range(bs, s, e, "connection") { return "connection" }
+    if len == 14u64 && eq_ci_range(bs, s, e, "content-length") { return "content-length" }
+    if len == 12u64 && eq_ci_range(bs, s, e, "content-type") { return "content-type" }
+    if len == 6u64 && eq_ci_range(bs, s, e, "cookie") { return "cookie" }
+    ""
+}
+
+priv fn intern_other_header_name(bs: [u8], s: u64, e: u64, len: u64, c0: u8) -> str {
+    if c0 == 'o' && len == 6u64 && eq_ci_range(bs, s, e, "origin") { return "origin" }
+    if c0 == 'r' && len == 7u64 && eq_ci_range(bs, s, e, "referer") { return "referer" }
+    if c0 == 't' && len == 17u64 && eq_ci_range(bs, s, e, "transfer-encoding") { return "transfer-encoding" }
+    if c0 == 's' && len == 14u64 && eq_ci_range(bs, s, e, "sec-fetch-site") { return "sec-fetch-site" }
+    if c0 == 'u' && len == 10u64 && eq_ci_range(bs, s, e, "user-agent") { return "user-agent" }
+    ""
+}
+
+priv fn intern_header_name(bs: [u8], s: u64, e: u64) -> str {
+    let len = e - s
+    if len < 4u64 || len > 17u64 { return lower_slice_to_str(bs, s, e) }
+    let c0 = lower_byte(bs[s])
+    if c0 == 'h' && len == 4u64 && eq_ci_range(bs, s, e, "host") { return "host" }
+    if c0 == 'c' {
+        let hit = intern_c_header_name(bs, s, e, len)
+        if !hit.is_empty() { return hit }
+        return lower_slice_to_str(bs, s, e)
+    }
+    if c0 == 'a' {
+        if len == 13u64 && eq_ci_range(bs, s, e, "authorization") { return "authorization" }
+        if len == 6u64 && eq_ci_range(bs, s, e, "accept") { return "accept" }
+        return lower_slice_to_str(bs, s, e)
+    }
+    let hit = intern_other_header_name(bs, s, e, len, c0)
+    if !hit.is_empty() { hit } else { lower_slice_to_str(bs, s, e) }
+}
+
+priv fn intern_header_val(raw: str, bs: [u8], vs: u64, ve: u64) -> str {
+    let len = ve - vs
+    if len == 10u64 && slice_eq_lit(bs, vs, ve, "keep-alive") { return "keep-alive" }
+    if len == 5u64 && slice_eq_lit(bs, vs, ve, "close") { return "close" }
+    if len == 11u64 && slice_eq_lit(bs, vs, ve, "same-origin") { return "same-origin" }
+    if len == 16u64 && slice_eq_lit(bs, vs, ve, "application/json") { return "application/json" }
+    if len == 4u64 && slice_eq_lit(bs, vs, ve, "none") { return "none" }
+    raw[vs..ve].clone()
+}
+
+priv fn lower_or_reuse_val(val: str, bs: [u8], vs: u64, ve: u64) -> str {
+    let len = ve - vs
+    if len == 11u64 && eq_ci_range(bs, vs, ve, "same-origin") { return "same-origin" }
+    if len == 4u64 && eq_ci_range(bs, vs, ve, "none") { return "none" }
+    let i = vs
+    while i < ve {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' { return lower_slice_to_str(bs, vs, ve) }
+        i += 1u64
+    }
+    val.clone()
+}
+
 @inline
 priv fn slice_eq_lit(bs: [u8], start: u64, end: u64, lit: str) -> bool {
     let lb: [u8] = lit
@@ -164,10 +223,10 @@ priv fn apply_c_header(
     }
 }
 
-priv fn set_unique_lower(mut seen: bool, mut dst: str, bs: [u8], vs: u64, ve: u64, mut err: Option<ParseError>) {
+priv fn set_unique_lower(mut seen: bool, mut dst: str, val: str, bs: [u8], vs: u64, ve: u64, mut err: Option<ParseError>) {
     if seen { err = .Some(.BadRequest); return }
     seen = true
-    dst = lower_slice_to_str(bs, vs, ve)
+    dst = lower_or_reuse_val(val, bs, vs, ve)
 }
 
 priv fn set_unique_raw(mut seen: bool, mut dst: str, val: str, mut err: Option<ParseError>) {
@@ -178,7 +237,7 @@ priv fn set_unique_raw(mut seen: bool, mut dst: str, val: str, mut err: Option<P
 
 priv fn apply_sec_header(mut h: ParsedHead, name: str, c0: u8, nlen: u64, bs: [u8], vs: u64, ve: u64, val: str) {
     if c0 == 'o' && nlen == 6u64 && name == "origin" {
-        set_unique_lower(mut h.seen_origin, mut h.origin, bs, vs, ve, mut h.err)
+        set_unique_lower(mut h.seen_origin, mut h.origin, val, bs, vs, ve, mut h.err)
     } else if c0 == 't' && nlen == 17u64 && name == "transfer-encoding" {
         h.err = .Some(.Smuggling)
     } else if c0 == 'a' && nlen == 13u64 && name == "authorization" {
@@ -186,7 +245,7 @@ priv fn apply_sec_header(mut h: ParsedHead, name: str, c0: u8, nlen: u64, bs: [u
     } else if c0 == 'r' && nlen == 7u64 && name == "referer" {
         set_unique_raw(mut h.seen_referer, mut h.referer, val, mut h.err)
     } else if c0 == 's' && nlen == 14u64 && name == "sec-fetch-site" {
-        set_unique_lower(mut h.seen_fetch_site, mut h.fetch_site, bs, vs, ve, mut h.err)
+        set_unique_lower(mut h.seen_fetch_site, mut h.fetch_site, val, bs, vs, ve, mut h.err)
     }
 }
 
@@ -205,7 +264,7 @@ priv fn apply_known_header(
     if c0 == 'h' && nlen == 4u64 && name == "host" {
         if h.seen_host { h.err = .Some(.Smuggling); return }
         h.seen_host = true
-        h.host = lower_slice_to_str(bs, vs, ve)
+        h.host = lower_or_reuse_val(val, bs, vs, ve)
         return
     }
     if c0 == 'c' {
@@ -228,8 +287,8 @@ priv fn parse_header_line(
     if !bytes_valid_header_name(bs, start, colon) { h.err = .Some(.HeaderInjection); return }
     let (vs, ve) = trim_bounds(bs, colon + 1u64, end)
     if !bytes_valid_header_value(bs, vs, ve) { h.err = .Some(.HeaderInjection); return }
-    let name = lower_slice_to_str(bs, start, colon)
-    let val = raw[vs..ve].clone()
+    let name = intern_header_name(bs, start, colon)
+    let val = intern_header_val(raw, bs, vs, ve)
     apply_known_header(mut h, name, bs, vs, ve, val, max_body_bytes)
     h.headers.push(HttpHeader { name: move name, value: move val })
 }

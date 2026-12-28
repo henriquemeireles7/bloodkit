@@ -268,3 +268,18 @@ test "red-team proc: timeout overflow clamping, /proc u64 overflow saturation, e
         assert truncated && cut == "ab"
     }
 }
+
+test "cl-8188: capture_scrubbed_env snapshot strips sensitive vars and reuses cleanly" {
+    provide { std.sys.Host } {
+        let snap = capture_scrubbed_env()
+        let pairs = scrubbed_env_pairs(snap)
+        for entry in pairs {
+            let eq = std.text.find(entry, "=") ?? entry.len()
+            let key = entry[0u64..eq].clone()
+            assert !is_sensitive_env_key(key)
+        }
+        let cmd = std.sys.command("true")
+        apply_scrubbed_env(mut cmd, snap)
+        assert cmd.env is .Some(_)
+    }
+}

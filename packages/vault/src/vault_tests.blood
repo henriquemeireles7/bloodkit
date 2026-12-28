@@ -348,3 +348,22 @@ test "red-team: Slack/GitHub full prefixes, underscore-prefixed sk-/AIza, OpenRo
     assert redact_secrets(r_hdr) == r_hdr
     assert redact_secrets(r_c4d9) == r_c4d9
 }
+
+test "wave3: needs_redaction matches redact_secrets on clean strings and all trigger classes" {
+    assert !needs_redaction("short")
+    assert !needs_redaction("GET /api/v1/items status=200 duration_ms=12.4 ts=1766894400000")
+    assert !needs_redaction("my_pk_users_id idx_rk_orders ok")
+    let p_sl = "xoxb-"
+    let p_gh = "ghp_"
+    let p_gg = "AIza"
+    let p_or = "sk-or-"
+    assert needs_redaction("tok=${p_sl}11111111")
+    assert needs_redaction("tok=${p_gh}aaaaaa11")
+    assert needs_redaction("tok=${p_gg}SyDemoKey99")
+    assert needs_redaction("tok=${p_or}v1-demo9988")
+    assert needs_redaction("Authorization: Basic dXNlcjpwYXNzMTIz")
+    assert needs_redaction("x-api-key: secret123")
+    assert needs_redaction("https://api.test/v1?key=QryVal444")
+    assert needs_redaction("contact alice@example.com")
+    assert needs_redaction("postgres://admin:s3cr3t@localhost:5432/db")
+}

@@ -229,14 +229,7 @@ pub fn is_mutating_method(method: str) -> bool {
     method != "GET" && method != "HEAD" && method != "OPTIONS"
 }
 
-/// CSRF guard for mutating HTTP verbs using Bearer token, Sec-Fetch-Site, Origin & Referer.
-pub fn is_trusted_origin_or_referer(req: HttpRequest, cfg: ServerConfig) -> bool {
-    if !cfg.api_token.is_empty() && bearer_matches(req.auth_header, cfg.api_token) {
-        return true
-    }
-    if !is_allowed_host(req.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
-        return false
-    }
+priv fn check_csrf_after_host(req: HttpRequest, cfg: ServerConfig) -> bool {
     if !req.fetch_site.is_empty() {
         let fb: [u8] = req.fetch_site
         let (fs, fe) = trim_ws_range(fb, 0u64, fb.len)
@@ -254,6 +247,17 @@ pub fn is_trusted_origin_or_referer(req: HttpRequest, cfg: ServerConfig) -> bool
         return false
     }
     true
+}
+
+/// CSRF guard for mutating HTTP verbs using Bearer token, Sec-Fetch-Site, Origin & Referer.
+pub fn is_trusted_origin_or_referer(req: HttpRequest, cfg: ServerConfig) -> bool {
+    if !cfg.api_token.is_empty() && bearer_matches(req.auth_header, cfg.api_token) {
+        return true
+    }
+    if !is_allowed_host(req.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
+        return false
+    }
+    check_csrf_after_host(req, cfg)
 }
 
 pub fn is_safe_request_path(path: str) -> bool {
@@ -281,11 +285,17 @@ pub fn check_request_security(req: HttpRequest, cfg: ServerConfig) -> Option<Htt
     if !is_allowed_host(req.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
         return .Some(error_response(403u16, "Forbidden: untrusted Host header"))
     }
-    if is_mutating_method(req.method) && !is_trusted_origin_or_referer(req, cfg) {
-        return .Some(error_response(403u16, "Forbidden: untrusted Origin or Referer"))
-    }
-    if !req.origin.is_empty() && !is_trusted_origin_or_referer(req, cfg) {
-        return .Some(error_response(403u16, "Forbidden: cross-site Origin"))
+    let mutating = is_mutating_method(req.method)
+    let has_origin = !req.origin.is_empty()
+    if mutating || has_origin {
+        let trusted = (!cfg.api_token.is_empty() && bearer_matches(req.auth_header, cfg.api_token))
+            || check_csrf_after_host(req, cfg)
+        if !trusted {
+            return .Some(error_response(
+                403u16,
+                if mutating { "Forbidden: untrusted Origin or Referer" } else { "Forbidden: cross-site Origin" },
+            ))
+        }
     }
     .None
 }

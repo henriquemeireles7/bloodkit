@@ -448,3 +448,14 @@ test "probe_cdp_version over live loopback TCP socket and OS-masked ws_encode_cl
         assert std.text.from_utf8(dec.payload)? == "{\"id\":9,\"method\":\"Runtime.evaluate\",\"params\":{}}"
     }
 }
+
+test "wave3 defense-in-depth: validate_bareweb_final_url rejects SSRF/metadata/loopback redirects" {
+    assert validate_bareweb_final_url("https://docs.example.org/final", false) is .Ok("https://docs.example.org/final")
+    assert validate_bareweb_final_url("  https://example.com/ok  ", false) is .Ok("https://example.com/ok")
+    assert validate_bareweb_final_url("", false) is .Err(_)
+    assert validate_bareweb_final_url("http://169.254.169.254/latest/meta-data/", false) is .Err(_)
+    assert validate_bareweb_final_url("http://127.0.0.1:8080/admin", false) is .Err(_)
+    assert validate_bareweb_final_url("http://127.0.0.1:8080/preview", true) is .Ok("http://127.0.0.1:8080/preview")
+    assert validate_bareweb_final_url("file:///etc/passwd", true) is .Err(_)
+    assert validate_bareweb_final_url("http://[::ffff:127.0.0.1]/admin", false) is .Err(_)
+}

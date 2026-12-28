@@ -220,6 +220,16 @@ priv fn append_runtime_limits(mut args: Vec<str>, cfg: BarewebConfig) {
     if cfg.stats { args.push("--stats") }
 }
 
+/// Defense-in-depth post-flight URL validator for Tier-1 `bareweb` redirect targets.
+/// Rejects empty, non-HTTP(S), private/link-local/metadata, or disallowed loopback final URLs.
+pub fn validate_bareweb_final_url(final_url: str, allow_loopback: bool) -> Result<str, BrowserError> {
+    let trimmed = final_url.trim()
+    if trimmed.is_empty() || !is_safe_navigation_url(trimmed, allow_loopback) {
+        return .Err(browser_err("unsafe_final_url", "bareweb post-flight final URL rejected by SSRF/URL guard"))
+    }
+    .Ok(trimmed)
+}
+
 /// Builds verified CLI arguments for 1-call `bareweb --headless --dump <fmt> <url>`.
 pub fn build_bareweb_dump_args(
     url: str,

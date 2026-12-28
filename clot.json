@@ -71,7 +71,7 @@
         "packages/mcp/"
       ],
       "timeout_s": 600,
-      "min_tests": 5
+      "min_tests": 40
     },
     {
       "id": "test-storage",
@@ -85,7 +85,7 @@
         "packages/queue/"
       ],
       "timeout_s": 600,
-      "min_tests": 3
+      "min_tests": 29
     },
     {
       "id": "test-web",
@@ -100,7 +100,7 @@
         "packages/extract/"
       ],
       "timeout_s": 600,
-      "min_tests": 4
+      "min_tests": 54
     },
     {
       "id": "test-crawl",
@@ -119,7 +119,7 @@
         "packages/extract/"
       ],
       "timeout_s": 600,
-      "min_tests": 2
+      "min_tests": 7
     },
     {
       "id": "bandage",
@@ -148,7 +148,7 @@
         "bandage",
         "clot-check"
       ],
-      "min_tests": 14
+      "min_tests": 130
     }
   ],
   "merge_queue": {
