@@ -242,7 +242,8 @@ priv fn is_html_content_type(ct: str) -> bool {
 
 priv fn extract_http_body(url: str, resp: bloodkit.http.ClientResponse) -> clot.lib.html.HtmlExtract {
     let ct = bloodkit.http.response_header(resp, "content-type")
-    let body_bs: [u8] = resp.body
+    let fallback_bs: [u8] = resp.body
+    let body_bs = if !resp.body_bytes.is_empty() { resp.body_bytes.view_of() } else { fallback_bs }
     if is_html_content_type(ct) {
         let (_, decoded) = decode_html_bytes(ct, body_bs)
         return clot.lib.html.html_to_markdown(decoded)

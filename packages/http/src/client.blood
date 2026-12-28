@@ -188,12 +188,15 @@ pub fn decode_content_encoding(raw: [u8], encoding: str, max_bytes: u64) -> Resu
     .Err("unsupported Content-Encoding")
 }
 
-priv fn parse_response_headers_block(
-    head_str: str,
-    bs: [u8],
-    sep: u64,
-) -> Result<(u16, str, Vec<HttpHeader>), str> {
-    let line0_end = std.bytes.find_byte(bs, 0u64, sep, 10u8)
+priv struct ParsedResponseHeaders {
+    status: u16
+    status_text: str
+    headers: Vec<HttpHeader>
+    is_chunked: bool
+    content_encoding: str
+}
+
+priv fn parse_response_status_line(bs: [u8], line0_end: u64) -> Result<(u16, str), str> {
     let (s0, e0) = trim_ws_range(bs, 0u64, line0_end)
     if s0 >= e0 || range_has_ctl(bs, s0, e0) { return .Err("empty or invalid HTTP response") }
     let sp1 = std.bytes.find_byte(bs, s0, e0, 32u8)
@@ -208,36 +211,49 @@ priv fn parse_response_headers_block(
     if code_u16 < 100u16 || code_u16 > 599u16 { return .Err("status code out of range") }
     let status_text = if sp2 < ae {
         let (ts, te) = trim_ws_range(bs, sp2 + 1u64, ae)
-        head_str[ts..te].clone()
+        std.text.from_utf8_lossy(bs[ts..te])
     } else {
         ""
     }
-    let headers: Vec<HttpHeader> = Vec.with_capacity(8u64)
+    .Ok((code_u16, status_text))
+}
+
+priv fn parse_response_headers_block(
+    bs: [u8],
+    sep: u64,
+) -> Result<ParsedResponseHeaders, str> {
+    let line0_end = std.bytes.find_byte(bs, 0u64, sep, 10u8)
+    let (code_u16, status_text) = parse_response_status_line(bs, line0_end)?
+    let headers: Vec<HttpHeader> = Vec.with_capacity(16u64)
+    let is_chunked = false
+    let content_encoding = ""
     let pos = if line0_end < sep { line0_end + 1u64 } else { sep }
     while pos < sep {
         let lf = std.bytes.find_byte(bs, pos, sep, 10u8)
         let (ls, le) = trim_ws_range(bs, pos, lf)
-        if ls < le {
-            let ci = std.bytes.find_byte(bs, ls, le, 58u8)
-            if ci > ls && ci < le {
-                let (ns, ne) = trim_ws_range(bs, ls, ci)
-                let (vs, ve) = trim_ws_range(bs, ci + 1u64, le)
-                headers.push(HttpHeader {
-                    name: lower_slice_to_str(bs, ns, ne),
-                    value: head_str[vs..ve].clone(),
-                })
-            }
-        }
         pos = if lf < sep { lf + 1u64 } else { sep }
+        if ls >= le { continue }
+        let ci = std.bytes.find_byte(bs, ls, le, 58u8)
+        if ci <= ls || ci >= le { continue }
+        let (ns, ne) = trim_ws_range(bs, ls, ci)
+        let (vs, ve) = trim_ws_range(bs, ci + 1u64, le)
+        let hname = lower_slice_to_str(bs, ns, ne)
+        let hval = std.text.from_utf8_lossy(bs[vs..ve])
+        let nlen = ne - ns
+        if nlen == 17u64 && hname == "transfer-encoding" && ascii_lower_str(hval).contains("chunked") {
+            is_chunked = true
+        } else if nlen == 16u64 && hname == "content-encoding" && content_encoding.is_empty() {
+            content_encoding = hval.clone()
+        }
+        headers.push(HttpHeader { name: move hname, value: move hval })
     }
-    .Ok((code_u16, status_text, headers))
-}
-
-priv fn find_header_value(headers: [HttpHeader], lower_name: str) -> str {
-    for h in headers {
-        if h.name == lower_name { return h.value.clone() }
-    }
-    ""
+    .Ok(ParsedResponseHeaders {
+        status: code_u16,
+        status_text: status_text,
+        headers: headers,
+        is_chunked: is_chunked,
+        content_encoding: content_encoding,
+    })
 }
 
 priv fn copy_slice_to_vec(bs: [u8]) -> Vec<u8> {
@@ -276,19 +292,15 @@ pub fn parse_client_response_bytes_with(
 ) -> Result<ClientResponse, str> {
     let cap = if max_body_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { max_body_bytes }
     let .Some(sep) = find_crlf_crlf_fast(raw) else { return .Err("malformed HTTP response") }
-    let head_str = std.text.from_utf8_lossy(raw[0u64..sep])
-    let (code_u16, status_text, headers) = parse_response_headers_block(head_str, raw, sep)?
+    let head = parse_response_headers_block(raw, sep)?
     let body_raw = raw[(sep + 4u64)..raw.len]
-    let te = ascii_lower_str(find_header_value(headers.view_of(), "transfer-encoding"))
-    let is_chunked = te.contains("chunked")
-    let ce = find_header_value(headers.view_of(), "content-encoding").trim()
-    let has_ce = !ce.is_empty() && ascii_lower_str(ce) != "identity"
-    let body_bytes = decode_response_body_bytes(body_raw, is_chunked, ce, has_ce, cap)?
+    let has_ce = !head.content_encoding.is_empty() && ascii_lower_str(head.content_encoding) != "identity"
+    let body_bytes = decode_response_body_bytes(body_raw, head.is_chunked, head.content_encoding, has_ce, cap)?
     let body = if raw_bytes_only { "" } else { std.text.from_utf8_lossy(body_bytes.view_of()) }
     .Ok(ClientResponse {
-        status: code_u16,
-        status_text: status_text,
-        headers: headers,
+        status: head.status,
+        status_text: head.status_text,
+        headers: head.headers,
         body: body,
         body_bytes: move body_bytes,
     })

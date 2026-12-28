@@ -85,6 +85,20 @@ pub fn ws_verify_accept(key_b64: str, accept_header: str) -> bool {
     std.crypto.ct_eq(expected.view_of(), actual.view_of())
 }
 
+@inline
+priv fn build_ws_mask_arr(mask_key: [u8; 4]) -> [u8; 32] {
+    let m0 = mask_key[0u64]
+    let m1 = mask_key[1u64]
+    let m2 = mask_key[2u64]
+    let m3 = mask_key[3u64]
+    [
+        m0, m1, m2, m3, m0, m1, m2, m3,
+        m0, m1, m2, m3, m0, m1, m2, m3,
+        m0, m1, m2, m3, m0, m1, m2, m3,
+        m0, m1, m2, m3, m0, m1, m2, m3,
+    ]
+}
+
 /// Applies 4-byte WebSocket XOR mask from `src[src_off..src_off+len]` into `dst[dst_off..]`
 /// using 32-byte AVX2 SIMD vectors for full blocks and a scalar tail for `< 32` bytes.
 priv fn xor_mask_simd_into(
@@ -95,17 +109,7 @@ priv fn xor_mask_simd_into(
     mut dst: [u8],
     dst_off: u64,
 ) {
-    let m0 = mask_key[0u64]
-    let m1 = mask_key[1u64]
-    let m2 = mask_key[2u64]
-    let m3 = mask_key[3u64]
-    let mask_arr: [u8; 32] = [
-        m0, m1, m2, m3, m0, m1, m2, m3,
-        m0, m1, m2, m3, m0, m1, m2, m3,
-        m0, m1, m2, m3, m0, m1, m2, m3,
-        m0, m1, m2, m3, m0, m1, m2, m3,
-    ]
-    let mv = std.simd.u8x32.from_array(mask_arr)
+    let mv = std.simd.u8x32.from_array(build_ws_mask_arr(mask_key))
     let i: u64 = 0u64
     while i + 32u64 <= len {
         let chunk = std.simd.u8x32.load_slice(src, src_off + i)
@@ -118,8 +122,67 @@ priv fn xor_mask_simd_into(
     }
 }
 
-/// Encodes a masked RFC 6455 client frame with explicit opcode and 4-byte masking key.
-pub fn ws_encode_client_frame_op_with_mask(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> Vec<u8> {
+/// Applies 4-byte WebSocket XOR mask in-place on `buf[off..off+len]` using 32-byte AVX2 SIMD.
+pub fn xor_mask_simd_inplace(
+    mut buf: [u8],
+    off: u64,
+    len: u64,
+    mask_key: [u8; 4],
+) {
+    let mv = std.simd.u8x32.from_array(build_ws_mask_arr(mask_key))
+    let i: u64 = 0u64
+    while i + 32u64 <= len {
+        let chunk = std.simd.u8x32.load_slice(buf, off + i)
+        std.simd.u8x32.store_slice(chunk ^ mv, mut buf, off + i)
+        i += 32u64
+    }
+    while i < len {
+        buf[off + i] = buf[off + i] ^ mask_key[i & 3u64]
+        i += 1u64
+    }
+}
+
+/// Finalizes a pre-reserved WebSocket client frame in-place.
+/// Caller MUST have reserved 14 leading header bytes (`0..14`) before appending payload bytes.
+/// Returns the start offset (`0`, `6`, or `8`) where the complete RFC 6455 frame begins.
+pub fn ws_finalize_reserved_frame_inplace(
+    mut buf: std.bytes.Bytes,
+    opcode: u8,
+    mask_key: [u8; 4],
+) -> u64 {
+    let total = buf.len()
+    let n = if total >= 14u64 { total - 14u64 } else { 0u64 }
+    let extra = if n < 126u64 { 0u64 } else if n <= 65535u64 { 2u64 } else { 8u64 }
+    let hdr_len = 2u64 + extra + 4u64
+    let start = 14u64 - hdr_len
+    buf.set(start, 0x80u8 | (opcode & 0x0Fu8))
+    if n < 126u64 {
+        buf.set(start + 1u64, 0x80u8 | n.to_u8())
+    } else if n <= 65535u64 {
+        buf.set(start + 1u64, 0x80u8 | 126u8)
+        buf.put_u16_be(start + 2u64, n.to_u16())
+    } else {
+        buf.set(start + 1u64, 0x80u8 | 127u8)
+        buf.put_u64_be(start + 2u64, n)
+    }
+    buf.copy_from_slice(start + 2u64 + extra, mask_key, 0u64, 4u64)
+    if n > 0u64 {
+        xor_mask_simd_inplace(mut buf.slice_mut(0u64, total), 14u64, n, mask_key)
+    }
+    start
+}
+
+/// Generates a fresh 4-byte OS cryptographic WebSocket masking key.
+pub fn ws_random_mask_key() -> [u8; 4] needs { std.sys.Random } fails { BrowserError } {
+    let r = try std.sys.Random.bytes(4u64)
+    let .Ok(bs) = r else {
+        fail browser_err("rng_failed", "failed generating WebSocket mask bytes")
+    }
+    [bs[0u64], bs[1u64], bs[2u64], bs[3u64]]
+}
+
+/// Encodes a masked RFC 6455 client frame into `std.bytes.Bytes` (zero extra copy for `send_from`).
+pub fn ws_encode_client_frame_op_bytes_with_mask(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> std.bytes.Bytes {
     let n = payload.len
     let extra = if n < 126u64 { 0u64 } else if n <= 65535u64 { 2u64 } else { 8u64 }
     let hdr_len = 2u64 + extra + 4u64
@@ -139,7 +202,12 @@ pub fn ws_encode_client_frame_op_with_mask(opcode: u8, payload: [u8], mask_key: 
     if n > 0u64 {
         xor_mask_simd_into(payload, 0u64, n, mask_key, mut out.slice_mut(0u64, total), hdr_len)
     }
-    std.bytes.Bytes.into_vec(move out)
+    move out
+}
+
+/// Encodes a masked RFC 6455 client frame with explicit opcode and 4-byte masking key.
+pub fn ws_encode_client_frame_op_with_mask(opcode: u8, payload: [u8], mask_key: [u8; 4]) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(ws_encode_client_frame_op_bytes_with_mask(opcode, payload, mask_key))
 }
 
 /// Encodes a masked RFC 6455 client text frame with an explicit 4-byte masking key.
@@ -147,14 +215,24 @@ pub fn ws_encode_client_frame_with_mask(payload: [u8], mask_key: [u8; 4]) -> Vec
     ws_encode_client_frame_op_with_mask(WS_OP_TEXT, payload, mask_key)
 }
 
-/// Encodes a masked RFC 6455 client frame with explicit opcode using OS cryptographic randomness.
-pub fn ws_encode_client_frame_op(opcode: u8, payload: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BrowserError } {
+/// Encodes a masked RFC 6455 client frame into `std.bytes.Bytes` using OS cryptographic randomness.
+pub fn ws_encode_client_frame_op_bytes(opcode: u8, payload: [u8]) -> std.bytes.Bytes needs { std.sys.Random } fails { BrowserError } {
     let r = try std.sys.Random.bytes(4u64)
     let .Ok(bs) = r else {
         fail browser_err("rng_failed", "failed generating WebSocket mask bytes")
     }
     let mask: [u8; 4] = [bs[0u64], bs[1u64], bs[2u64], bs[3u64]]
-    ws_encode_client_frame_op_with_mask(opcode, payload, mask)
+    ws_encode_client_frame_op_bytes_with_mask(opcode, payload, mask)
+}
+
+/// Encodes a masked RFC 6455 client text frame into `std.bytes.Bytes` using OS cryptographic randomness.
+pub fn ws_encode_client_frame_bytes(payload: [u8]) -> std.bytes.Bytes needs { std.sys.Random } fails { BrowserError } {
+    ws_encode_client_frame_op_bytes(WS_OP_TEXT, payload)?
+}
+
+/// Encodes a masked RFC 6455 client frame with explicit opcode using OS cryptographic randomness.
+pub fn ws_encode_client_frame_op(opcode: u8, payload: [u8]) -> Vec<u8> needs { std.sys.Random } fails { BrowserError } {
+    std.bytes.Bytes.into_vec(ws_encode_client_frame_op_bytes(opcode, payload)?)
 }
 
 /// Encodes a masked RFC 6455 client text frame using OS cryptographic randomness.

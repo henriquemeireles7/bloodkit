@@ -1,6 +1,7 @@
 namespace bloodkit.browser
 
 pub const CDP_MAX_RESPONSE_BYTES: u64 = 65_536u64
+pub const LIVE_BROWSER_SKIP_MARKER: str = "BLOODKIT_LIVE_BROWSER_SKIPPED"
 
 @derive(Eq, Show)
 pub struct BrowserError {
@@ -172,6 +173,37 @@ pub fn discover_browser_for(backend: BrowserBackend) -> Option<str> needs { std.
 /// Playwright cache (`chromium_headless_shell` / `chromium`), macOS `/Applications`, or `PATH`.
 pub fn discover_browser() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     discover_browser_for(.Chromium)
+}
+
+/// Returns true when `BLOODKIT_REQUIRE_LIVE_BROWSER` is set to `"1"`, `"true"`, or `"yes"`
+/// (case-insensitive, trimmed), instructing live-Chromium tests to fail closed instead of skipping.
+pub fn is_live_browser_required() -> bool needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("BLOODKIT_REQUIRE_LIVE_BROWSER") else { return false }
+    let v = std.text.lower(raw.trim())
+    v == "1" || v == "true" || v == "yes"
+}
+
+/// Discovers a local browser binary for `backend`, or loudly marks/fails when absent.
+/// - Found: returns `.Some(bin)`.
+/// - Missing + `BLOODKIT_REQUIRE_LIVE_BROWSER` enabled: emits `LIVE_BROWSER_SKIP_MARKER` to stderr
+///   and fails closed with `BrowserError { code: "live_browser_missing", .. }`.
+/// - Missing + not required: emits `LIVE_BROWSER_SKIP_MARKER` to stderr and returns `.None`.
+pub fn require_or_discover_browser_for(backend: BrowserBackend, label: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BrowserError } {
+    if discover_browser_for(backend) is .Some(bin) {
+        return .Some(bin)
+    }
+    if is_live_browser_required() {
+        std.sys.Stdio.eprintln("${LIVE_BROWSER_SKIP_MARKER}: ${label} REQUIRED (BLOODKIT_REQUIRE_LIVE_BROWSER=1) but no local Chromium binary found")
+        fail browser_err("live_browser_missing", "BLOODKIT_REQUIRE_LIVE_BROWSER=1 set, but no local Chromium binary found for ${label}")
+    }
+    std.sys.Stdio.eprintln("${LIVE_BROWSER_SKIP_MARKER}: ${label} (no local Chromium binary installed; set BLOODKIT_REQUIRE_LIVE_BROWSER=1 to fail closed)")
+    .None
+}
+
+/// Discovers a local Chromium binary, or loudly marks/fails when absent.
+/// Delegates to `require_or_discover_browser_for(.Chromium, label)?`.
+pub fn require_or_discover_browser(label: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BrowserError } {
+    require_or_discover_browser_for(.Chromium, label)?
 }
 
 /// Builds CDP launch arguments for either Chromium or `blood-browser`.

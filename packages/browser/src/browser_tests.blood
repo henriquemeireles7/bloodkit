@@ -478,3 +478,70 @@ test "cl-bd8e: engine killed at timeout_secs + grace returns timed_out, not spaw
         assert missing is .Err(e) && e.code == "spawn_failed"
     }
 }
+
+priv fn check_live_browser_required_env(val: str) -> bool fails { std.Malformed } {
+    let m = std.sys.EnvMap.from([("BLOODKIT_REQUIRE_LIVE_BROWSER", val.clone())])?
+    provide { std.sys.Env.Fixed(move m) } {
+        is_live_browser_required()
+    }
+}
+
+test "cl-836e: is_live_browser_required parses unset, falsy, and truthy env values" {
+    provide { std.sys.Env.Empty } {
+        assert !is_live_browser_required()
+    }
+    assert !check_live_browser_required_env("")?
+    assert !check_live_browser_required_env("0")?
+    assert !check_live_browser_required_env("false")?
+    assert !check_live_browser_required_env("FALSE")?
+    assert !check_live_browser_required_env("no")?
+    assert check_live_browser_required_env("1")?
+    assert check_live_browser_required_env(" 1 ")?
+    assert check_live_browser_required_env("true")?
+    assert check_live_browser_required_env("True")?
+    assert check_live_browser_required_env("YES")?
+    assert check_live_browser_required_env("  yes  ")?
+}
+
+test "cl-836e: require_or_discover_browser fails closed when required and marks loud skip when optional" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        // 1. Required + no browser on disk => MUST fail closed with live_browser_missing (never .Ok(.None))
+        let req_env = std.sys.EnvMap.from([("BLOODKIT_REQUIRE_LIVE_BROWSER", "1")])?
+        provide { std.sys.Env.Fixed(move req_env) } {
+            let res = try require_or_discover_browser_for(.Chromium, "test")
+            assert res is .Err(e) && e.code == "live_browser_missing" && e.message.contains("test")
+            let err_out = std.sys.Stdio.Capture.stderr_text()?
+            assert err_out.contains(LIVE_BROWSER_SKIP_MARKER)
+            assert err_out.contains("REQUIRED")
+
+            std.sys.Stdio.Capture.clear_stderr()
+            let res2 = try require_or_discover_browser("test-default")
+            assert res2 is .Err(e2) && e2.code == "live_browser_missing" && e2.message.contains("test-default")
+            assert std.sys.Stdio.Capture.stderr_text()?.contains(LIVE_BROWSER_SKIP_MARKER)
+        }
+
+        // 2. Optional (env unset) + no browser => returns .Ok(.None) and emits loud standardized marker
+        std.sys.Stdio.Capture.clear_stderr()
+        provide { std.sys.Env.Empty } {
+            let opt_res = try require_or_discover_browser_for(.Chromium, "test-optional")
+            assert opt_res is .Ok(.None)
+            let opt_err = std.sys.Stdio.Capture.stderr_text()?
+            assert opt_err.contains(LIVE_BROWSER_SKIP_MARKER)
+            assert opt_err.contains("BLOODKIT_REQUIRE_LIVE_BROWSER=1")
+        }
+
+        // 3. Required + explicit BLOODKIT_BROWSER_PATH file exists => succeeds silently with .Some(path)
+        std.sys.Stdio.Capture.clear_stderr()
+        let fake_bin = "/fake-chromium"
+        std.sys.write_text(fake_bin, "chromium-stub")?
+        let ok_env = std.sys.EnvMap.from([
+            ("BLOODKIT_REQUIRE_LIVE_BROWSER", "true"),
+            ("BLOODKIT_BROWSER_PATH", fake_bin.clone()),
+        ])?
+        provide { std.sys.Env.Fixed(move ok_env) } {
+            let found = require_or_discover_browser("test-found")?
+            assert found is .Some(p) && p == fake_bin
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+        }
+    }
+}

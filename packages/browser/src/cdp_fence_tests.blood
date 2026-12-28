@@ -53,12 +53,9 @@ priv fn serve_fence_fixture(listener: std.os.Fd, port: u16, probe_port: u16) nee
     }
 }
 
-test "cl-1e31: fenced Chromium refuses unsafe redirect hops and DNS answers, renders scripts + late XHR, opens no own connections" {
+test "cl-1e31 [live-chromium]: fenced Chromium refuses unsafe redirect hops and DNS answers, renders scripts + late XHR, opens no own connections" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if discover_browser() is .None {
-            std.sys.Stdio.eprintln("[cdp-fence] skipped: no local Chromium binary installed on this host")
-            return
-        }
+        if require_or_discover_browser("cdp-fence")?.is_none() { return }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -187,6 +184,12 @@ priv fn serve_binary_fence_fixture(listener: std.os.Fd, probe_port: u16) needs {
     }
 }
 
+priv fn fenced_headers_json_for_test(resp: bloodkit.http.ClientResponse) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    push_fenced_headers_json(mut out, resp)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 test "cl-699f: fence resource allowlist and binary Content-Type header preservation" {
     let allowed: Vec<str> = [
         "Document", "Script", "Stylesheet", "XHR", "Fetch", "Manifest",
@@ -208,7 +211,7 @@ test "cl-699f: fence resource allowlist and binary Content-Type header preservat
             bloodkit.http.HttpHeader { name: "access-control-allow-origin", value: "*" },
         ],
     }
-    let hdrs = fenced_headers_json(resp)
+    let hdrs = fenced_headers_json_for_test(resp)
     assert hdrs.contains("\"name\":\"Content-Type\",\"value\":\"image/png\"")
     assert !hdrs.contains("charset=utf-8")
     assert !hdrs.contains("content-encoding")
@@ -219,15 +222,48 @@ test "cl-699f: fence resource allowlist and binary Content-Type header preservat
         status: 200u16,
         headers: [bloodkit.http.HttpHeader { name: "content-type", value: "text/html; charset=iso-8859-1" }],
     }
-    assert fenced_headers_json(latin1).contains("\"value\":\"text/html; charset=iso-8859-1\"")
+    assert fenced_headers_json_for_test(latin1).contains("\"value\":\"text/html; charset=iso-8859-1\"")
 }
 
-test "cl-699f: fenced Chromium delivers binary PNG, font/blob, and blocks unsafe image redirects" {
+test "cl-699f: single-buffer build_fulfill_ws_frame_with_mask round-trips small, medium, and >64KiB payloads" {
+    let mask: [u8; 4] = [0x12u8, 0x34u8, 0x56u8, 0x78u8]
+    // 1. Small (<126B JSON? Actually ~140B JSON -> 16-bit WS header) + >64KiB payload (64-bit WS header)
+    let small_resp = bloodkit.http.ClientResponse {
+        status: 200u16,
+        headers: [bloodkit.http.HttpHeader { name: "Content-Type", value: "image/png" }],
+        body_bytes: fence_fixture_png_2x3(),
+    }
+    let (f1, s1) = build_fulfill_ws_frame_with_mask(7u64, "SID-1", "REQ-1", small_resp, mask)
+    assert s1 == 6u64
+    let d1 = ws_decode_server_frame(f1.view_of()[s1..f1.len()])?
+    assert d1.fin && d1.opcode == WS_OP_TEXT && d1.masked
+    let txt1 = std.text.from_utf8_lossy(d1.payload.view_of())
+    assert txt1.contains("\"id\":7") && txt1.contains("\"sessionId\":\"SID-1\"")
+    assert txt1.contains("\"method\":\"Fetch.fulfillRequest\"")
+    assert txt1.contains("\"name\":\"Content-Type\",\"value\":\"image/png\"")
+    assert txt1.contains(std.enc.base64_str(fence_fixture_png_2x3().view_of(), .Standard))
+
+    // 2. Large (>65535B) payload -> 64-bit WS header (start == 0)
+    let big = std.bytes.Bytes.with_capacity(60_000u64)
+    for i in 0u64..60_000u64 { big.push_byte((i & 0xffu64).to_u8()) }
+    let big_vec = std.bytes.Bytes.into_vec(move big)
+    let big_resp = bloodkit.http.ClientResponse {
+        status: 200u16,
+        headers: [bloodkit.http.HttpHeader { name: "content-type", value: "application/octet-stream" }],
+        body_bytes: big_vec,
+    }
+    let (f2, s2) = build_fulfill_ws_frame_with_mask(8u64, "SID-2", "REQ-2", big_resp, mask)
+    assert s2 == 0u64
+    let d2 = ws_decode_server_frame(f2.view_of()[s2..f2.len()])?
+    assert d2.fin && d2.opcode == WS_OP_TEXT && d2.payload.len() > 80_000u64
+    let txt2 = std.text.from_utf8_lossy(d2.payload.view_of())
+    assert txt2.starts_with("{\"id\":8,\"sessionId\":\"SID-2\",\"method\":\"Fetch.fulfillRequest\"")
+    assert txt2.ends_with("\"}}")
+}
+
+test "cl-699f [live-chromium]: fenced Chromium delivers binary PNG, font/blob, and blocks unsafe image redirects" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if discover_browser() is .None {
-            std.sys.Stdio.eprintln("[cdp-fence-bin] skipped: no local Chromium binary installed on this host")
-            return
-        }
+        if require_or_discover_browser("cdp-fence-bin")?.is_none() { return }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

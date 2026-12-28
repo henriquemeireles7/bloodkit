@@ -135,15 +135,15 @@ priv fn recv_some_deadline(
     0u64
 }
 
-priv fn send_all_fd(
+priv fn send_all_bytes_from(
     fd: std.os.Fd,
-    data: [u8],
+    tx: std.bytes.Bytes,
+    start_off: u64,
     deadline_ms: i64,
 ) needs { std.sys.Net, std.sys.Clock } fails { BrowserError } {
-    let tx = std.bytes.Bytes.with_capacity(data.len)
-    tx.push_bytes(data)
-    let off: u64 = 0u64
-    while off < tx.len() {
+    let off = start_off
+    let total = tx.len()
+    while off < total {
         match try std.sys.Net.send_from(fd, tx, off) {
             .Ok(n) => {
                 if n == 0u64 { fail browser_err("ws_eof", "CDP socket closed on send") }
@@ -159,6 +159,24 @@ priv fn send_all_fd(
             }
         }
     }
+}
+
+priv fn send_all_bytes(
+    fd: std.os.Fd,
+    tx: std.bytes.Bytes,
+    deadline_ms: i64,
+) needs { std.sys.Net, std.sys.Clock } fails { BrowserError } {
+    send_all_bytes_from(fd, tx, 0u64, deadline_ms)?
+}
+
+priv fn send_all_fd(
+    fd: std.os.Fd,
+    data: [u8],
+    deadline_ms: i64,
+) needs { std.sys.Net, std.sys.Clock } fails { BrowserError } {
+    let tx = std.bytes.Bytes.with_capacity(data.len)
+    tx.push_bytes(data)
+    send_all_bytes(fd, tx, deadline_ms)?
 }
 
 priv fn find_http_head_end(bs: [u8]) -> Option<u64> {
@@ -308,6 +326,18 @@ priv fn ws_read_text_message(
     ""
 }
 
+/// Sends a pre-built CDP JSON-RPC command payload over WebSocket without extra copies.
+priv fn cdp_send_raw_payload(
+    mut sess: CdpSession,
+    payload: [u8],
+) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
+    if !sess.alive {
+        fail browser_err("session_closed", "CDP session is no longer alive")
+    }
+    let framed = ws_encode_client_frame_bytes(payload)?
+    send_all_bytes(sess.ws_fd, framed, now_ms() + sess.timeout_ms)?
+}
+
 /// Sends one CDP command without waiting for its reply; returns the command id.
 priv fn cdp_send_only(
     mut sess: CdpSession,
@@ -322,8 +352,7 @@ priv fn cdp_send_only(
     sess.next_id += 1u64
     let cmd = cdp_build_session_command(id, session_id, method, params_json)
     let cmd_bs: [u8] = cmd
-    let framed = ws_encode_client_frame(cmd_bs)?
-    send_all_fd(sess.ws_fd, framed.view_of(), now_ms() + sess.timeout_ms)?
+    cdp_send_raw_payload(mut sess, cmd_bs)?
     id
 }
 
@@ -507,8 +536,13 @@ pub fn CdpSession.close(
 ) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Random } {
     let CdpSession { child, ws_fd, profile_dir, owns_profile_dir, alive, .. } = move sess
     if alive {
+        let close_cmd = "{\"id\":999999,\"method\":\"Browser.close\",\"params\":{}}"
+        let close_cmd_bs: [u8] = close_cmd
+        if (try ws_encode_client_frame_bytes(close_cmd_bs)) is .Ok(bf) {
+            let _b = try std.sys.Net.send(ws_fd, bf.view_of())
+        }
         let close_payload: Vec<u8> = [0x03u8, 0xe8u8]
-        if (try ws_encode_client_frame_op(WS_OP_CLOSE, close_payload.view_of())) is .Ok(cf) {
+        if (try ws_encode_client_frame_op_bytes(WS_OP_CLOSE, close_payload.view_of())) is .Ok(cf) {
             let _s = try std.sys.Net.send(ws_fd, cf.view_of())
         }
     }
@@ -626,119 +660,6 @@ pub fn CdpSession.print_pdf(
         .Ok(pdf) => pdf
         .Err(_) => fail browser_err("base64_failed", "failed decoding PDF base64")
     }
-}
-
-priv fn is_interactive_role(role: str) -> bool {
-    role == "button" || role == "link" || role == "textbox" || role == "searchbox"
-        || role == "checkbox" || role == "radio" || role == "combobox" || role == "listbox"
-        || role == "menuitem" || role == "option" || role == "slider" || role == "spinbutton"
-        || role == "switch" || role == "tab" || role == "textarea"
-}
-
-priv fn ax_value_str(node: std.json.Cursor, key: str) -> str {
-    try {
-        if node.get_field(key)? is .Some(obj) {
-            if obj.get_field("value")? is .Some(v) {
-                match v.kind()? {
-                    .Str => v.as_str()?
-                    .Null => ""
-                    _ => std.text.from_utf8_lossy(v.raw()?)
-                }
-            } else {
-                ""
-            }
-        } else {
-            ""
-        }
-    } catch { std.json.Bad { .. } => "" }
-}
-
-priv fn parse_ax_bool_val(val: std.json.Cursor) -> Option<bool> fails { std.json.Bad } {
-    if val.kind()? is .Bool { return .Some(val.as_bool()?) }
-    if val.kind()? is .Str { return .Some(val.as_str()? == "true") }
-    .None
-}
-
-priv fn apply_ax_property(
-    prop: std.json.Cursor,
-    mut focused: bool,
-    mut disabled: bool,
-    mut checked: Option<bool>,
-    mut expanded: Option<bool>,
-) fails { std.json.Bad } {
-    let pname = prop.str_or("name", "")?
-    let .Some(vobj) = prop.get_field("value")? else { return }
-    let .Some(val) = vobj.get_field("value")? else { return }
-    let .Some(b) = parse_ax_bool_val(val)? else { return }
-    if pname == "focused" { focused = b }
-    else if pname == "disabled" { disabled = b }
-    else if pname == "expanded" { expanded = .Some(b) }
-    else if pname == "checked" { checked = .Some(b) }
-}
-
-priv fn parse_ax_properties(
-    node: std.json.Cursor,
-    mut focused: bool,
-    mut disabled: bool,
-    mut checked: Option<bool>,
-    mut expanded: Option<bool>,
-) {
-    let _ok: bool = try {
-        let .Some(arr0) = node.get_field("properties")? else { return }
-        let arr = arr0
-        while arr.next_elem()? is .Some(prop) {
-            apply_ax_property(prop, mut focused, mut disabled, mut checked, mut expanded)?
-        }
-        true
-    } catch { std.json.Bad { .. } => false }
-}
-
-priv fn parse_ax_tree_nodes(ax_json: str) -> Vec<AriaNode> {
-    let out: Vec<AriaNode> = []
-    let depths: Map<str, u64> = Map.new()
-    let _ok: bool = try {
-        let root = std.json.Cursor.new(ax_json)
-        let nodes_cur = root.field("nodes")?
-        while nodes_cur.next_elem()? is .Some(nc) {
-            let nid = nc.str_or("nodeId", "")?
-            let depth = depths.get(nid) ?? 0u64
-            if nc.get_field("childIds")? is .Some(kids0) {
-                let kids = kids0
-                while kids.next_elem()? is .Some(kc) {
-                    if kc.kind()? is .Str {
-                        depths.insert(kc.as_str()?, depth + 1u64)
-                    }
-                }
-            }
-            if nc.bool_or("ignored", false)? { continue }
-            let role = ax_value_str(nc, "role")
-            if role.is_empty() || role == "none" || role == "generic" || role == "InlineTextBox" {
-                continue
-            }
-            let name = ax_value_str(nc, "name")
-            let val = ax_value_str(nc, "value")
-            let dom_id = nc.i64_or("backendDOMNodeId", 0i64)?
-            let focused = false
-            let disabled = false
-            let checked: Option<bool> = .None
-            let expanded: Option<bool> = .None
-            parse_ax_properties(nc, mut focused, mut disabled, mut checked, mut expanded)
-            out.push(AriaNode {
-                role: role.clone(),
-                name: name,
-                value: val,
-                depth: depth,
-                backend_dom_node_id: dom_id,
-                interactive: is_interactive_role(role),
-                focused: focused,
-                disabled: disabled,
-                checked: checked,
-                expanded: expanded,
-            })
-        }
-        true
-    } catch { std.json.Bad { .. } => false }
-    out
 }
 
 /// Fetches the live accessibility tree via `Accessibility.getFullAXTree` and formats `[ref=eN]` refs.

@@ -553,3 +553,16 @@ test "cl-699f: http_get_safe preserves exact binary bytes over loopback identity
         }
     }
 }
+
+test "security: non-UTF-8 byte in earlier HTTP header does not misalign or corrupt subsequent headers" {
+    let raw = std.bytes.Bytes.with_capacity(256u64)
+    raw.push_str("HTTP/1.1 200 OK\r\nX-Latin1: caf")
+    raw.push_byte(0xe9u8)
+    raw.push_str("\r\nContent-Type: image/png\r\nX-After: intact-value\r\n\r\nOK")
+    let res = parse_client_response_bytes(raw.view_of(), 4096u64)
+    assert res is .Ok(r)
+        && r.status == 200u16
+        && response_header(r, "content-type") == "image/png"
+        && response_header(r, "x-after") == "intact-value"
+        && r.body == "OK"
+}

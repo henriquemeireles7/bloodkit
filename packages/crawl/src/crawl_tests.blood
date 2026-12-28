@@ -112,7 +112,7 @@ test "security: SSRF guard blocks cloud metadata, file://, private IPs, and back
     }
 }
 
-test "e2e local server: scrape, SQLite TTL cache, ETag 304 refresh, map_site, crawl_site, live Chromium SPA escalation & MCP" {
+test "e2e local server [live-chromium]: scrape, SQLite TTL cache, ETag 304 refresh, map_site, crawl_site, live Chromium SPA escalation & MCP" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
@@ -191,7 +191,7 @@ test "e2e local server: scrape, SQLite TTL cache, ETag 304 refresh, map_site, cr
                 assert saw_docs && !saw_secret
 
                 // 6. Thin JS shell /spa automatically escalates to live Chromium CDP!
-                if bloodkit.browser.discover_browser_for(.Auto).is_some() {
+                if bloodkit.browser.require_or_discover_browser_for(.Auto, "crawl-spa")?.is_some() {
                     let spa_opts = ScrapeOptions {
                         allow_loopback: true,
                         auto_js_fallback: true,
@@ -204,8 +204,6 @@ test "e2e local server: scrape, SQLite TTL cache, ETag 304 refresh, map_site, cr
                     assert spa.markdown.contains("Hydrated SPA")
                     assert spa.markdown.contains("Loaded dynamically by Chromium")
                     std.sys.Stdio.eprintln("[crawl-spa] fetched_via=${spa.fetched_via} elapsed=${spa.elapsed_ms}ms md_len=${spa.markdown.len()}")
-                } else {
-                    std.sys.Stdio.eprintln("[crawl-spa] skipped live Chromium escalation: no browser binary installed")
                 }
 
                 // 7. MCP tool registry + JSON-RPC 2.0 dispatch
@@ -353,12 +351,9 @@ priv fn serve_spa_shot_counting_loop(listener: std.os.Fd) -> u64 needs { std.sys
     hits
 }
 
-test "cl-6d10: scrape_page with render_js+screenshot reuses one fenced browser navigation (exact 2 HTTP hits)" {
+test "cl-6d10 [live-chromium]: scrape_page with render_js+screenshot reuses one fenced browser navigation (exact 2 HTTP hits)" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if bloodkit.browser.discover_browser_for(.Auto).is_none() {
-            std.sys.Stdio.eprintln("[cl-6d10-crawl] skipped: no local Chromium binary installed on this host")
-            return
-        }
+        if bloodkit.browser.require_or_discover_browser_for(.Auto, "cl-6d10-crawl")?.is_none() { return }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -391,4 +386,19 @@ test "cl-6d10: scrape_page with render_js+screenshot reuses one fenced browser n
             assert hits == 2u64
         }
     }
+}
+
+test "cl-699f: extract_http_body decodes raw iso-8859-1 body_bytes without UTF-8 lossy corruption" {
+    let raw_bytes: Vec<u8> = [
+        '<', 'h', '1', '>', 'C', 'a', 'f', 0xe9u8, '<', '/', 'h', '1', '>',
+    ]
+    let resp = bloodkit.http.ClientResponse {
+        status: 200u16,
+        headers: [bloodkit.http.HttpHeader { name: "content-type", value: "text/html; charset=iso-8859-1" }],
+        body: std.text.from_utf8_lossy(raw_bytes.view_of()),
+        body_bytes: raw_bytes,
+    }
+    let ext = extract_http_body("https://example.org/menu", resp)
+    assert ext.markdown.contains("Café")
+    assert !ext.markdown.contains("\u{FFFD}")
 }

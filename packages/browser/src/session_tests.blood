@@ -91,12 +91,9 @@ priv fn signal_http_shutdown(port: u16) needs { std.sys.Net } {
     }
 }
 
-test "live Chromium CDP: navigate, desktop+mobile PNG verified by bloodkit.visual, ARIA refs, click, fill_secret, PDF & SSRF block" {
+test "live Chromium CDP [live-chromium]: navigate, desktop+mobile PNG verified by bloodkit.visual, ARIA refs, click, fill_secret, PDF & SSRF block" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let .Some(bin_path) = discover_browser() else {
-            std.sys.Stdio.eprintln("[live-cdp] skipped: no local Chromium binary installed on this host")
-            return
-        }
+        let .Some(bin_path) = require_or_discover_browser("live-cdp")? else { return }
         assert !bin_path.is_empty()
 
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
@@ -187,12 +184,9 @@ test "live Chromium CDP: navigate, desktop+mobile PNG verified by bloodkit.visua
     }
 }
 
-test "Phase 2 BrowserPool: warm Chromium reuse across 2 pages (launches==1, reuses>=1) + visual PNG proof" {
+test "Phase 2 BrowserPool [live-chromium]: warm Chromium reuse across 2 pages (launches==1, reuses>=1) + visual PNG proof" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if discover_browser().is_none() {
-            std.sys.Stdio.eprintln("[warm-pool] skipped: no local Chromium binary installed on this host")
-            return
-        }
+        if require_or_discover_browser("warm-pool")?.is_none() { return }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -275,12 +269,9 @@ priv fn serve_eval_cap_counting_loop(listener: std.os.Fd) -> u64 needs { std.sys
     hits
 }
 
-test "cl-6d10: BrowserPool.eval_and_capture evaluates and screenshots in one navigation and fails fast on SSRF/viewport" {
+test "cl-6d10 [live-chromium]: BrowserPool.eval_and_capture evaluates and screenshots in one navigation and fails fast on SSRF/viewport" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        if discover_browser().is_none() {
-            std.sys.Stdio.eprintln("[cl-6d10-browser] skipped: no local Chromium binary installed on this host")
-            return
-        }
+        if require_or_discover_browser("cl-6d10-browser")?.is_none() { return }
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

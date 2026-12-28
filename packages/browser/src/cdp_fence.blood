@@ -61,26 +61,110 @@ priv fn is_fenced_resource(rt: str) -> bool {
     }
 }
 
-priv fn push_header_json(mut out: std.bytes.Bytes, name: str, value: str) {
-    if out.len() > 1u64 { out.push_byte(',') }
-    out.push_str("{\"name\":\"${json_escape_str(name)}\",\"value\":\"${json_escape_str(value)}\"}")
+@inline
+priv fn ascii_lower_b(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
 }
 
+priv fn eq_ci_ascii(s: str, lower_lit: str) -> bool {
+    let sb: [u8] = s
+    let lb: [u8] = lower_lit
+    if sb.len != lb.len { return false }
+    let i: u64 = 0u64
+    while i < sb.len {
+        if ascii_lower_b(sb[i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn starts_with_ci_ascii(s: str, lower_prefix: str) -> bool {
+    let sb: [u8] = s
+    let pb: [u8] = lower_prefix
+    if sb.len < pb.len { return false }
+    let i: u64 = 0u64
+    while i < pb.len {
+        if ascii_lower_b(sb[i]) != pb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_header_json_direct(mut out: std.bytes.Bytes, first: bool, name: str, value: str) {
+    if !first { out.push_byte(',') }
+    let nb: [u8] = name
+    let vb: [u8] = value
+    out.push_str("{\"name\":\"")
+    push_json_escaped_range(mut out, nb, 0u64, nb.len)
+    out.push_str("\",\"value\":\"")
+    push_json_escaped_range(mut out, vb, 0u64, vb.len)
+    out.push_str("\"}")
+}
+
+/// Appends filtered CDP `responseHeaders` JSON array directly into `out` (zero per-header allocs).
 /// Only safe headers pass: content type, redirect target and CORS. Content-Encoding and
 /// Content-Length are dropped because the body is already decoded.
-priv fn fenced_headers_json(resp: bloodkit.http.ClientResponse) -> str {
-    let out = std.bytes.Bytes.with_capacity(256u64)
+priv fn push_fenced_headers_json(mut out: std.bytes.Bytes, resp: bloodkit.http.ClientResponse) {
     out.push_byte('[')
+    let first = true
     for h in resp.headers {
-        let low = std.text.ascii_lower_str(h.name)
-        if low == "content-type" {
-            push_header_json(mut out, "Content-Type", h.value.trim())
-        } else if low == "location" || low.starts_with("access-control-") {
-            push_header_json(mut out, h.name, h.value)
+        if eq_ci_ascii(h.name, "content-type") {
+            let vb: [u8] = h.value
+            let (vs, ve) = trim_ascii_range(vb)
+            if !first { out.push_byte(',') }
+            out.push_str("{\"name\":\"Content-Type\",\"value\":\"")
+            push_json_escaped_range(mut out, vb, vs, ve)
+            out.push_str("\"}")
+            first = false
+        } else if eq_ci_ascii(h.name, "location") || starts_with_ci_ascii(h.name, "access-control-") {
+            push_header_json_direct(mut out, first, h.name, h.value)
+            first = false
         }
     }
     out.push_byte(']')
-    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Builds a complete masked RFC 6455 WebSocket frame for CDP `Fetch.fulfillRequest`
+/// in ONE single buffer (native `std.enc.base64_str` + in-place AVX2 SIMD mask, zero frame copy).
+/// Returns `(frame_buf, start_offset)`.
+priv fn build_fulfill_ws_frame_with_mask(
+    id: u64,
+    session_id: str,
+    request_id: str,
+    resp: bloodkit.http.ClientResponse,
+    mask_key: [u8; 4],
+) -> (std.bytes.Bytes, u64) {
+    let raw_len = if !resp.body_bytes.is_empty() { resp.body_bytes.len() } else { resp.body.len() }
+    let b64_est = ((raw_len + 2u64) / 3u64) * 4u64
+    let out = std.bytes.Bytes.with_capacity(14u64 + b64_est + 512u64)
+    let pad: [u8; 14] = [0u8; 14]
+    out.push_bytes(pad)
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    let sb: [u8] = session_id
+    let (ss, se) = trim_ascii_range(sb)
+    if ss < se {
+        out.push_str(",\"sessionId\":\"")
+        push_json_escaped_range(mut out, sb, 0u64, sb.len)
+        out.push_byte('"')
+    }
+    out.push_str(",\"method\":\"Fetch.fulfillRequest\",\"params\":{\"requestId\":\"")
+    let rb: [u8] = request_id
+    push_json_escaped_range(mut out, rb, 0u64, rb.len)
+    out.push_str("\",\"responseCode\":")
+    out.push_u64(resp.status.to_u64())
+    out.push_str(",\"responseHeaders\":")
+    push_fenced_headers_json(mut out, resp)
+    out.push_str(",\"body\":\"")
+    if !resp.body_bytes.is_empty() {
+        out.push_str(std.enc.base64_str(resp.body_bytes.view_of(), .Standard))
+    } else if !resp.body.is_empty() {
+        let body_bs: [u8] = resp.body
+        out.push_str(std.enc.base64_str(body_bs, .Standard))
+    }
+    out.push_str("\"}}")
+    let start = ws_finalize_reserved_frame_inplace(mut out, WS_OP_TEXT, mask_key)
+    (move out, start)
 }
 
 priv fn fail_paused(
@@ -102,18 +186,15 @@ priv fn fulfill_paused(
     req: PausedRequest,
     resp: bloodkit.http.ClientResponse,
 ) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { BrowserError } {
-    let b64 = if !resp.body_bytes.is_empty() {
-        std.enc.base64_str(resp.body_bytes.view_of(), .Standard)
-    } else if !resp.body.is_empty() {
-        let body_bs: [u8] = resp.body
-        std.enc.base64_str(body_bs, .Standard)
-    } else {
-        ""
+    if !sess.alive {
+        fail browser_err("session_closed", "CDP session is no longer alive")
     }
-    let hdrs = fenced_headers_json(resp)
-    let params = "{\"requestId\":\"${json_escape_str(req.request_id)}\",\"responseCode\":${resp.status},\"responseHeaders\":${hdrs},\"body\":\"${b64}\"}"
+    let id = sess.next_id
+    sess.next_id += 1u64
+    let mask = ws_random_mask_key()?
+    let (frame, start) = build_fulfill_ws_frame_with_mask(id, sess.session_id, req.request_id, resp, mask)
     sess.fence.fetched += 1u64
-    let _id = cdp_send_only(mut sess, sess.session_id, "Fetch.fulfillRequest", params)?
+    send_all_bytes_from(sess.ws_fd, frame, start, now_ms() + sess.timeout_ms)?
 }
 
 /// Serves one paused request through the fenced client, or refuses it.
