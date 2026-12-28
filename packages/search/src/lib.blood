@@ -1,0 +1,596 @@
+namespace bloodkit.search
+
+// Local hybrid FTS5 + exact SIMD f32x4 vector search on top of bloodkit.sqlite + clot.lib.search.
+// Protected-prefix guard and stale-embedding tracking adapted from 0xkernveil/BloodDB (MIT License).
+
+pub const DEFAULT_NAMESPACE: str = "default"
+pub const DEFAULT_RRF_K: u64 = 60u64
+pub const MAX_SNIPPET_BYTES: u64 = 160u64
+pub const MAX_SEARCH_LIMIT: u64 = 1000u64
+
+@derive(Show)
+pub struct HybridHit {
+    pub id: str
+    pub title: str
+    pub score: f64
+    pub lexical_rank: u64
+    pub semantic_rank: u64
+    pub snippet: str
+}
+
+pub struct SearchEvalCase {
+    pub id: str
+    pub query: str
+    pub query_vec_le: Vec<u8>
+    pub relevant_ids: Vec<str>
+    pub k: u64
+}
+
+pub fn package_name() -> str {
+    "bloodkit.search"
+}
+
+priv fn normalize_ns(ns: str) -> str {
+    if ns.is_empty() { DEFAULT_NAMESPACE } else { ns.clone() }
+}
+
+priv fn normalize_meta(metadata_json: str) -> str {
+    if metadata_json.is_empty() { "{}" } else { metadata_json.clone() }
+}
+
+/// Computes a deterministic SHA-256 hex digest over `(title, content)` for stale-embedding detection.
+pub fn compute_content_hash(title: str, content: str) -> str {
+    let tb: [u8] = title
+    let cb: [u8] = content
+    let buf = std.bytes.Bytes.with_capacity(tb.len + cb.len + 1u64)
+    buf.push_bytes(tb)
+    buf.push_byte(0u8)
+    buf.push_bytes(cb)
+    std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+/// Returns true if `id` matches any non-empty protected prefix (e.g. `"system/"`).
+pub fn is_protected_doc_id(id: str, protected_prefixes: [str]) -> bool {
+    for prefix in protected_prefixes {
+        if !prefix.is_empty() && id.starts_with(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn exec_ok(mut db: bsqlite.Database, sql: str) -> Result<bool, str> needs { std.sys.Fs } {
+    match try db.exec(sql) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+priv fn exec_params_ok(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> Result<bool, str> needs { std.sys.Fs } {
+    match try db.exec_params(sql, params) {
+        .Ok(_) => .Ok(true)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+priv fn query_params_ok(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+) -> Result<bsqlite.RowSet, str> needs { std.sys.Fs } {
+    match try db.query_params(sql, params) {
+        .Ok(rs) => .Ok(rs)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+priv fn find_doc_rowid(mut db: bsqlite.Database, id: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(id)]
+    let rs = query_params_ok(mut db, "SELECT rowid FROM search_docs WHERE id = ?1", params.view_of())?
+    if rs.rows.is_empty() {
+        return .Ok(.None)
+    }
+    .Ok(.Some(bloodkit.sqlite.row_i64(rs.rows[0u64], 0u64)))
+}
+
+// ---------------------------------------------------------------------------
+// Schema Initialization
+// ---------------------------------------------------------------------------
+
+/// Initializes `search_docs`, `search_vectors`, and the standalone FTS5 virtual table `search_docs_fts`.
+pub fn init_search_store(mut db: bsqlite.Database) -> Result<bool, str> needs { std.sys.Fs } {
+    let _ = exec_ok(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS search_docs (id TEXT PRIMARY KEY, namespace TEXT NOT NULL DEFAULT 'default', title TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, content_hash TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}', updated_at_ms INTEGER NOT NULL)",
+    )?
+    let _ = exec_ok(
+        mut db,
+        "CREATE INDEX IF NOT EXISTS idx_search_docs_ns ON search_docs(namespace)",
+    )?
+    let _ = exec_ok(
+        mut db,
+        "CREATE TABLE IF NOT EXISTS search_vectors (doc_id TEXT PRIMARY KEY, dims INTEGER NOT NULL, vec BLOB NOT NULL, embed_content_hash TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)",
+    )?
+    let fts_cols: Vec<str> = ["doc_id", "namespace", "title", "content"]
+    bloodkit.sqlite.fts5_create_table(mut db, "search_docs_fts", fts_cols.view_of(), "", "")
+}
+
+// ---------------------------------------------------------------------------
+// Write APIs (Protected-Prefix Guard & Stale-Embedding Tracking)
+// ---------------------------------------------------------------------------
+
+priv fn sync_fts_row(
+    mut db: bsqlite.Database,
+    rid: i64,
+    id: str,
+    ns: str,
+    title: str,
+    content: str,
+    replace_existing: bool,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if replace_existing {
+        let del_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(rid)]
+        let _ = exec_params_ok(mut db, "DELETE FROM search_docs_fts WHERE rowid = ?1", del_params.view_of())?
+    }
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_int(rid),
+        bloodkit.sqlite.sql_text(id),
+        bloodkit.sqlite.sql_text(ns),
+        bloodkit.sqlite.sql_text(title),
+        bloodkit.sqlite.sql_text(content),
+    ]
+    exec_params_ok(
+        mut db,
+        "INSERT INTO search_docs_fts (rowid, doc_id, namespace, title, content) VALUES (?1, ?2, ?3, ?4, ?5)",
+        ins_params.view_of(),
+    )
+}
+
+priv fn build_doc_params(
+    id: str,
+    ns: str,
+    title: str,
+    content: str,
+    hash: str,
+    meta: str,
+    now_ms: i64,
+) -> Vec<bsqlite.OwnedVal> {
+    [
+        bloodkit.sqlite.sql_text(id),
+        bloodkit.sqlite.sql_text(ns),
+        bloodkit.sqlite.sql_text(title),
+        bloodkit.sqlite.sql_text(content),
+        bloodkit.sqlite.sql_text(hash),
+        bloodkit.sqlite.sql_text(meta),
+        bloodkit.sqlite.sql_int(now_ms),
+    ]
+}
+
+priv fn upsert_doc_body(
+    mut db: bsqlite.Database,
+    ns: str,
+    id: str,
+    title: str,
+    content: str,
+    hash: str,
+    meta: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    let params = build_doc_params(id, ns, title, content, hash, meta, now_ms)
+    let existing = find_doc_rowid(mut db, id)?
+    match existing {
+        .Some(rid) => {
+            let _ = exec_params_ok(
+                mut db,
+                "UPDATE search_docs SET namespace = ?2, title = ?3, content = ?4, content_hash = ?5, metadata_json = ?6, updated_at_ms = ?7 WHERE id = ?1",
+                params.view_of(),
+            )?
+            sync_fts_row(mut db, rid, id, ns, title, content, true)
+        }
+        .None => {
+            let _ = exec_params_ok(
+                mut db,
+                "INSERT INTO search_docs (id, namespace, title, content, content_hash, metadata_json, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params.view_of(),
+            )?
+            let .Some(rid) = find_doc_rowid(mut db, id)? else {
+                return .Err("failed to read inserted search_docs rowid")
+            }
+            sync_fts_row(mut db, rid, id, ns, title, content, false)
+        }
+    }
+}
+
+/// Atomically inserts or updates a document in `search_docs` and `search_docs_fts`,
+/// blocking protected ID prefixes and returning the new SHA-256 `content_hash`.
+pub fn upsert_doc(
+    mut db: bsqlite.Database,
+    ns: str,
+    id: str,
+    title: str,
+    content: str,
+    metadata_json: str,
+    now_ms: i64,
+    protected_prefixes: [str],
+) -> Result<str, str> needs { std.sys.Fs } {
+    if id.is_empty() { return .Err("doc id must not be empty") }
+    if is_protected_doc_id(id, protected_prefixes) {
+        return .Err("protected doc id cannot be overwritten")
+    }
+    let norm_ns = normalize_ns(ns)
+    let meta = normalize_meta(metadata_json)
+    let hash = compute_content_hash(title, content)
+    let _ = exec_ok(mut db, "BEGIN IMMEDIATE")?
+    let res = upsert_doc_body(mut db, norm_ns, id, title, content, hash, meta, now_ms)
+    match res {
+        .Ok(_) => {
+            let commit_res = exec_ok(mut db, "COMMIT")
+            if commit_res is .Err(e) {
+                let _rb = try db.exec("ROLLBACK")
+                return .Err(e)
+            }
+            .Ok(hash)
+        }
+        .Err(e) => {
+            let _rb = try db.exec("ROLLBACK")
+            .Err(e)
+        }
+    }
+}
+
+/// Validates and stores a packed IEEE-754 little-endian `f32` vector BLOB with its `embed_content_hash`.
+pub fn upsert_vector(
+    mut db: bsqlite.Database,
+    doc_id: str,
+    vec_f32_le: [u8],
+    expected_dims: u64,
+    content_hash: str,
+    now_ms: i64,
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if doc_id.is_empty() { return .Err("doc_id must not be empty") }
+    if content_hash.is_empty() { return .Err("content_hash must not be empty") }
+    if !clot.lib.search.validate_f32_le(vec_f32_le, expected_dims) {
+        return .Err("invalid f32 little-endian vector")
+    }
+    let dims = (vec_f32_le.len() >> 2u64).to_i64()
+    let params: Vec<bsqlite.OwnedVal> = [
+        bloodkit.sqlite.sql_text(doc_id),
+        bloodkit.sqlite.sql_int(dims),
+        bsqlite.OwnedVal.blob(vec_f32_le),
+        bloodkit.sqlite.sql_text(content_hash),
+        bloodkit.sqlite.sql_int(now_ms),
+    ]
+    exec_params_ok(
+        mut db,
+        "INSERT OR REPLACE INTO search_vectors (doc_id, dims, vec, embed_content_hash, updated_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params.view_of(),
+    )
+}
+
+priv fn delete_doc_body(mut db: bsqlite.Database, id: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let .Some(rid) = find_doc_rowid(mut db, id)? else {
+        return .Ok(false)
+    }
+    let rid_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(rid)]
+    let _ = exec_params_ok(mut db, "DELETE FROM search_docs_fts WHERE rowid = ?1", rid_params.view_of())?
+    let id_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(id)]
+    let _ = exec_params_ok(mut db, "DELETE FROM search_vectors WHERE doc_id = ?1", id_params.view_of())?
+    let _ = exec_params_ok(mut db, "DELETE FROM search_docs WHERE id = ?1", id_params.view_of())?
+    .Ok(true)
+}
+
+/// Atomically removes a document, its FTS5 index row, and its embedding, blocking protected ID prefixes.
+pub fn delete_doc(
+    mut db: bsqlite.Database,
+    id: str,
+    protected_prefixes: [str],
+) -> Result<bool, str> needs { std.sys.Fs } {
+    if id.is_empty() { return .Err("doc id must not be empty") }
+    if is_protected_doc_id(id, protected_prefixes) {
+        return .Err("protected doc id cannot be deleted")
+    }
+    let _ = exec_ok(mut db, "BEGIN IMMEDIATE")?
+    let res = delete_doc_body(mut db, id)
+    match res {
+        .Ok(deleted) => {
+            let commit_res = exec_ok(mut db, "COMMIT")
+            if commit_res is .Err(e) {
+                let _rb = try db.exec("ROLLBACK")
+                return .Err(e)
+            }
+            .Ok(deleted)
+        }
+        .Err(e) => {
+            let _rb = try db.exec("ROLLBACK")
+            .Err(e)
+        }
+    }
+}
+
+/// Returns doc IDs in `namespace` that lack a vector or whose `embed_content_hash != content_hash`.
+pub fn list_stale_embeddings(
+    mut db: bsqlite.Database,
+    ns: str,
+) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let norm_ns = normalize_ns(ns)
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(norm_ns)]
+    let rs = query_params_ok(
+        mut db,
+        "SELECT d.id FROM search_docs d LEFT JOIN search_vectors v ON v.doc_id = d.id WHERE d.namespace = ?1 AND (v.doc_id IS NULL OR v.embed_content_hash != d.content_hash) ORDER BY d.id ASC",
+        params.view_of(),
+    )?
+    let out: Vec<str> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        out.push(bloodkit.sqlite.row_str(row, 0u64))
+    }
+    .Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid Search API (FTS5 + BM25, Exact SIMD Cosine, RRF Fusion)
+// ---------------------------------------------------------------------------
+
+priv fn join_title_content(title: str, content: str) -> str {
+    if title.is_empty() { return content.clone() }
+    if content.is_empty() { return title.clone() }
+    "${title} ${content}"
+}
+
+priv fn query_fts_candidates(
+    mut db: bsqlite.Database,
+    ns: str,
+    escaped_query: str,
+) -> Result<Vec<clot.lib.search.SearchDoc>, str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(escaped_query)]
+    let rs = query_params_ok(
+        mut db,
+        "SELECT doc_id, namespace, title, content FROM search_docs_fts WHERE search_docs_fts MATCH ?1",
+        params.view_of(),
+    )?
+    let docs: Vec<clot.lib.search.SearchDoc> = []
+    for row in rs.rows {
+        let row_ns = bloodkit.sqlite.row_str(row, 1u64)
+        if row_ns != ns { continue }
+        let id = bloodkit.sqlite.row_str(row, 0u64)
+        let title = bloodkit.sqlite.row_str(row, 2u64)
+        let content = bloodkit.sqlite.row_str(row, 3u64)
+        docs.push(clot.lib.search.SearchDoc { id, text: join_title_content(title, content) })
+    }
+    .Ok(docs)
+}
+
+priv fn load_namespace_docs(
+    mut db: bsqlite.Database,
+    ns: str,
+) -> Result<Vec<clot.lib.search.SearchDoc>, str> needs { std.sys.Fs } {
+    let params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(ns)]
+    let rs = query_params_ok(
+        mut db,
+        "SELECT id, title, content FROM search_docs WHERE namespace = ?1",
+        params.view_of(),
+    )?
+    let docs: Vec<clot.lib.search.SearchDoc> = Vec.with_capacity(rs.rows.len())
+    for row in rs.rows {
+        let id = bloodkit.sqlite.row_str(row, 0u64)
+        let title = bloodkit.sqlite.row_str(row, 1u64)
+        let content = bloodkit.sqlite.row_str(row, 2u64)
+        docs.push(clot.lib.search.SearchDoc { id, text: join_title_content(title, content) })
+    }
+    .Ok(docs)
+}
+
+priv fn cap_limit(limit: u64) -> u64 {
+    if limit > MAX_SEARCH_LIMIT { MAX_SEARCH_LIMIT } else { limit }
+}
+
+priv fn col_text(st: bsqlite.Statement, col: u32) -> str fails { bsqlite.Error } {
+    match st.column(col)? {
+        .Text(bs) | .Blob(bs) => std.text.from_utf8_lossy(bs.view_of())
+        .Int(n) => std.text.show(n)
+        .Real(f) => std.text.show(f)
+        .Null => ""
+    }
+}
+
+/// Runs safe FTS5 MATCH lexical search re-ranked with Okapi BM25, with BM25 fallback when FTS5 yields 0 matches.
+pub fn search_lexical(
+    mut db: bsqlite.Database,
+    ns: str,
+    query: str,
+    limit: u64,
+) -> Result<Vec<clot.lib.search.RankedHit>, str> needs { std.sys.Fs } {
+    let lim = cap_limit(limit)
+    if lim == 0u64 { return .Ok([]) }
+    let escaped = bloodkit.sqlite.fts5_escape_query(query)
+    if escaped.is_empty() { return .Ok([]) }
+    let norm_ns = normalize_ns(ns)
+    let fts_docs = query_fts_candidates(mut db, norm_ns, escaped)?
+    if !fts_docs.is_empty() {
+        let ranked = clot.lib.search.bm25_rank(fts_docs.view_of(), query, lim)
+        if !ranked.is_empty() {
+            return .Ok(ranked)
+        }
+    }
+    let all_docs = load_namespace_docs(mut db, norm_ns)?
+    .Ok(clot.lib.search.bm25_rank(all_docs.view_of(), query, lim))
+}
+
+priv fn cmp_ranked_desc(a: clot.lib.search.RankedHit, b: clot.lib.search.RankedHit) -> std.Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    std.text.cmp(a.id, b.id)
+}
+
+priv fn step_semantic_rows(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    norm_ns: str,
+    query_vec_le: [u8],
+) -> Vec<clot.lib.search.RankedHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dims = (query_vec_le.len() >> 2u64).to_i64()
+    st.bind(1u32, bloodkit.sqlite.sql_text(norm_ns))?
+    st.bind(2u32, bloodkit.sqlite.sql_int(dims))?
+    let scored: Vec<clot.lib.search.RankedHit> = []
+    while st.step(mut db)? is .Row {
+        let score_opt: Option<f64> = match st.column(1u32)? {
+            .Blob(bs) => {
+                if bs.len() == query_vec_le.len() {
+                    .Some(clot.lib.search.cosine_f32_le(query_vec_le, bs.view_of()))
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        if score_opt is .Some(score) {
+            let id = col_text(st, 0u32)?
+            scored.push(clot.lib.search.RankedHit { id, score, rank: 0u64 })
+        }
+    }
+    scored
+}
+
+/// Streams stored BLOB embeddings in `namespace`, computes exact SIMD `f32x4` cosine similarity,
+/// and returns top-`limit` hits sorted descending by score (deterministic id tie-break).
+pub fn search_semantic(
+    mut db: bsqlite.Database,
+    ns: str,
+    query_vec_le: [u8],
+    limit: u64,
+) -> Result<Vec<clot.lib.search.RankedHit>, str> needs { std.sys.Fs } {
+    let lim = cap_limit(limit)
+    if lim == 0u64 { return .Ok([]) }
+    if !clot.lib.search.validate_f32_le(query_vec_le, 0u64) {
+        return .Err("invalid query f32 little-endian vector")
+    }
+    let norm_ns = normalize_ns(ns)
+    let st_res = try db.prepare(
+        "SELECT d.id, v.vec FROM search_docs d INNER JOIN search_vectors v ON v.doc_id = d.id WHERE d.namespace = ?1 AND v.dims = ?2",
+    )
+    let .Ok(st) = move st_res else { return .Err("failed preparing semantic search query") }
+    let scan_res = try step_semantic_rows(mut db, mut st, norm_ns, query_vec_le)
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    let .Ok(scored) = scan_res else {
+        let .Err(e) = scan_res else { return .Err("semantic scan failed") }
+        return .Err(bsqlite.error_text(e))
+    }
+    scored.sort_by(cmp_ranked_desc)
+    let take = if scored.len() < lim { scored.len() } else { lim }
+    let out: Vec<clot.lib.search.RankedHit> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        out.push(clot.lib.search.RankedHit {
+            id: scored[i].id.clone(),
+            score: scored[i].score,
+            rank: i + 1u64,
+        })
+    }
+    .Ok(out)
+}
+
+priv fn build_snippet(content: str, max_bytes: u64) -> str {
+    let trimmed = content.trim()
+    let bs: [u8] = trimmed
+    if bs.len <= max_bytes { return trimmed.clone() }
+    let end = max_bytes
+    while end > 0u64 && (bs[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    std.text.from_utf8_lossy(bs[0u64..end])
+}
+
+priv fn hydrate_hits_prepared(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    fused: [clot.lib.search.FusedHit],
+) -> Vec<HybridHit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<HybridHit> = Vec.with_capacity(fused.len())
+    for f in fused {
+        st.reset(mut db)?
+        st.bind(1u32, bloodkit.sqlite.sql_text(f.id))?
+        if st.step(mut db)? is .Row {
+            let title = col_text(st, 0u32)?
+            let content = col_text(st, 1u32)?
+            out.push(HybridHit {
+                id: f.id.clone(),
+                title,
+                score: f.score,
+                lexical_rank: f.lexical_rank,
+                semantic_rank: f.semantic_rank,
+                snippet: build_snippet(content, MAX_SNIPPET_BYTES),
+            })
+        } else {
+            out.push(HybridHit {
+                id: f.id.clone(),
+                title: "",
+                score: f.score,
+                lexical_rank: f.lexical_rank,
+                semantic_rank: f.semantic_rank,
+                snippet: "",
+            })
+        }
+    }
+    out
+}
+
+/// Runs lexical FTS5/BM25 and exact SIMD cosine semantic search, fusing results with RRF (`k = 60`).
+pub fn search_hybrid(
+    mut db: bsqlite.Database,
+    ns: str,
+    query: str,
+    query_vec_le: [u8],
+    limit: u64,
+) -> Result<Vec<HybridHit>, str> needs { std.sys.Fs } {
+    let lim = cap_limit(limit)
+    if lim == 0u64 { return .Ok([]) }
+    let norm_ns = normalize_ns(ns)
+    let pool = cap_limit(if lim < 50u64 { lim * 3u64 } else { lim + 50u64 })
+    let lex: Vec<clot.lib.search.RankedHit> = if query.trim().is_empty() {
+        []
+    } else {
+        search_lexical(mut db, norm_ns, query, pool)?
+    }
+    let sem: Vec<clot.lib.search.RankedHit> = if query_vec_le.is_empty() {
+        []
+    } else {
+        search_semantic(mut db, norm_ns, query_vec_le, pool)?
+    }
+    let fused = clot.lib.search.rrf_fuse(lex.view_of(), sem.view_of(), DEFAULT_RRF_K, lim)
+    if fused.is_empty() { return .Ok([]) }
+    let st_res = try db.prepare("SELECT title, content FROM search_docs WHERE id = ?1")
+    let .Ok(st) = move st_res else { return .Err("failed preparing hybrid hydration query") }
+    let hyd_res = try hydrate_hits_prepared(mut db, mut st, fused.view_of())
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    match hyd_res {
+        .Ok(hits) => .Ok(hits)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Retrieval Regression Eval Suite
+// ---------------------------------------------------------------------------
+
+/// Runs `search_hybrid` for every `SearchEvalCase` and returns averaged Recall@K, MRR@K, and NDCG@K.
+pub fn run_eval_suite(
+    mut db: bsqlite.Database,
+    ns: str,
+    cases: [SearchEvalCase],
+) -> Result<clot.lib.search.EvalMetrics, str> needs { std.sys.Fs } {
+    if cases.is_empty() {
+        return .Ok(clot.lib.search.EvalMetrics { recall: 0.0, mrr: 0.0, ndcg: 0.0 })
+    }
+    let metrics: Vec<clot.lib.search.EvalMetrics> = Vec.with_capacity(cases.len())
+    for c in cases {
+        let hits = search_hybrid(mut db, ns, c.query, c.query_vec_le.view_of(), c.k)?
+        let hit_ids: Vec<str> = Vec.with_capacity(hits.len())
+        for h in hits {
+            hit_ids.push(h.id.clone())
+        }
+        metrics.push(clot.lib.search.eval_retrieval(hit_ids.view_of(), c.relevant_ids.view_of(), c.k))
+    }
+    .Ok(clot.lib.search.eval_suite_avg(metrics.view_of()))
+}

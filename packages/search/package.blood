@@ -1,0 +1,11 @@
+Package {
+    name: "bloodkit.search"
+    version: "0.1.0"
+    caps: [.Fs, .Clock, .Random, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodkit.sqlite", caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "clot.lib", source: .Git { url: "https://github.com/henriquemeireles7/clot.git", rev: "d52d305bb88fdb3fcd2fdbfd5e524c8f9eb2931e", path: "lib" }, caps: [] }
+    ]
+}

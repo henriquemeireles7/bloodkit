@@ -8,4 +8,5 @@ public_packages = [
     "bloodkit.browser",
     "bloodkit.visual",
     "bloodkit.resilience",
+    "bloodkit.search",
 ]

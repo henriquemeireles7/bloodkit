@@ -1,0 +1,334 @@
+namespace bloodkit.search
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn pack_vec4(a: f64, b: f64, c: f64, d: f64) -> Vec<u8> {
+    let vals: Vec<f64> = [a, b, c, d]
+    clot.lib.search.pack_f32_le(vals.view_of())
+}
+
+test "bootstrap bloodkit.search package_name and protected-prefix guard" {
+    assert package_name() == "bloodkit.search"
+    let prefixes: Vec<str> = ["system/", "internal/"]
+    assert is_protected_doc_id("system/config", prefixes.view_of())
+    assert is_protected_doc_id("internal/secret", prefixes.view_of())
+    assert !is_protected_doc_id("docs/readme", prefixes.view_of())
+    let empty_prefix: Vec<str> = [""]
+    assert !is_protected_doc_id("docs/readme", empty_prefix.view_of())
+}
+
+test "protected-prefix guard blocks overwriting and deleting system/* docs" {
+    provide { std.sys.Host } {
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_search_store(mut db) is .Ok(_)
+
+        let no_guard: Vec<str> = []
+        let guarded: Vec<str> = ["system/", "meta/"]
+
+        // Seed a system doc without guard, then ensure guarded callers cannot overwrite or delete it.
+        let h_sys = upsert_doc(
+            mut db,
+            "default",
+            "system/policy",
+            "System Policy",
+            "Immutable core runtime policy",
+            "{}",
+            100i64,
+            no_guard.view_of(),
+        )
+        assert h_sys is .Ok(_)
+
+        assert upsert_doc(
+            mut db,
+            "default",
+            "system/policy",
+            "Hijacked",
+            "Overwritten policy",
+            "{}",
+            200i64,
+            guarded.view_of(),
+        ) is .Err(_)
+
+        assert delete_doc(mut db, "system/policy", guarded.view_of()) is .Err(_)
+        assert delete_doc(mut db, "meta/audit", guarded.view_of()) is .Err(_)
+
+        // Normal user doc can be upserted and deleted cleanly under the same guard.
+        let h_user = upsert_doc(
+            mut db,
+            "default",
+            "notes/alpha",
+            "Alpha",
+            "Mutable user note",
+            "{}",
+            300i64,
+            guarded.view_of(),
+        )
+        assert h_user is .Ok(_)
+        let del = delete_doc(mut db, "notes/alpha", guarded.view_of())
+        assert del is .Ok(true)
+        let del_again = delete_doc(mut db, "notes/alpha", guarded.view_of())
+        assert del_again is .Ok(false)
+    }
+}
+
+test "stale-embedding detection catches missing vectors and drifted content_hash" {
+    provide { std.sys.Host } {
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_search_store(mut db) is .Ok(_)
+
+        let no_guard: Vec<str> = []
+        let .Ok(h1) = upsert_doc(mut db, "kb", "doc-a", "Cache", "Initial WAL caching guide", "{}", 10i64, no_guard.view_of()) else {
+            assert false
+            return
+        }
+        let .Ok(h2) = upsert_doc(mut db, "kb", "doc-b", "Queue", "Durable job queue design", "{}", 11i64, no_guard.view_of()) else {
+            assert false
+            return
+        }
+        // Other namespace must remain isolated.
+        let _ = upsert_doc(mut db, "other", "doc-z", "Other", "Isolated namespace doc", "{}", 12i64, no_guard.view_of())
+
+        // Both docs in "kb" lack embeddings -> both flagged.
+        let .Ok(stale0) = list_stale_embeddings(mut db, "kb") else { assert false; return }
+        assert stale0.len() == 2u64
+        assert stale0[0u64] == "doc-a"
+        assert stale0[1u64] == "doc-b"
+
+        // Embed both with current content hashes -> 0 stale.
+        let v1 = pack_vec4(1.0, 0.0, 0.0, 0.0)
+        let v2 = pack_vec4(0.0, 1.0, 0.0, 0.0)
+        assert upsert_vector(mut db, "doc-a", v1.view_of(), 4u64, h1, 20i64) is .Ok(true)
+        assert upsert_vector(mut db, "doc-b", v2.view_of(), 4u64, h2, 21i64) is .Ok(true)
+
+        // Dimension mismatch or zero vector must be rejected.
+        assert upsert_vector(mut db, "doc-a", v1.view_of(), 8u64, h1, 22i64) is .Err(_)
+        let zero_v = pack_vec4(0.0, 0.0, 0.0, 0.0)
+        assert upsert_vector(mut db, "doc-a", zero_v.view_of(), 4u64, h1, 23i64) is .Err(_)
+
+        let .Ok(stale1) = list_stale_embeddings(mut db, "kb") else { assert false; return }
+        assert stale1.is_empty()
+
+        // Update doc-a text without re-embedding -> flagged as stale!
+        let .Ok(h1_new) = upsert_doc(mut db, "kb", "doc-a", "Cache", "Updated WAL caching guide v2", "{}", 30i64, no_guard.view_of()) else {
+            assert false
+            return
+        }
+        assert h1_new != h1
+        let .Ok(stale2) = list_stale_embeddings(mut db, "kb") else { assert false; return }
+        assert stale2.len() == 1u64
+        assert stale2[0u64] == "doc-a"
+
+        // Re-embed doc-a with new content_hash -> cleared!
+        let v1_new = pack_vec4(0.9, 0.1, 0.0, 0.0)
+        assert upsert_vector(mut db, "doc-a", v1_new.view_of(), 4u64, h1_new, 40i64) is .Ok(true)
+        let .Ok(stale3) = list_stale_embeddings(mut db, "kb") else { assert false; return }
+        assert stale3.is_empty()
+    }
+}
+
+test "hybrid RRF search beats single-mode lexical and semantic search" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-search-hybrid")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = bloodkit.sqlite.open_wal_db(std.path.join(root, "search.db"))?
+        defer bsqlite.Database.close(move db)
+        assert init_search_store(mut db) is .Ok(_)
+
+        let ng: Vec<str> = []
+        // d_lex: high lexical match ("sqlite WAL tuning") but orthogonal embedding.
+        let .Ok(hl) = upsert_doc(
+            mut db,
+            "prod",
+            "d_lex",
+            "SQLite WAL Tuning",
+            "sqlite wal tuning sqlite wal tuning sqlite checkpoints",
+            "{}",
+            100i64,
+            ng.view_of(),
+        ) else { assert false; return }
+        // d_sem: strong semantic embedding match, zero lexical overlap with query.
+        let .Ok(hs) = upsert_doc(
+            mut db,
+            "prod",
+            "d_sem",
+            "Storage Engine Latency",
+            "Reducing fsync stalls with write-ahead append journals",
+            "{}",
+            101i64,
+            ng.view_of(),
+        ) else { assert false; return }
+        // d_both: ranks #2 lexically AND #2 semantically -> RRF promotes it to #1!
+        let .Ok(hb) = upsert_doc(
+            mut db,
+            "prod",
+            "d_both",
+            "SQLite WAL Guide",
+            "Practical sqlite wal tuning for durable embedded storage",
+            "{}",
+            102i64,
+            ng.view_of(),
+        ) else { assert false; return }
+
+        // d_mid: moderate semantic neighbor (rank #3 semantically) so d_lex falls to #4 semantically.
+        let .Ok(hm) = upsert_doc(
+            mut db,
+            "prod",
+            "d_mid",
+            "Disk IO Notes",
+            "Buffered page cache overview for embedded databases",
+            "{}",
+            103i64,
+            ng.view_of(),
+        ) else { assert false; return }
+
+        let vl = pack_vec4(0.0, 0.0, 1.0, 0.0)
+        let vs = pack_vec4(1.0, 0.0, 0.0, 0.0)
+        let vb = pack_vec4(0.95, 0.31, 0.0, 0.0)
+        let vm = pack_vec4(0.7, 0.7, 0.0, 0.0)
+        assert upsert_vector(mut db, "d_lex", vl.view_of(), 4u64, hl, 110i64) is .Ok(true)
+        assert upsert_vector(mut db, "d_sem", vs.view_of(), 4u64, hs, 111i64) is .Ok(true)
+        assert upsert_vector(mut db, "d_both", vb.view_of(), 4u64, hb, 112i64) is .Ok(true)
+        assert upsert_vector(mut db, "d_mid", vm.view_of(), 4u64, hm, 113i64) is .Ok(true)
+
+        let q_vec = pack_vec4(1.0, 0.0, 0.0, 0.0)
+
+        // Single-mode lexical puts d_lex #1, d_both #2.
+        let .Ok(lex_hits) = search_lexical(mut db, "prod", "sqlite wal tuning", 5u64) else { assert false; return }
+        assert lex_hits.len() == 2u64
+        assert lex_hits[0u64].id == "d_lex"
+        assert lex_hits[1u64].id == "d_both"
+
+        // Single-mode semantic puts d_sem #1, d_both #2, d_mid #3, d_lex #4.
+        let .Ok(sem_hits) = search_semantic(mut db, "prod", q_vec.view_of(), 5u64) else { assert false; return }
+        assert sem_hits.len() == 4u64
+        assert sem_hits[0u64].id == "d_sem"
+        assert approx_eq(sem_hits[0u64].score, 1.0, 1e-5)
+        assert sem_hits[1u64].id == "d_both"
+        assert sem_hits[2u64].id == "d_mid"
+        assert sem_hits[3u64].id == "d_lex"
+
+        // Hybrid RRF puts d_both #1 (2/62 > 1/61 + 1/64 for d_lex, and > 1/61 for d_sem)!
+        let .Ok(hyb_hits) = search_hybrid(mut db, "prod", "sqlite wal tuning", q_vec.view_of(), 3u64) else { assert false; return }
+        assert hyb_hits.len() == 3u64
+        assert hyb_hits[0u64].id == "d_both"
+        assert hyb_hits[0u64].lexical_rank == 2u64
+        assert hyb_hits[0u64].semantic_rank == 2u64
+        assert hyb_hits[0u64].title == "SQLite WAL Guide"
+        assert !hyb_hits[0u64].snippet.is_empty()
+
+        // FTS5 injection / malformed query operators must never fail.
+        let safe_q = search_lexical(mut db, "prod", "\"sqlite\" NEAR/2 (wal OR NOT *^", 5u64)
+        assert safe_q is .Ok(_)
+    }
+}
+
+test "FTS5 update sync, delete cascade, BM25 partial fallback, and vector validation" {
+    provide { std.sys.Host } {
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_search_store(mut db) is .Ok(_)
+
+        let ng: Vec<str> = []
+        let .Ok(h1) = upsert_doc(mut db, "ns1", "doc-1", "Zephyr", "oldterm alpha content", "{}", 1i64, ng.view_of()) else {
+            assert false
+            return
+        }
+        let v1 = pack_vec4(1.0, 0.0, 0.0, 0.0)
+        assert upsert_vector(mut db, "doc-1", v1.view_of(), 4u64, h1, 2i64) is .Ok(true)
+
+        // Update doc-1: oldterm must vanish from FTS5 and newterm must match.
+        let .Ok(h1_v2) = upsert_doc(mut db, "ns1", "doc-1", "Zephyr", "newterm beta content", "{}", 3i64, ng.view_of()) else {
+            assert false
+            return
+        }
+        assert upsert_vector(mut db, "doc-1", v1.view_of(), 4u64, h1_v2, 4i64) is .Ok(true)
+        let .Ok(old_hits) = search_lexical(mut db, "ns1", "oldterm", 5u64) else { assert false; return }
+        assert old_hits.is_empty()
+        let .Ok(new_hits) = search_lexical(mut db, "ns1", "newterm", 5u64) else { assert false; return }
+        assert new_hits.len() == 1u64 && new_hits[0u64].id == "doc-1"
+
+        // Multi-term partial match falls back to BM25 when FTS5 AND yields 0 matches.
+        let .Ok(partial) = search_lexical(mut db, "ns1", "newterm nonexistentword", 5u64) else { assert false; return }
+        assert partial.len() == 1u64 && partial[0u64].id == "doc-1"
+
+        // Namespace isolation: searching "ns2" must not return "ns1" docs.
+        let .Ok(iso_lex) = search_lexical(mut db, "ns2", "newterm", 5u64) else { assert false; return }
+        assert iso_lex.is_empty()
+        let .Ok(iso_sem) = search_semantic(mut db, "ns2", v1.view_of(), 5u64) else { assert false; return }
+        assert iso_sem.is_empty()
+
+        // Unaligned vector bytes rejected in search_semantic.
+        let bad_bytes: Vec<u8> = [1u8, 2u8, 3u8]
+        assert search_semantic(mut db, "ns1", bad_bytes.view_of(), 5u64) is .Err(_)
+
+        // Delete doc-1 cascades FTS5 + vectors + stale list.
+        assert delete_doc(mut db, "doc-1", ng.view_of()) is .Ok(true)
+        let .Ok(after_lex) = search_lexical(mut db, "ns1", "newterm", 5u64) else { assert false; return }
+        assert after_lex.is_empty()
+        let .Ok(after_sem) = search_semantic(mut db, "ns1", v1.view_of(), 5u64) else { assert false; return }
+        assert after_sem.is_empty()
+        let .Ok(after_stale) = list_stale_embeddings(mut db, "ns1") else { assert false; return }
+        assert after_stale.is_empty()
+    }
+}
+
+test "run_eval_suite computes exact Recall@K, MRR@K, and NDCG@K" {
+    provide { std.sys.Host } {
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_search_store(mut db) is .Ok(_)
+
+        let ng: Vec<str> = []
+        let .Ok(h1) = upsert_doc(mut db, "eval", "d1", "SIMD Cosine", "Exact SIMD f32x4 cosine similarity", "{}", 1i64, ng.view_of()) else { assert false; return }
+        let .Ok(h2) = upsert_doc(mut db, "eval", "d2", "FTS5 Search", "Full text search with BM25 ranking", "{}", 2i64, ng.view_of()) else { assert false; return }
+        let .Ok(h3) = upsert_doc(mut db, "eval", "d3", "Vault Crypto", "Encrypted secret storage envelope", "{}", 3i64, ng.view_of()) else { assert false; return }
+
+        let v1 = pack_vec4(1.0, 0.0, 0.0, 0.0)
+        let v2 = pack_vec4(0.0, 1.0, 0.0, 0.0)
+        let v3 = pack_vec4(0.0, 0.0, 1.0, 0.0)
+        assert upsert_vector(mut db, "d1", v1.view_of(), 4u64, h1, 10i64) is .Ok(true)
+        assert upsert_vector(mut db, "d2", v2.view_of(), 4u64, h2, 11i64) is .Ok(true)
+        assert upsert_vector(mut db, "d3", v3.view_of(), 4u64, h3, 12i64) is .Ok(true)
+
+        // Case 1: d1 is rank #1 -> Recall=1.0, MRR=1.0, NDCG=1.0.
+        // Case 2: d2 is rank #1 -> Recall=1.0, MRR=1.0, NDCG=1.0.
+        // Case 3: query hits d3 at #1 while relevant is d2 (at #2 via tie-break/other) -> exact known metrics.
+        let cases: Vec<SearchEvalCase> = [
+            SearchEvalCase {
+                id: "c1",
+                query: "simd cosine",
+                query_vec_le: pack_vec4(1.0, 0.0, 0.0, 0.0),
+                relevant_ids: ["d1"],
+                k: 2u64,
+            },
+            SearchEvalCase {
+                id: "c2",
+                query: "fts5 bm25",
+                query_vec_le: pack_vec4(0.0, 1.0, 0.0, 0.0),
+                relevant_ids: ["d2"],
+                k: 2u64,
+            },
+            SearchEvalCase {
+                id: "c3",
+                query: "vault crypto",
+                query_vec_le: pack_vec4(0.0, 0.2, 0.98, 0.0),
+                relevant_ids: ["d2"],
+                k: 2u64,
+            },
+        ]
+
+        let .Ok(avg) = run_eval_suite(mut db, "eval", cases.view_of()) else { assert false; return }
+        // c1: (1, 1, 1); c2: (1, 1, 1); c3: d3 is #1, d2 is #2 -> recall=1.0, mrr=0.5, ndcg=1/log2(3)
+        let exp_recall = 1.0
+        let exp_mrr = (1.0 + 1.0 + 0.5) / 3.0
+        let exp_ndcg = (1.0 + 1.0 + (1.0 / std.f64.log2(3.0))) / 3.0
+        assert approx_eq(avg.recall, exp_recall, 1e-6)
+        assert approx_eq(avg.mrr, exp_mrr, 1e-6)
+        assert approx_eq(avg.ndcg, exp_ndcg, 1e-6)
+    }
+}

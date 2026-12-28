@@ -10,6 +10,7 @@ Workspace {
         "packages/visual",
         "packages/resilience",
         "packages/extract",
+        "packages/search",
     ]
     toolchain: "0.0.23"
 }
