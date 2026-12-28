@@ -122,23 +122,6 @@
       "min_tests": 2
     },
     {
-      "id": "blood-test",
-      "cmd": "true",
-      "after": [
-        "test-core",
-        "test-storage",
-        "test-web",
-        "test-crawl"
-      ],
-      "inputs": [
-        "workspace.blood",
-        "package.lock",
-        "blood-toolchain.toml",
-        "packages/"
-      ],
-      "timeout_s": 30
-    },
-    {
       "id": "bandage",
       "cmd": "bandage . && bandage complexity .",
       "inputs": [
