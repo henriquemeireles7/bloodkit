@@ -198,9 +198,9 @@ pub fn handle_crawl_mcp_line(
     line: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     if line.trim().is_empty() { return .None }
-    let req = match bloodkit.mcp.parse_rpc_line(line) {
+    let req = match bloodkit.mcp.parse_rpc_line_detailed(line) {
         .Ok(r) => r
-        .Err(err) => return .Some(bloodkit.mcp.encode_jsonrpc_error("null", err.error_code, err.error_message))
+        .Err(f) => return bloodkit.mcp.encode_rpc_parse_error(f)
     }
     if req.method != "tools/call" {
         return bloodkit.mcp.dispatch_rpc_line(server, line, noop_mcp_handler)

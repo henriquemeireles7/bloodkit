@@ -42,6 +42,15 @@ pub struct McpResponse {
     pub auto_heal_allowed: bool = true
 }
 
+/// A JSON-RPC parse failure. `id_raw` is the request id when the error came
+/// after the id was read (params errors), else `"null"`.
+@derive(Eq, Show)
+pub struct RpcParseError {
+    pub error: McpResponse
+    pub id_raw: str = "null"
+    pub is_notification: bool = false
+}
+
 @derive(Eq, Show)
 pub struct McpServer {
     pub info: McpServerInfo
@@ -559,7 +568,7 @@ priv fn apply_cursor_rpc_field(mut st: CursorRpcState, f: std.json.Field) -> Opt
     .None
 }
 
-priv fn parse_rpc_cursor(bs: [u8], s: u64, e: u64) -> Result<McpRequest, McpResponse> {
+priv fn scan_rpc_cursor(bs: [u8], s: u64, e: u64) -> Result<CursorRpcState, McpResponse> {
     let slice = bs[s..e]
     let root = std.json.Cursor.new(slice)
     let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err(mcp_rpc_err(-32700i64, "Parse error: invalid JSON")) }
@@ -583,30 +592,57 @@ priv fn parse_rpc_cursor(bs: [u8], s: u64, e: u64) -> Result<McpRequest, McpResp
     if !st.seen_method || st.method.is_empty() {
         return .Err(mcp_rpc_err(-32600i64, "Invalid Request: missing method"))
     }
-    let (tool_name, args_json) = if st.method == "tools/call" && st.seen_params {
-        parse_tools_call_params_cursor(st.params_raw)?
-    } else {
-        ("", "{}")
+    .Ok(move st)
+}
+
+priv fn parse_rpc_cursor(bs: [u8], s: u64, e: u64) -> Result<McpRequest, RpcParseError> {
+    let st = match scan_rpc_cursor(bs, s, e) {
+        .Ok(v) => v
+        .Err(err) => return .Err(RpcParseError { error: move err, id_raw: "null", is_notification: false })
     }
-    .Ok(McpRequest {
-        id_raw: move st.id_raw,
-        has_id: st.has_id,
-        method: move st.method,
-        tool_name: move tool_name,
-        args_json: move args_json,
-    })
+    if st.method != "tools/call" || !st.seen_params {
+        return .Ok(McpRequest { id_raw: move st.id_raw, has_id: st.has_id, method: move st.method })
+    }
+    match parse_tools_call_params_cursor(st.params_raw) {
+        .Ok((tool_name, args_json)) => .Ok(McpRequest {
+            id_raw: move st.id_raw,
+            has_id: st.has_id,
+            method: move st.method,
+            tool_name: move tool_name,
+            args_json: move args_json,
+        })
+        .Err(err) => .Err(RpcParseError { error: move err, id_raw: move st.id_raw, is_notification: !st.has_id })
+    }
+}
+
+/// Parses one JSON-RPC 2.0 MCP line. On failure, the error keeps the request id
+/// when it was already read (params errors), so the reply can echo it.
+pub fn parse_rpc_line_detailed(line: str) -> Result<McpRequest, RpcParseError> {
+    let bs: [u8] = line
+    let (s, e) = trim_json_bounds(bs)
+    if s >= e {
+        return .Err(RpcParseError { error: mcp_rpc_err(-32600i64, "Invalid Request: empty line"), id_raw: "null", is_notification: false })
+    }
+    if parse_rpc_fast(line, bs, s, e) is .Some(fast_req) {
+        return .Ok(move fast_req)
+    }
+    parse_rpc_cursor(bs, s, e)
 }
 
 /// Parses a single JSON-RPC 2.0 MCP line into `McpRequest`, returning a JSON-RPC
 /// error `McpResponse` (`-32700` parse error or `-32600` invalid request) on failure.
 pub fn parse_rpc_line(line: str) -> Result<McpRequest, McpResponse> {
-    let bs: [u8] = line
-    let (s, e) = trim_json_bounds(bs)
-    if s >= e { return .Err(mcp_rpc_err(-32600i64, "Invalid Request: empty line")) }
-    if parse_rpc_fast(line, bs, s, e) is .Some(fast_req) {
-        return .Ok(move fast_req)
+    match parse_rpc_line_detailed(line) {
+        .Ok(r) => .Ok(move r)
+        .Err(f) => .Err(move f.error)
     }
-    parse_rpc_cursor(bs, s, e)
+}
+
+/// Encodes a parse failure as a JSON-RPC error line. Returns `.None` for a
+/// notification (no id) whose params were invalid: JSON-RPC 2.0 never replies to those.
+pub fn encode_rpc_parse_error(f: RpcParseError) -> Option<str> {
+    if f.is_notification { return .None }
+    .Some(encode_jsonrpc_error(f.id_raw, f.error.error_code, f.error.error_message))
 }
 
 priv fn find_tool_index(tools: [McpTool], name: str) -> Option<u64> {
@@ -628,9 +664,9 @@ pub fn dispatch_rpc_line(
     let bs: [u8] = line
     let (s, e) = trim_json_bounds(bs)
     if s >= e { return .None }
-    let req = match parse_rpc_line(line) {
+    let req = match parse_rpc_line_detailed(line) {
         .Ok(r) => r
-        .Err(err) => return .Some(encode_jsonrpc_error("null", err.error_code, err.error_message))
+        .Err(f) => return encode_rpc_parse_error(f)
     }
     if req.method.starts_with("notifications/") || !req.has_id { return .None }
     if req.method == "tools/list" {

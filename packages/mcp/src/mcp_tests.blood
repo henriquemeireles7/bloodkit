@@ -67,6 +67,33 @@ test "security: MCP rejects malformed JSON, non-objects, unknown methods and unk
     assert unknown_tool is .Some(s) && s.contains("-32602")
 }
 
+test "cl-b58c: -32602 params errors echo the parsed id; unread ids and notifications stay null/silent" {
+    let srv = new_mcp_server(McpServerInfo {}, [McpTool { name: "echo", description: "Echo" }])
+
+    // id read before params: the error must carry it (numeric and string ids).
+    let bad_args = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":[1]}}", demo_mcp_handler)
+    assert bad_args is .Some(s) && s.contains("-32602") && s.contains("\"id\":41") && !s.contains("\"id\":null")
+    let bad_name = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":\"req-7\",\"method\":\"tools/call\",\"params\":{\"name\":5}}", demo_mcp_handler)
+    assert bad_name is .Some(s) && s.contains("-32602") && s.contains("\"id\":\"req-7\"")
+    // id after params in the object is still known once the whole object is read.
+    let id_last = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":\"x\",\"id\":42}", demo_mcp_handler)
+    assert id_last is .Some(s) && s.contains("-32602") && s.contains("\"id\":42")
+
+    // Notification (no id) with bad params: no reply at all.
+    assert dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":true}}", demo_mcp_handler) is .None
+
+    // Parse/Invalid Request errors where the id cannot be trusted stay null.
+    let bad_ver = dispatch_rpc_line(srv, "{\"jsonrpc\":\"1.0\",\"id\":43,\"method\":\"ping\"}", demo_mcp_handler)
+    assert bad_ver is .Some(s) && s.contains("-32600") && s.contains("\"id\":null")
+    let bad_json = dispatch_rpc_line(srv, "{\"jsonrpc\":\"2.0\",\"id\":44,", demo_mcp_handler)
+    assert bad_json is .Some(s) && s.contains("-32700") && s.contains("\"id\":null")
+
+    // Public detailed parser keeps the id; the legacy parser still returns the bare error.
+    let detailed = parse_rpc_line_detailed("{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":[]}")
+    assert detailed is .Err(f) && f.id_raw == "45" && !f.is_notification && f.error.error_code == -32602i64
+    assert parse_rpc_line("{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"tools/call\",\"params\":[]}") is .Err(r) && r.error_code == -32602i64
+}
+
 test "security: Four-Stops Money-Gate blocks NUL, Cyrillic, ZWSP, fullwidth, weak tokens and mismatched tokens" {
     let expected = "founder-confirm-9472-alpha-zeta"
     let pol = MoneyGatePolicy { expected_token: expected.clone() }
