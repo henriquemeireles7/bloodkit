@@ -19,6 +19,10 @@ test "low_memory_chromium_args and discover_browser live check" {
         if found is .Some(p) {
             assert !p.is_empty()
         }
+        let inv = discover_two_tier_engines()
+        if inv.tier1_bareweb is .Some(bw) {
+            assert !bw.is_empty()
+        }
     }
 }
 
@@ -38,7 +42,6 @@ test "parse_devtools_active_port and parse_cdp_version_response" {
 }
 
 test "RFC 6455 WebSocket handshake, accept vector, and 7-bit/16-bit/64-bit frame round-trip" {
-    // Official RFC 6455 section 1.3 test vector
     let key = "dGhlIHNhbXBsZSBub25jZQ=="
     let expected_accept = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
     assert ws_compute_accept(key) == expected_accept
@@ -49,7 +52,6 @@ test "RFC 6455 WebSocket handshake, accept vector, and 7-bit/16-bit/64-bit frame
     assert hs.contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==")
     assert hs.contains("Sec-WebSocket-Version: 13")
 
-    // Small (7-bit length) masked round-trip
     let cmd = cdp_build_command(1u64, "Page.navigate", "{\"url\":\"https://example.com\"}")
     assert cmd == "{\"id\":1,\"method\":\"Page.navigate\",\"params\":{\"url\":\"https://example.com\"}}"
     let mask: [u8; 4] = [0x37u8, 0xfau8, 0x21u8, 0x3du8]
@@ -59,14 +61,12 @@ test "RFC 6455 WebSocket handshake, accept vector, and 7-bit/16-bit/64-bit frame
     assert dec_small.fin && dec_small.opcode == WS_OP_TEXT && dec_small.masked
     assert std.text.from_utf8(dec_small.payload)? == cmd
 
-    // 16-bit length (300 bytes)
     let med: Vec<u8> = Vec.filled(300u64, 'A')
     let med_frame = ws_encode_client_frame_with_mask(med.view_of(), mask)
     let dec_med = ws_decode_server_frame(med_frame.view_of())?
     assert dec_med.payload.len() == 300u64
     assert dec_med.consumed == med_frame.len()
 
-    // 64-bit length (70000 bytes)
     let big: Vec<u8> = Vec.filled(70_000u64, 'Z')
     let big_frame = ws_encode_client_frame_with_mask(big.view_of(), mask)
     let dec_big = ws_decode_server_frame(big_frame.view_of())?
@@ -74,7 +74,6 @@ test "RFC 6455 WebSocket handshake, accept vector, and 7-bit/16-bit/64-bit frame
     assert dec_big.payload[0u64] == 'Z'
     assert dec_big.payload[69_999u64] == 'Z'
 
-    // Close & Ping server control frames (unmasked)
     let ping: Vec<u8> = [0x89u8, 0x02u8, 'o', 'k']
     let dec_ping = ws_decode_server_frame(ping.view_of())?
     assert dec_ping.opcode == WS_OP_PING && dec_ping.payload.len() == 2u64
@@ -82,7 +81,6 @@ test "RFC 6455 WebSocket handshake, accept vector, and 7-bit/16-bit/64-bit frame
     let dec_close = ws_decode_server_frame(close_f.view_of())?
     assert dec_close.opcode == WS_OP_CLOSE
 
-    // Truncated frame rejected
     assert (try ws_decode_server_frame(med_frame.view_of()[0u64..10u64])).is_err()
 }
 
@@ -121,7 +119,6 @@ test "Profile isolation, SSRF URL blocking, and zero-leak secret fill" {
         let prof = resolve_isolated_profile_dir(td.path(), "tenant_alpha-1")?
         assert prof.ends_with("/tenant_alpha-1")
 
-        // Reject traversal, slashes, dots, symlinks
         assert (try resolve_isolated_profile_dir(td.path(), "../escape")).is_err()
         assert (try resolve_isolated_profile_dir(td.path(), "a/b")).is_err()
         assert (try resolve_isolated_profile_dir(td.path(), ".hidden")).is_err()
@@ -129,8 +126,8 @@ test "Profile isolation, SSRF URL blocking, and zero-leak secret fill" {
         std.sys.Fs.symlink(td.path(), sym)?
         assert (try resolve_isolated_profile_dir(td.path(), "symprof")).is_err()
 
-        // SSRF guard checks
         assert is_safe_navigation_url("https://example.com/pricing", false)
+        assert is_safe_navigation_url("https://cafe.dead/path", false)
         assert !is_safe_navigation_url("file:///etc/passwd", true)
         assert !is_safe_navigation_url("javascript:alert(1)", true)
         assert !is_safe_navigation_url("data:text/html,<h1>x</h1>", true)
@@ -142,19 +139,282 @@ test "Profile isolation, SSRF URL blocking, and zero-leak secret fill" {
         assert !is_safe_navigation_url("http://2130706433/", true)
         assert !is_safe_navigation_url("http://0x7f000001/", true)
         assert !is_safe_navigation_url("http://0177.0.0.1/", true)
+        assert !is_safe_navigation_url("http://127.1/", true)
         assert !is_safe_navigation_url("http://[::ffff:127.0.0.1]/", true)
         assert !is_safe_navigation_url("http://127.0.0.1:8080/", false)
         assert is_safe_navigation_url("http://127.0.0.1:8080/", true)
         assert is_safe_navigation_url("http://[::1]:9222/", true)
         assert is_safe_navigation_url("http://localhost:3000/", true)
 
-        // Zero-leak fill command
         let secret = "super-sensitive-password-999"
         let cmd = zero_leak_fill_command(7u64, "@e1", secret)
         assert cmd.cdp_json.contains("\"method\":\"Input.insertText\"")
         assert cmd.cdp_json.contains(secret)
         assert !cmd.safe_summary.contains(secret)
         assert cmd.safe_summary.contains("[REDACTED]")
+    }
+}
+
+priv fn make_url_of_len(total_bytes: u64) -> str {
+    let prefix = "https://example.com/"
+    let buf = std.bytes.Bytes.with_capacity(total_bytes)
+    buf.push_str(prefix)
+    let i = prefix.len()
+    while i < total_bytes {
+        buf.push_byte('a')
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+test "security: URL 4096-byte cap, backslash authority, IPv6 alternate forms, and output path guard" {
+    provide { std.sys.Host } {
+        // Exact MAX_NAVIGATION_URL_BYTES boundary
+        assert is_safe_navigation_url(make_url_of_len(MAX_NAVIGATION_URL_BYTES), false)
+        assert !is_safe_navigation_url(make_url_of_len(MAX_NAVIGATION_URL_BYTES + 1u64), false)
+
+        // Backslash & userinfo authority confusion attacks
+        assert !is_safe_navigation_url("https://127.0.0.1\\@example.com/", true)
+        assert !is_safe_navigation_url("https://127.0.0.1\\example.com/", true)
+        assert !is_safe_navigation_url("https://user@example.com/dashboard", true)
+
+        // IPv6 zone IDs, IPv4-compatible/mapped, non-canonical loopback, and public IPv6
+        assert !is_safe_navigation_url("http://[::1%25eth0]/", true)
+        assert !is_safe_navigation_url("http://[fe80::1%eth0]/", true)
+        assert !is_safe_navigation_url("http://[::127.0.0.1]/", true)
+        assert !is_safe_navigation_url("http://[::ffff:7f00:1]/", true)
+        assert !is_safe_navigation_url("http://[0:0:0:0:0:ffff:127.0.0.1]/", true)
+        assert !is_safe_navigation_url("http://[0000::1]/", true)
+        assert !is_safe_navigation_url("http://[::]/", true)
+        assert is_safe_navigation_url("http://[2606:2800:220:1:248:1893:25c8:1946]/", false)
+
+        // Screenshot output path validation (traversal, flag injection, symlink target & parent)
+        let td = std.r#test.TempDir.with_prefix("bk-out-")?
+        defer { let _ = try td.close() }
+        let ok_path = std.path.join(td.path(), "shot.png")
+        assert validate_output_path(ok_path)? == ok_path
+        assert (try validate_output_path("../escape.png")).is_err()
+        assert (try validate_output_path("${td.path()}/../escape.png")).is_err()
+        assert (try validate_output_path("-evil.png")).is_err()
+        assert (try validate_output_path("bad\x00.png")).is_err()
+        let sym_out = std.path.join(td.path(), "link.png")
+        std.sys.Fs.symlink(ok_path, sym_out)?
+        assert (try validate_output_path(sym_out)).is_err()
+    }
+}
+
+test "bareweb profiles, dump formats, chromeless vs chrome screenshots, and parallel -j crawl" {
+    provide { std.sys.Host } {
+        // Dual profiles + explicit overrides + all 5 dump formats
+        let priv_cfg = BarewebConfig {
+            profile: .Privacy,
+            js: .ForceOn,
+            https_only: .ForceOn,
+            block_trackers: .ForceOn,
+            no_css: true,
+            js_mem_mb: 32u32,
+            js_timeout_ms: 1500u32,
+            stats: true,
+        }
+        let md_args = build_bareweb_dump_args("https://example.org/docs", .Markdown, priv_cfg)?
+        assert md_args[0u64] == "--headless"
+        assert md_args.contains("--profile") && md_args.contains("privacy")
+        assert md_args.contains("--js") && md_args.contains("--https-only") && md_args.contains("--block")
+        assert md_args.contains("--no-css") && md_args.contains("--stats")
+        assert md_args.contains("--dump") && md_args.contains("markdown")
+        assert md_args[md_args.len() - 1u64] == "https://example.org/docs"
+
+        let compat = BarewebConfig {}
+        assert build_bareweb_dump_args("https://example.org", .Agent, compat)?.contains("agent")
+        assert build_bareweb_dump_args("https://example.org", .Links, compat)?.contains("links")
+        assert build_bareweb_dump_args("https://example.org", .Json, compat)?.contains("json")
+        assert build_bareweb_dump_args("https://example.org", .Text, compat)?.contains("text")
+        assert (try build_bareweb_dump_args("http://169.254.169.254/latest", .Markdown, compat)).is_err()
+
+        // MCP launch args
+        let mcp_args = build_bareweb_mcp_args(BarewebConfig { profile: .Privacy })?
+        assert mcp_args[0u64] == "mcp" && mcp_args.contains("privacy")
+
+        // Chromeless default vs opt-in --chrome screenshot
+        let td = std.r#test.TempDir.with_prefix("bk-shot-")?
+        defer { let _ = try td.close() }
+        let out_png = std.path.join(td.path(), "view.png")
+        let clean_shot = build_bareweb_screenshot_args("https://example.org", out_png, compat)?
+        assert !clean_shot.contains("--chrome")
+        assert clean_shot.contains("--screenshot") && clean_shot.contains(out_png)
+        assert clean_shot.contains("--viewport") && clean_shot.contains("1280x720")
+
+        let chrome_cfg = BarewebConfig { include_chrome: true, viewport_w: 1440u32, viewport_h: 900u32 }
+        let chrome_shot = build_bareweb_screenshot_args("https://example.org", out_png, chrome_cfg)?
+        assert chrome_shot.contains("--chrome") && chrome_shot.contains("1440x900")
+        assert (try build_bareweb_screenshot_args("https://example.org", "../bad.png", compat)).is_err()
+
+        // Parallel -j multi-URL crawl clamping (1..=64) & per-URL SSRF fail-closed
+        let urls: Vec<str> = ["https://example.org/a", "https://example.org/b"]
+        let crawl_hi = build_bareweb_multi_dump_args(urls.view_of(), .Markdown, 999u32, compat)?
+        assert crawl_hi.contains("-j") && crawl_hi.contains("64")
+        let crawl_lo = build_bareweb_multi_dump_args(urls.view_of(), .Links, 0u32, compat)?
+        assert crawl_lo.contains("-j") && crawl_lo.contains("1")
+
+        let bad_batch: Vec<str> = ["https://example.org/ok", "https://127.0.0.1\\@example.com/"]
+        assert (try build_bareweb_multi_dump_args(bad_batch.view_of(), .Markdown, 4u32, compat)).is_err()
+        let empty_urls: Vec<str> = []
+        assert (try build_bareweb_multi_dump_args(empty_urls.view_of(), .Markdown, 4u32, compat)).is_err()
+    }
+}
+
+test "two-tier auto-escalation decisions and SPA/WebGL/failure detection" {
+    let base_req = BrowseRequest { url: "https://example.org/article" }
+    assert decide_initial_tier(base_req, true, true) == (.Tier1Bareweb, .None)
+    assert decide_initial_tier(base_req, false, true) == (.Tier2Chromium, .Tier1Unavailable)
+
+    let auth_req = BrowseRequest { url: "https://app.example.org/settings", requires_auth: true }
+    assert decide_initial_tier(auth_req, true, true) == (.Tier2Chromium, .AuthOrSessionRequired)
+
+    let sess_req = BrowseRequest { url: "https://app.example.org/dash", requires_persistent_session: true }
+    assert decide_initial_tier(sess_req, true, true) == (.Tier2Chromium, .AuthOrSessionRequired)
+
+    let exp_req = BrowseRequest { url: "https://example.org", require_tier2: true }
+    assert decide_initial_tier(exp_req, true, true) == (.Tier2Chromium, .ExplicitTier2)
+
+    assert detect_spa_or_escalation("# Real Article\nBody content here.", 0i32) is .None
+    assert detect_spa_or_escalation("", 1i32) is .Tier1Failed
+    assert detect_spa_or_escalation("   ", 0i32) is .HeavySpaDetected
+    assert detect_spa_or_escalation("<html><body><div id=\"root\"></div></body></html>", 0i32) is .HeavySpaDetected
+    assert detect_spa_or_escalation("You need to enable JavaScript to run this app.", 0i32) is .HeavySpaDetected
+    assert detect_spa_or_escalation("<script id=\"__NEXT_DATA__\">{\"p\":1}</script>", 0i32) is .HeavySpaDetected
+    assert detect_spa_or_escalation("<div class=\"cf-turnstile\">Checking your browser</div>", 0i32) is .HeavySpaDetected
+    assert detect_spa_or_escalation("<canvas id=\"scene\">WebGL</canvas>", 0i32) is .CanvasOrWebGlRequired
+}
+
+test "ref-based MCP tool catalog, strict ref validation, zero-leak fill, and Four-Stops checkout submit" {
+    let specs = browser_mcp_tool_specs()
+    assert specs.len() == 14u64
+    let found_submit = false
+    for s in specs {
+        assert s.name.starts_with("browser_")
+        assert !s.bareweb_method.is_empty()
+        if s.name == "browser_submit" {
+            found_submit = true
+            assert s.money_gated && !s.auto_heal_allowed
+        }
+    }
+    assert found_submit
+
+    // Strict ^e[1-9][0-9]*$ validation
+    assert is_valid_element_ref("e1")
+    assert is_valid_element_ref("e42")
+    assert !is_valid_element_ref("")
+    assert !is_valid_element_ref("e0")
+    assert !is_valid_element_ref("e01")
+    assert !is_valid_element_ref("@e1")
+    assert !is_valid_element_ref("e1\"}")
+    assert !is_valid_element_ref("e1;id")
+
+    // Tier-1 click, secret zero-leak fill, and Four-Stops checkout submit
+    let click_ok = build_ref_action_jsonrpc(1u64, RefAction { kind: .Click, ref_id: "e3" })
+    assert click_ok is .Ok(c) && c.cdp_json.contains("\"method\":\"click\"") && c.cdp_json.contains("\"ref\":3")
+
+    let pw = "ultra-secret-cvv-9941"
+    let fill_res = build_ref_action_jsonrpc(2u64, RefAction { kind: .Fill, ref_id: "e5", value: pw.clone(), secret: true })
+    assert fill_res is .Ok(f)
+        && f.cdp_json.contains(pw)
+        && !f.safe_summary.contains(pw)
+        && f.safe_summary.contains("[REDACTED]")
+
+    let sub_norm = build_ref_action_jsonrpc(3u64, RefAction { kind: .Submit, ref_id: "e7", form_action_url: "https://example.org/search" })
+    assert sub_norm is .Ok(sn) && !sn.money_gated && sn.auto_heal_allowed
+
+    let sub_pay = build_ref_action_jsonrpc(4u64, RefAction { kind: .Submit, ref_id: "e8", form_action_url: "https://shop.example.org/checkout/pay" })
+    assert sub_pay is .Ok(sp) && sp.money_gated && !sp.auto_heal_allowed && sp.safe_summary.contains("[MONEY_GATED")
+
+    // Tier-2 CDP parity + invalid ref / missing DOM node rejection
+    let t2_sub = build_ref_action_jsonrpc(5u64, RefAction {
+        kind: .Submit,
+        ref_id: "e2",
+        backend_dom_node_id: 505i64,
+        tier: .Tier2Chromium,
+        is_payment_or_checkout: true,
+    })
+    assert t2_sub is .Ok(ts) && ts.cdp_json.contains("505") && ts.money_gated && !ts.auto_heal_allowed
+    assert build_ref_action_jsonrpc(6u64, RefAction { kind: .Click, ref_id: "e0" }) is .Err(_)
+    assert build_ref_action_jsonrpc(7u64, RefAction { kind: .Click, ref_id: "e1", tier: .Tier2Chromium }) is .Err(_)
+}
+
+priv fn write_executable_stub(path: str, script: str) needs { std.sys.Fs } fails { BrowserError } {
+    let fd_res = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0x1c0u32)
+    let .Ok(fd) = move fd_res else {
+        fail browser_err("stub_create", "failed creating executable stub")
+    }
+    let bs = std.bytes.of_str(script)
+    let wr = try std.sys.Fs.write_all(fd, bs.view_of())
+    let cl = try std.sys.Fs.close(move fd)
+    if wr is .Err(_) || cl is .Err(_) {
+        fail browser_err("stub_write", "failed writing executable stub")
+    }
+}
+
+test "live std.sys.Process bareweb runner, env scrubbing, screenshot, crawl, and SPA escalation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Pure env scrubber verification
+        let env_pairs: Vec<(str, str)> = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/home/tester"),
+            ("OPENAI_API_KEY", "sk-placeholder"),
+            ("LD_PRELOAD", "/tmp/evil.so"),
+            ("SESSION_COOKIE", "sid=1"),
+            ("GITHUB_TOKEN", "ghp-placeholder"),
+        ]
+        let scrubbed = scrub_browser_env_pairs(env_pairs.view_of())
+        assert scrubbed.len() == 2u64
+        assert scrubbed[0u64] == "PATH=/usr/bin"
+
+        let td = std.r#test.TempDir.with_prefix("bk-bw-live-")?
+        defer { let _ = try td.close() }
+        let stub = std.path.join(td.path(), "bareweb-stub")
+        let script = "#!/bin/sh\nmode=\"\"\nout=\"\"\nfor a in \"$$@\"; do\n  if [ \"$$mode\" = \"shot\" ]; then out=\"$$a\"; mode=\"\"; fi\n  if [ \"$$a\" = \"--screenshot\" ]; then mode=\"shot\"; fi\n  case \"$$a\" in\n    *spa-shell*) echo '<div id=\"root\"></div>'; exit 0 ;;\n  esac\ndone\nif [ -n \"$$out\" ]; then\n  printf '\\211PNG\\r\\n\\032\\nSTUB' > \"$$out\"\n  echo 'ok-screenshot'\n  exit 0\nfi\necho \"# Bareweb Stub OK\"\necho \"ARGS: $$*\"\n"
+        write_executable_stub(stub, script)?
+
+        // Live loopback TCP HTTP server proving real loopback URL execution
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cfg = BarewebConfig { allow_loopback: true, profile: .Compat }
+        let url_ok = "http://127.0.0.1:${port}/article"
+
+        let dump_res = run_bareweb_dump(stub, url_ok, .Markdown, cfg)?
+        assert dump_res.ok && dump_res.exit_code == 0i32
+        assert dump_res.escalation is .None
+        assert dump_res.stdout.contains("# Bareweb Stub OK")
+        assert dump_res.stdout.contains("--dump markdown")
+
+        // Live screenshot execution
+        let shot_path = std.path.join(td.path(), "live-shot.png")
+        let shot_res = run_bareweb_screenshot(stub, url_ok, shot_path, cfg)?
+        assert shot_res.ok && shot_res.exit_code == 0i32
+        let shot_meta = std.sys.Fs.stat(shot_path)?
+        assert shot_meta.len > 0u64
+
+        // Live multi-URL parallel crawl execution
+        let crawl_urls: Vec<str> = ["http://127.0.0.1:${port}/a", "http://127.0.0.1:${port}/b"]
+        let crawl_res = run_bareweb_multi_dump(stub, crawl_urls.view_of(), .Links, 4u32, cfg)?
+        assert crawl_res.ok && crawl_res.stdout.contains("-j 4")
+        assert crawl_res.stdout.contains("/a") && crawl_res.stdout.contains("/b")
+
+        // Live SPA shell triggers automatic HeavySpaDetected escalation
+        let spa_res = run_bareweb_dump(stub, "http://127.0.0.1:${port}/spa-shell", .Markdown, cfg)?
+        assert !spa_res.ok && spa_res.escalation is .HeavySpaDetected
+
+        // browse_two_tier enforces SSRF guard and builds Tier-2 Chromium launch plan on auth escalation
+        assert (try browse_two_tier(BrowseRequest { url: "http://169.254.169.254/" }, td.path())).is_err()
+        let esc_res = browse_two_tier(BrowseRequest {
+            url: url_ok,
+            requires_auth: true,
+            allow_loopback: true,
+        }, td.path())?
+        assert esc_res.tier_used is .Tier2Chromium
+        assert esc_res.escalation is .AuthOrSessionRequired
+        assert esc_res.tier2_launch_args.contains("--headless=new")
     }
 }
 
@@ -181,7 +441,6 @@ test "probe_cdp_version over live loopback TCP socket and OS-masked ws_encode_cl
         assert ver.browser == "HeadlessChrome/132"
         assert ver.web_socket_debugger_url.contains("/devtools/browser/live")
 
-        // OS-RNG masked WebSocket client frame round-trip
         let payload = std.bytes.of_str("{\"id\":9,\"method\":\"Runtime.evaluate\",\"params\":{}}")
         let framed = ws_encode_client_frame(payload.view_of())?
         let dec = ws_decode_server_frame(framed.view_of())?

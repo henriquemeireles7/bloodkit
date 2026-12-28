@@ -1,0 +1,309 @@
+namespace bloodkit.browser
+
+// ---------------------------------------------------------------------------
+// Ref-Based MCP Tool Catalog & Zero-Leak / Four-Stops JSON-RPC Builders
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct BrowserMcpToolSpec {
+    pub name: str
+    pub bareweb_method: str
+    pub description: str
+    pub input_schema_json: str
+    pub tier: BrowserTier = .Tier1Bareweb
+    pub money_gated: bool = false
+    pub auto_heal_allowed: bool = true
+}
+
+@derive(Eq, Show)
+pub enum RefActionKind {
+    Click
+    Fill
+    Submit
+}
+
+@derive(Eq, Show)
+pub struct RefAction {
+    pub kind: RefActionKind
+    pub ref_id: str
+    pub value: str = ""
+    pub secret: bool = false
+    pub backend_dom_node_id: i64 = 0i64
+    pub tier: BrowserTier = .Tier1Bareweb
+    pub is_payment_or_checkout: bool = false
+    pub form_action_url: str = ""
+}
+
+/// Strictly validates an element ref ID matching `^e[1-9][0-9]*$` (max 16 bytes).
+/// Rejects `@e1`, `e0`, `e01`, whitespace, quotes, and injection payloads.
+pub fn is_valid_element_ref(ref_id: str) -> bool {
+    let bs: [u8] = ref_id
+    if bs.len < 2u64 || bs.len > 16u64 { return false }
+    if bs[0u64] != 'e' { return false }
+    if bs[1u64] < '1' || bs[1u64] > '9' { return false }
+    let i: u64 = 2u64
+    while i < bs.len {
+        if bs[i] < '0' || bs[i] > '9' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_element_ref_num(ref_id: str) -> Result<u64, BrowserError> {
+    if !is_valid_element_ref(ref_id) {
+        return .Err(browser_err("invalid_ref", "element ref must match ^e[1-9][0-9]*$"))
+    }
+    let bs: [u8] = ref_id
+    let acc: u64 = 0u64
+    let i: u64 = 1u64
+    while i < bs.len {
+        acc = acc * 10u64 + (bs[i] - '0').to_u64()
+        i += 1u64
+    }
+    .Ok(acc)
+}
+
+/// Returns true if a form submission targets checkout, billing, payment, or money movement
+/// (enforcing the Four-Stops money gate with `auto_heal_allowed: false`).
+pub fn is_checkout_or_payment_action(form_action_url: str, is_payment_or_checkout: bool) -> bool {
+    if is_payment_or_checkout { return true }
+    let low = to_ascii_lower_str(form_action_url.trim())
+    if low.is_empty() { return false }
+    low.contains("checkout")
+        || low.contains("billing")
+        || low.contains("/pay")
+        || low.contains("payment")
+        || low.contains("stripe.com")
+        || low.contains("paypal.com")
+        || low.contains("charge")
+        || low.contains("purchase")
+        || low.contains("subscribe")
+        || low.contains("refund")
+        || low.contains("payout")
+}
+
+priv fn build_tier1_ref_cmd(
+    id: u64,
+    ref_num: u64,
+    action: RefAction,
+    money_gated: bool,
+) -> ZeroLeakCommand {
+    match action.kind {
+        .Click => {
+            let json = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"click\",\"params\":{\"ref\":${ref_num}}}"
+            ZeroLeakCommand {
+                cdp_json: json,
+                safe_summary: "tier1#${id} click ref=${action.ref_id}",
+                money_gated: false,
+                auto_heal_allowed: true,
+            }
+        }
+        .Fill => {
+            let esc = json_escape_str(action.value)
+            let json = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"fill\",\"params\":{\"ref\":${ref_num},\"value\":\"${esc}\"}}"
+            let summary = if action.secret {
+                "tier1#${id} fill ref=${action.ref_id} bytes=${action.value.len()} [REDACTED]"
+            } else {
+                "tier1#${id} fill ref=${action.ref_id} bytes=${action.value.len()}"
+            }
+            ZeroLeakCommand {
+                cdp_json: json,
+                safe_summary: summary,
+                money_gated: false,
+                auto_heal_allowed: true,
+            }
+        }
+        .Submit => {
+            let json = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"submit\",\"params\":{\"ref\":${ref_num}}}"
+            let summary = if money_gated {
+                "tier1#${id} submit ref=${action.ref_id} [MONEY_GATED auto_heal_allowed=false]"
+            } else {
+                "tier1#${id} submit ref=${action.ref_id}"
+            }
+            ZeroLeakCommand {
+                cdp_json: json,
+                safe_summary: summary,
+                money_gated: money_gated,
+                auto_heal_allowed: !money_gated,
+            }
+        }
+    }
+}
+
+priv fn build_tier2_ref_cmd(
+    id: u64,
+    action: RefAction,
+    money_gated: bool,
+) -> Result<ZeroLeakCommand, BrowserError> {
+    match action.kind {
+        .Fill => {
+            let esc = json_escape_str(action.value)
+            let json = cdp_build_command(id, "Input.insertText", "{\"text\":\"${esc}\"}")
+            let summary = if action.secret {
+                "tier2#${id} Input.insertText ref=${action.ref_id} bytes=${action.value.len()} [REDACTED]"
+            } else {
+                "tier2#${id} Input.insertText ref=${action.ref_id} bytes=${action.value.len()}"
+            }
+            .Ok(ZeroLeakCommand {
+                cdp_json: json,
+                safe_summary: summary,
+                money_gated: false,
+                auto_heal_allowed: true,
+            })
+        }
+        .Click => {
+            if action.backend_dom_node_id <= 0i64 {
+                return .Err(browser_err("missing_dom_node", "Tier-2 click requires positive backend_dom_node_id"))
+            }
+            let json = cdp_build_command(id, "DOM.resolveNode", "{\"backendNodeId\":${action.backend_dom_node_id}}")
+            .Ok(ZeroLeakCommand {
+                cdp_json: json,
+                safe_summary: "tier2#${id} click ref=${action.ref_id} node=${action.backend_dom_node_id}",
+                money_gated: false,
+                auto_heal_allowed: true,
+            })
+        }
+        .Submit => {
+            if action.backend_dom_node_id <= 0i64 {
+                return .Err(browser_err("missing_dom_node", "Tier-2 submit requires positive backend_dom_node_id"))
+            }
+            let json = cdp_build_command(id, "DOM.resolveNode", "{\"backendNodeId\":${action.backend_dom_node_id}}")
+            let summary = if money_gated {
+                "tier2#${id} submit ref=${action.ref_id} node=${action.backend_dom_node_id} [MONEY_GATED auto_heal_allowed=false]"
+            } else {
+                "tier2#${id} submit ref=${action.ref_id} node=${action.backend_dom_node_id}"
+            }
+            .Ok(ZeroLeakCommand {
+                cdp_json: json,
+                safe_summary: summary,
+                money_gated: money_gated,
+                auto_heal_allowed: !money_gated,
+            })
+        }
+    }
+}
+
+/// Builds a validated, zero-leak JSON-RPC command for ref-based `click`, `fill`, or `submit`
+/// across both Tier-1 `bareweb --headless --agent` and Tier-2 Chromium CDP.
+pub fn build_ref_action_jsonrpc(id: u64, action: RefAction) -> Result<ZeroLeakCommand, BrowserError> {
+    if id == 0u64 {
+        return .Err(browser_err("invalid_id", "JSON-RPC id must be >= 1"))
+    }
+    let ref_num = parse_element_ref_num(action.ref_id)?
+    let money_gated = match action.kind {
+        .Submit => is_checkout_or_payment_action(action.form_action_url, action.is_payment_or_checkout)
+        _ => false
+    }
+    match action.tier {
+        .Tier1Bareweb => .Ok(build_tier1_ref_cmd(id, ref_num, action, money_gated))
+        .Tier2Chromium => build_tier2_ref_cmd(id, action, money_gated)
+    }
+}
+
+priv fn push_nav_tools(mut specs: Vec<BrowserMcpToolSpec>) {
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_navigate",
+        bareweb_method: "navigate",
+        description: "Navigate to an SSRF-validated HTTP(S) URL with Tier-1 bareweb or Tier-2 Chromium.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\"},\"profile\":{\"type\":\"string\",\"enum\":[\"compat\",\"privacy\"]}}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_back",
+        bareweb_method: "back",
+        description: "Navigate back one entry in session history.",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_forward",
+        bareweb_method: "forward",
+        description: "Navigate forward one entry in session history.",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_reload",
+        bareweb_method: "reload",
+        description: "Reload the current page.",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+    })
+}
+
+priv fn push_dump_and_render_tools(mut specs: Vec<BrowserMcpToolSpec>) {
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_dump",
+        bareweb_method: "snapshot",
+        description: "1-call headless dump in markdown, agent, links, json, or text with compat or privacy profile.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"url\"],\"properties\":{\"url\":{\"type\":\"string\"},\"format\":{\"type\":\"string\",\"enum\":[\"markdown\",\"agent\",\"links\",\"json\",\"text\"]},\"profile\":{\"type\":\"string\",\"enum\":[\"compat\",\"privacy\"]}}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_screenshot",
+        bareweb_method: "screenshot",
+        description: "Capture a clean chromeless viewport PNG by default; pass chrome=true to include URL/status bar.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"url\",\"path\"],\"properties\":{\"url\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"viewport\":{\"type\":\"string\",\"default\":\"1280x720\"},\"chrome\":{\"type\":\"boolean\",\"default\":false}}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_crawl_urls",
+        bareweb_method: "crawl",
+        description: "Parallel multi-URL headless dump with -j workers (clamped 1..=64) and per-URL SSRF guard.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"urls\"],\"properties\":{\"urls\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"format\":{\"type\":\"string\",\"enum\":[\"markdown\",\"agent\",\"links\",\"json\",\"text\"]},\"jobs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":64}}}",
+    })
+}
+
+priv fn push_interaction_tools(mut specs: Vec<BrowserMcpToolSpec>) {
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_click",
+        bareweb_method: "click",
+        description: "Click an interactive element by [ref=eN] ID (validated ^e[1-9][0-9]*$).",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"ref\"],\"properties\":{\"ref\":{\"type\":\"string\",\"pattern\":\"^e[1-9][0-9]*$\"}}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_fill",
+        bareweb_method: "fill",
+        description: "Fill a form field by [ref=eN] ID; secret=true redacts the value from all summaries and logs.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"ref\",\"value\"],\"properties\":{\"ref\":{\"type\":\"string\",\"pattern\":\"^e[1-9][0-9]*$\"},\"value\":{\"type\":\"string\"},\"secret\":{\"type\":\"boolean\",\"default\":false}}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_submit",
+        bareweb_method: "submit",
+        description: "Submit a form by [ref=eN] ID; checkout/billing/payment actions enforce Four-Stops money_gated=true, auto_heal_allowed=false.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"ref\"],\"properties\":{\"ref\":{\"type\":\"string\",\"pattern\":\"^e[1-9][0-9]*$\"},\"is_payment_or_checkout\":{\"type\":\"boolean\",\"default\":false},\"form_action_url\":{\"type\":\"string\"}}}",
+        money_gated: true,
+        auto_heal_allowed: false,
+    })
+}
+
+priv fn push_session_tools(mut specs: Vec<BrowserMcpToolSpec>) {
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_extract_links",
+        bareweb_method: "extract_links",
+        description: "Extract structured links from the active document.",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_stats",
+        bareweb_method: "stats",
+        description: "Return security, tracker-blocking, and RSS memory telemetry for the active session.",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_cookies_clear",
+        bareweb_method: "cookies_clear",
+        description: "Clear all in-memory session cookies.",
+        input_schema_json: "{\"type\":\"object\",\"properties\":{}}",
+    })
+    specs.push(BrowserMcpToolSpec {
+        name: "browser_block_domain",
+        bareweb_method: "block_domain",
+        description: "Add a tracker or unwanted domain to the active session blocklist.",
+        input_schema_json: "{\"type\":\"object\",\"required\":[\"domain\"],\"properties\":{\"domain\":{\"type\":\"string\"}}}",
+    })
+}
+
+/// Returns the complete typed MCP tool specification catalog matching `bareweb mcp` and Tier-2 CDP parity.
+pub fn browser_mcp_tool_specs() -> Vec<BrowserMcpToolSpec> {
+    let specs: Vec<BrowserMcpToolSpec> = Vec.with_capacity(14u64)
+    push_nav_tools(mut specs)
+    push_dump_and_render_tools(mut specs)
+    push_interaction_tools(mut specs)
+    push_session_tools(mut specs)
+    specs
+}

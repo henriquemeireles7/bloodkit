@@ -1,5 +1,8 @@
 namespace bloodkit.browser
 
+pub const MAX_NAVIGATION_URL_BYTES: u64 = 4096u64
+pub const MAX_OUTPUT_PATH_BYTES: u64 = 1024u64
+
 @inline
 priv fn lower_b(b: u8) -> u8 {
     if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
@@ -111,6 +114,61 @@ pub fn resolve_isolated_profile_dir(
     joined
 }
 
+priv fn parent_dir_of(path: str) -> str {
+    let bs: [u8] = path
+    let i = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == '/' {
+            return if i == 0u64 { "/" } else { path[0u64..i].clone() }
+        }
+    }
+    ""
+}
+
+priv fn check_not_symlink(path: str, err_msg: str) needs { std.sys.Fs } fails { BrowserError } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok(meta) {
+        if meta.kind is .Symlink {
+            fail browser_err("symlink_rejected", err_msg)
+        }
+    }
+}
+
+priv fn has_control_byte(bs: [u8], s: u64, e: u64) -> bool {
+    let i = s
+    while i < e {
+        if bs[i] < 32u8 || bs[i] == 127u8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Validates a browser output path (such as `--screenshot`) against traversal, NUL/control bytes,
+/// leading-dash CLI flag injection, and symlinks on target or parent directory.
+pub fn validate_output_path(path: str) -> str needs { std.sys.Fs } fails { BrowserError } {
+    let clean = path.trim()
+    let bs: [u8] = clean
+    if bs.len == 0u64 || bs.len > MAX_OUTPUT_PATH_BYTES {
+        fail browser_err("invalid_output_path", "output path must be 1..=1024 bytes")
+    }
+    if bs[0u64] == '-' {
+        fail browser_err("invalid_output_path", "output path must not start with '-'")
+    }
+    if has_control_byte(bs, 0u64, bs.len) || has_traversal_or_nul(clean) {
+        fail browser_err("invalid_output_path", "output path contains traversal, NUL, or control bytes")
+    }
+    if has_byte_in_range(bs, 0u64, bs.len, '\\') {
+        fail browser_err("invalid_output_path", "output path must not contain backslashes")
+    }
+    check_not_symlink(clean, "output path must not be a symlink")?
+    let parent = parent_dir_of(clean)
+    if !parent.is_empty() {
+        check_not_symlink(parent, "output path parent directory must not be a symlink")?
+    }
+    clean
+}
+
 priv fn find_authority_end(bs: [u8], s: u64, e: u64) -> u64 {
     let i = s
     while i < e {
@@ -141,13 +199,19 @@ priv fn strip_host_bounds(bs: [u8], s: u64, e: u64) -> Option<(u64, u64)> {
 
 priv fn is_hex_part_bytes(bs: [u8], s: u64, e: u64) -> bool {
     if s >= e { return false }
-    let start = if e - s >= 2u64 && bs[s] == '0' && lower_b(bs[s + 1u64]) == 'x' { s + 2u64 } else { s }
-    if start >= e { return false }
-    let i = start
+    if e - s >= 2u64 && bs[s] == '0' && lower_b(bs[s + 1u64]) == 'x' {
+        if s + 2u64 >= e { return false }
+        let i = s + 2u64
+        while i < e {
+            let c = lower_b(bs[i])
+            if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+            i += 1u64
+        }
+        return true
+    }
+    let i = s
     while i < e {
-        let c = lower_b(bs[i])
-        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
-        if !ok { return false }
+        if bs[i] < '0' || bs[i] > '9' { return false }
         i += 1u64
     }
     true
@@ -373,6 +437,7 @@ priv fn has_byte_in_range(bs: [u8], s: u64, e: u64, needle: u8) -> bool {
 /// backslash authority smuggling, cloud metadata endpoints, private CIDRs, and alternate IPv4/IPv6 encodings.
 pub fn is_safe_navigation_url(url: str, allow_loopback: bool) -> bool {
     let bs: [u8] = url
+    if bs.len > MAX_NAVIGATION_URL_BYTES { return false }
     let (s, e) = trim_ascii_range(bs)
     if s >= e || has_control_or_space_range(bs, s, e) || has_byte_in_range(bs, s, e, '\\') {
         return false

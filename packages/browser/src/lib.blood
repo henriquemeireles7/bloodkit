@@ -32,6 +32,8 @@ pub enum BrowserBackend {
 pub struct ZeroLeakCommand {
     pub cdp_json: str
     pub safe_summary: str
+    pub money_gated: bool = false
+    pub auto_heal_allowed: bool = true
 }
 
 pub fn package_name() -> str {

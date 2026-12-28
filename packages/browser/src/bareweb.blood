@@ -1,0 +1,626 @@
+namespace bloodkit.browser
+
+// ---------------------------------------------------------------------------
+// Two-Tier Browser Engine: Tier-1 `bareweb` (fast, ~3 MB) + Tier-2 Chromium
+// ---------------------------------------------------------------------------
+
+pub const MAX_CRAWL_JOBS: u32 = 64u32
+pub const MAX_CRAWL_URLS: u64 = 256u64
+pub const MAX_BAREWEB_OUTPUT_BYTES: u64 = 8_388_608u64
+
+@derive(Eq, Show)
+pub enum BrowserProfile {
+    Compat
+    Privacy
+}
+
+@derive(Eq, Show)
+pub enum DumpFormat {
+    Markdown
+    Agent
+    Links
+    Json
+    Text
+}
+
+@derive(Eq, Show)
+pub enum BrowserTier {
+    Tier1Bareweb
+    Tier2Chromium
+}
+
+@derive(Eq, Show)
+pub enum EscalationReason {
+    None
+    Tier1Unavailable
+    AuthOrSessionRequired
+    HeavySpaDetected
+    CanvasOrWebGlRequired
+    Tier1Failed
+    ExplicitTier2
+}
+
+@derive(Eq, Show)
+pub enum ToggleOverride {
+    Default
+    ForceOn
+    ForceOff
+}
+
+@derive(Eq, Show)
+pub struct BarewebConfig {
+    pub profile: BrowserProfile = .Compat
+    pub js: ToggleOverride = .Default
+    pub https_only: ToggleOverride = .Default
+    pub block_trackers: ToggleOverride = .Default
+    pub blocklist_path: str = ""
+    pub no_css: bool = false
+    pub js_mem_mb: u32 = 16u32
+    pub js_timeout_ms: u32 = 2000u32
+    pub viewport_w: u32 = 1280u32
+    pub viewport_h: u32 = 720u32
+    pub include_chrome: bool = false
+    pub timeout_secs: u32 = 15u32
+    pub max_bytes: u64 = 8_388_608u64
+    pub stats: bool = false
+    pub allow_loopback: bool = false
+}
+
+@derive(Eq, Show)
+pub struct EngineInventory {
+    pub tier1_bareweb: Option<str>
+    pub tier2_chromium: Option<str>
+}
+
+@derive(Eq, Show)
+pub struct BrowseRequest {
+    pub url: str
+    pub format: DumpFormat = .Markdown
+    pub profile: BrowserProfile = .Compat
+    pub requires_auth: bool = false
+    pub requires_persistent_session: bool = false
+    pub require_tier2: bool = false
+    pub allow_loopback: bool = false
+    pub screenshot_path: str = ""
+    pub include_chrome: bool = false
+    pub viewport_w: u32 = 1280u32
+    pub viewport_h: u32 = 720u32
+    pub timeout_secs: u32 = 15u32
+}
+
+@derive(Eq, Show)
+pub struct BarewebRunResult {
+    pub ok: bool = false
+    pub exit_code: i32 = -1i32
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub timed_out: bool = false
+    pub elapsed_ms: u64 = 0u64
+    pub binary_used: str = ""
+    pub escalation: EscalationReason = .None
+}
+
+@derive(Eq, Show)
+pub struct TwoTierBrowseResult {
+    pub tier_used: BrowserTier = .Tier1Bareweb
+    pub escalation: EscalationReason = .None
+    pub ok: bool = false
+    pub content: str = ""
+    pub stderr: str = ""
+    pub elapsed_ms: u64 = 0u64
+    pub tier1_attempted: bool = false
+    pub tier2_binary: Option<str> = .None
+    pub tier2_launch_args: Vec<str> = []
+}
+
+pub fn profile_flag_value(profile: BrowserProfile) -> str {
+    match profile {
+        .Compat => "compat"
+        .Privacy => "privacy"
+    }
+}
+
+pub fn dump_format_value(fmt: DumpFormat) -> str {
+    match fmt {
+        .Markdown => "markdown"
+        .Agent => "agent"
+        .Links => "links"
+        .Json => "json"
+        .Text => "text"
+    }
+}
+
+/// Discovers a local Tier-1 `bareweb` binary via `BLOODKIT_BAREWEB_PATH`, `PATH`,
+/// `~/.local/bin/bareweb`, `~/.cargo/bin/bareweb`, `/usr/local/bin/bareweb`, or `/usr/bin/bareweb`.
+pub fn discover_bareweb() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODKIT_BAREWEB_PATH") is .Some(env_path) {
+        let p = env_path.trim()
+        if file_exists(p) { return .Some(p) }
+    }
+    let dirs = env_path_dirs()
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let h = home.trim()
+        if !h.is_empty() {
+            dirs.push(std.path.join(h, ".local/bin"))
+            dirs.push(std.path.join(h, ".cargo/bin"))
+        }
+    }
+    dirs.push("/usr/local/bin")
+    dirs.push("/usr/bin")
+
+    for dir in dirs {
+        let cand = std.path.join(dir, "bareweb")
+        if file_exists(cand) { return .Some(cand) }
+    }
+    .None
+}
+
+/// Discovers both Tier-1 (`bareweb`) and Tier-2 (Chromium/Chrome) browser binaries.
+pub fn discover_two_tier_engines() -> EngineInventory needs { std.sys.Env, std.sys.Fs } {
+    EngineInventory {
+        tier1_bareweb: discover_bareweb(),
+        tier2_chromium: discover_browser(),
+    }
+}
+
+priv fn clamp_u32(val: u32, lo: u32, hi: u32, fallback: u32) -> u32 {
+    let v = if val == 0u32 { fallback } else { val }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn clamp_u64(val: u64, lo: u64, hi: u64, fallback: u64) -> u64 {
+    let v = if val == 0u64 { fallback } else { val }
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn append_profile_overrides(mut args: Vec<str>, cfg: BarewebConfig) fails { BrowserError } {
+    args.push("--profile")
+    args.push(profile_flag_value(cfg.profile))
+    match cfg.js {
+        .ForceOn => args.push("--js")
+        .ForceOff => args.push("--no-js")
+        .Default => {}
+    }
+    match cfg.https_only {
+        .ForceOn => args.push("--https-only")
+        .ForceOff => args.push("--allow-http")
+        .Default => {}
+    }
+    match cfg.block_trackers {
+        .ForceOn => args.push("--block")
+        .ForceOff => args.push("--no-block")
+        .Default => {}
+    }
+    if !cfg.blocklist_path.trim().is_empty() {
+        let bl = cfg.blocklist_path.trim()
+        if bl.starts_with("-") || has_traversal_or_nul(bl) {
+            fail browser_err("invalid_blocklist", "blocklist_path contains invalid prefix, traversal, or NUL")
+        }
+        args.push("--blocklist")
+        args.push(bl)
+    }
+}
+
+priv fn append_runtime_limits(mut args: Vec<str>, cfg: BarewebConfig) {
+    if cfg.no_css { args.push("--no-css") }
+    if cfg.js_mem_mb != 16u32 && cfg.js_mem_mb > 0u32 {
+        args.push("--js-mem")
+        args.push("${clamp_u32(cfg.js_mem_mb, 1u32, 512u32, 16u32)}")
+    }
+    if cfg.js_timeout_ms != 2000u32 && cfg.js_timeout_ms > 0u32 {
+        args.push("--js-timeout")
+        args.push("${clamp_u32(cfg.js_timeout_ms, 50u32, 30_000u32, 2000u32)}")
+    }
+    let timeout_s = clamp_u32(cfg.timeout_secs, 1u32, 300u32, 15u32)
+    args.push("--timeout")
+    args.push("${timeout_s}")
+    let max_b = clamp_u64(cfg.max_bytes, 1024u64, 67_108_864u64, 8_388_608u64)
+    args.push("--max-bytes")
+    args.push("${max_b}")
+    if cfg.stats { args.push("--stats") }
+}
+
+/// Builds verified CLI arguments for 1-call `bareweb --headless --dump <fmt> <url>`.
+pub fn build_bareweb_dump_args(
+    url: str,
+    fmt: DumpFormat,
+    cfg: BarewebConfig,
+) -> Vec<str> fails { BrowserError } {
+    if !is_safe_navigation_url(url, cfg.allow_loopback) {
+        fail browser_err("unsafe_url", "navigation URL rejected by SSRF/URL guard")
+    }
+    let args: Vec<str> = ["--headless"]
+    append_profile_overrides(mut args, cfg)?
+    args.push("--dump")
+    args.push(dump_format_value(fmt))
+    append_runtime_limits(mut args, cfg)
+    args.push(url.trim())
+    args
+}
+
+/// Builds verified CLI arguments for `bareweb --headless --screenshot <out_path>`.
+/// Produces a clean chromeless viewport by default; adds `--chrome` ONLY when `cfg.include_chrome == true`.
+pub fn build_bareweb_screenshot_args(
+    url: str,
+    out_path: str,
+    cfg: BarewebConfig,
+) -> Vec<str> needs { std.sys.Fs } fails { BrowserError } {
+    if !is_safe_navigation_url(url, cfg.allow_loopback) {
+        fail browser_err("unsafe_url", "screenshot URL rejected by SSRF/URL guard")
+    }
+    let clean_out = validate_output_path(out_path)?
+    let w = clamp_u32(cfg.viewport_w, 64u32, 7680u32, 1280u32)
+    let h = clamp_u32(cfg.viewport_h, 64u32, 4320u32, 720u32)
+    let args: Vec<str> = ["--headless"]
+    append_profile_overrides(mut args, cfg)?
+    if cfg.include_chrome { args.push("--chrome") }
+    args.push("--screenshot")
+    args.push(clean_out)
+    args.push("--viewport")
+    args.push("${w}x${h}")
+    append_runtime_limits(mut args, cfg)
+    args.push(url.trim())
+    args
+}
+
+/// Builds verified CLI arguments for parallel multi-URL crawl `bareweb --headless --dump <fmt> -j <N> <urls...>`.
+/// Fails closed if `urls` is empty or ANY URL in the batch fails SSRF validation.
+pub fn build_bareweb_multi_dump_args(
+    urls: [str],
+    fmt: DumpFormat,
+    jobs: u32,
+    cfg: BarewebConfig,
+) -> Vec<str> fails { BrowserError } {
+    if urls.is_empty() || urls.len > MAX_CRAWL_URLS {
+        fail browser_err("invalid_crawl_batch", "crawl batch requires 1..=256 URLs")
+    }
+    for u in urls {
+        if !is_safe_navigation_url(u, cfg.allow_loopback) {
+            fail browser_err("unsafe_url", "crawl batch contains URL rejected by SSRF/URL guard")
+        }
+    }
+    let clamped_jobs = clamp_u32(jobs, 1u32, MAX_CRAWL_JOBS, 1u32)
+    let args: Vec<str> = ["--headless"]
+    append_profile_overrides(mut args, cfg)?
+    args.push("--dump")
+    args.push(dump_format_value(fmt))
+    args.push("-j")
+    args.push("${clamped_jobs}")
+    append_runtime_limits(mut args, cfg)
+    for u in urls { args.push(u.trim()) }
+    args
+}
+
+/// Builds CLI arguments for launching the built-in `bareweb mcp` stdio JSON-RPC server.
+pub fn build_bareweb_mcp_args(cfg: BarewebConfig) -> Vec<str> fails { BrowserError } {
+    let args: Vec<str> = ["mcp"]
+    append_profile_overrides(mut args, cfg)?
+    args
+}
+
+/// Decides the initial browser tier (Tier-1 `bareweb` vs Tier-2 Chromium) before execution.
+pub fn decide_initial_tier(
+    req: BrowseRequest,
+    has_bareweb: bool,
+    has_chromium: bool,
+) -> (BrowserTier, EscalationReason) {
+    if req.require_tier2 {
+        return (.Tier2Chromium, .ExplicitTier2)
+    }
+    if req.requires_auth || req.requires_persistent_session {
+        return (.Tier2Chromium, .AuthOrSessionRequired)
+    }
+    if has_bareweb {
+        return (.Tier1Bareweb, .None)
+    }
+    if has_chromium {
+        return (.Tier2Chromium, .Tier1Unavailable)
+    }
+    (.Tier2Chromium, .Tier1Unavailable)
+}
+
+priv fn to_ascii_lower_str(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        out.push_byte(lower_b(bs[i]))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn visible_text_len_stripped(s: str) -> u64 {
+    let bs: [u8] = s
+    let in_tag = false
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == '<' {
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+        } else if !in_tag && b > 32u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn has_canvas_or_webgl_marker(low: str) -> bool {
+    low.contains("<canvas")
+        || low.contains("webgl")
+        || low.contains("webgpu")
+}
+
+priv fn has_spa_or_challenge_marker(low: str) -> bool {
+    low.contains("enable javascript")
+        || low.contains("javascript is required")
+        || low.contains("<div id=\"root\"></div>")
+        || low.contains("<div id='root'></div>")
+        || low.contains("<div id=\"app\"></div>")
+        || low.contains("<div id='app'></div>")
+        || low.contains("cf-turnstile")
+        || low.contains("challenges.cloudflare.com")
+        || low.contains("just a moment...")
+        || low.contains("checking your browser")
+}
+
+/// Inspects Tier-1 `bareweb` output and exit status to determine whether Tier-2 Chromium escalation is needed.
+pub fn detect_spa_or_escalation(output: str, exit_code: i32) -> EscalationReason {
+    if exit_code != 0i32 { return .Tier1Failed }
+    let trimmed = output.trim()
+    if trimmed.is_empty() { return .HeavySpaDetected }
+    let low = to_ascii_lower_str(trimmed)
+    if has_canvas_or_webgl_marker(low) { return .CanvasOrWebGlRequired }
+    if has_spa_or_challenge_marker(low) { return .HeavySpaDetected }
+    if low.contains("__next_data__") && visible_text_len_stripped(trimmed) < 80u64 {
+        return .HeavySpaDetected
+    }
+    if low.contains("<script") && visible_text_len_stripped(trimmed) < 40u64 {
+        return .HeavySpaDetected
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Scrubbed Child Env & Live `std.sys.Process` Execution
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn upper_b(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32u8 } else { b }
+}
+
+priv fn starts_upper_lit(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s < lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if upper_b(bs[s + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn ends_upper_lit(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s < lb.len { return false }
+    let off = e - lb.len
+    let i: u64 = 0u64
+    while i < lb.len {
+        if upper_b(bs[off + i]) != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_sensitive_browser_env_key(key: str) -> bool {
+    let bs: [u8] = key
+    let (s, e) = trim_ascii_range(bs)
+    if s >= e { return true }
+    if starts_upper_lit(bs, s, e, "LD_")
+        || starts_upper_lit(bs, s, e, "DYLD_")
+        || starts_upper_lit(bs, s, e, "AWS_")
+        || starts_upper_lit(bs, s, e, "OPENAI_")
+        || starts_upper_lit(bs, s, e, "ANTHROPIC_")
+        || starts_upper_lit(bs, s, e, "GEMINI_")
+        || starts_upper_lit(bs, s, e, "GITHUB_")
+        || starts_upper_lit(bs, s, e, "STRIPE_")
+        || starts_upper_lit(bs, s, e, "OPENBOT_")
+        || starts_upper_lit(bs, s, e, "BLOODBOT_")
+        || starts_upper_lit(bs, s, e, "FREEWILL_")
+        || starts_upper_lit(bs, s, e, "CLOT_SECRET")
+        || starts_upper_lit(bs, s, e, "BASH_FUNC_")
+    {
+        return true
+    }
+    if ends_upper_lit(bs, s, e, "_KEY")
+        || ends_upper_lit(bs, s, e, "_TOKEN")
+        || ends_upper_lit(bs, s, e, "_SECRET")
+        || ends_upper_lit(bs, s, e, "_PASSWORD")
+        || ends_upper_lit(bs, s, e, "_PASSWD")
+        || ends_upper_lit(bs, s, e, "_CREDENTIAL")
+        || ends_upper_lit(bs, s, e, "_CREDENTIALS")
+        || ends_upper_lit(bs, s, e, "_AUTH")
+        || ends_upper_lit(bs, s, e, "_COOKIE")
+    {
+        return true
+    }
+    eq_ci_range(bs, s, e, "bash_env") || eq_ci_range(bs, s, e, "node_options") || eq_ci_range(bs, s, e, "pythonpath")
+}
+
+/// Pure helper filtering `(key, value)` env pairs for child browser processes.
+pub fn scrub_browser_env_pairs(pairs: [(str, str)]) -> Vec<str> {
+    let kept = Vec.with_capacity<str>(pairs.len)
+    for pair in pairs {
+        if !is_sensitive_browser_env_key(pair.0) {
+            kept.push("${pair.0}=${pair.1}")
+        }
+    }
+    kept
+}
+
+priv fn cap_utf8(s: str, max_bytes: u64) -> str {
+    if max_bytes == 0u64 || s.len() <= max_bytes { return s.clone() }
+    let cut = s.floor_char_boundary(max_bytes)
+    s[0u64..cut].clone()
+}
+
+priv fn exec_bareweb_raw(
+    bin_path: str,
+    args: [str],
+    timeout_secs: u32,
+    max_bytes: u64,
+    inspect_escalation: bool,
+) -> BarewebRunResult needs { std.sys.Env, std.sys.Process } fails { BrowserError } {
+    let clean_bin = bin_path.trim()
+    if clean_bin.is_empty() || has_traversal_or_nul(clean_bin) {
+        fail browser_err("invalid_binary", "bareweb binary path is empty or unsafe")
+    }
+    let cmd = std.sys.command(clean_bin)
+    for a in args { cmd.args.push(a.clone()) }
+    let t_secs = clamp_u32(timeout_secs, 1u32, 300u32, 15u32).to_u64()
+    std.sys.timeout(mut cmd, (t_secs + 5u64) * 1_000_000_000u64)
+    let env_vars = std.sys.Env.vars()
+    cmd.env = .Some(scrub_browser_env_pairs(env_vars.view_of()))
+
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(std.sys.IoError { .. }) => {
+            fail browser_err("spawn_failed", "failed spawning bareweb binary")
+        }
+    }
+    let code = match out.status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 0i32 - number.to_i32()
+        .Unknown => -1i32
+    }
+    let cap = clamp_u64(max_bytes, 1024u64, MAX_BAREWEB_OUTPUT_BYTES, MAX_BAREWEB_OUTPUT_BYTES)
+    let stdout = cap_utf8(out.stdout, cap)
+    let stderr = cap_utf8(out.stderr, 65_536u64)
+    let esc: EscalationReason = if out.timed_out {
+        .Tier1Failed
+    } else if inspect_escalation {
+        detect_spa_or_escalation(stdout, code)
+    } else if code != 0i32 {
+        .Tier1Failed
+    } else {
+        .None
+    }
+    BarewebRunResult {
+        ok: code == 0i32 && !out.timed_out && esc is .None,
+        exit_code: code,
+        stdout: stdout,
+        stderr: stderr,
+        timed_out: out.timed_out,
+        elapsed_ms: out.elapsed_ms,
+        binary_used: clean_bin,
+        escalation: esc,
+    }
+}
+
+/// Executes 1-call `bareweb --headless --dump <fmt> <url>` with scrubbed env.
+pub fn run_bareweb_dump(
+    bin_path: str,
+    url: str,
+    fmt: DumpFormat,
+    cfg: BarewebConfig,
+) -> BarewebRunResult needs { std.sys.Env, std.sys.Process } fails { BrowserError } {
+    let args = build_bareweb_dump_args(url, fmt, cfg)?
+    exec_bareweb_raw(bin_path, args.view_of(), cfg.timeout_secs, cfg.max_bytes, true)?
+}
+
+/// Executes `bareweb --headless --screenshot <out_path> <url>` with scrubbed env.
+pub fn run_bareweb_screenshot(
+    bin_path: str,
+    url: str,
+    out_path: str,
+    cfg: BarewebConfig,
+) -> BarewebRunResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    let args = build_bareweb_screenshot_args(url, out_path, cfg)?
+    exec_bareweb_raw(bin_path, args.view_of(), cfg.timeout_secs, cfg.max_bytes, false)?
+}
+
+/// Executes parallel multi-URL `bareweb --headless --dump <fmt> -j <N> <urls...>` with scrubbed env.
+pub fn run_bareweb_multi_dump(
+    bin_path: str,
+    urls: [str],
+    fmt: DumpFormat,
+    jobs: u32,
+    cfg: BarewebConfig,
+) -> BarewebRunResult needs { std.sys.Env, std.sys.Process } fails { BrowserError } {
+    let args = build_bareweb_multi_dump_args(urls, fmt, jobs, cfg)?
+    exec_bareweb_raw(bin_path, args.view_of(), cfg.timeout_secs, cfg.max_bytes, false)?
+}
+
+/// Two-tier browse entrypoint: runs Tier-1 `bareweb` first when eligible, detects heavy SPA /
+/// canvas / WebGL / failures, and auto-escalates to a Tier-2 Chromium launch plan when required.
+pub fn browse_two_tier(
+    req: BrowseRequest,
+    profile_dir: str,
+) -> TwoTierBrowseResult needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BrowserError } {
+    if !is_safe_navigation_url(req.url, req.allow_loopback) {
+        fail browser_err("unsafe_url", "browse_two_tier URL rejected by SSRF/URL guard")
+    }
+    let inv = discover_two_tier_engines()
+    let has_t1 = inv.tier1_bareweb is .Some(_)
+    let has_t2 = inv.tier2_chromium is .Some(_)
+    let (init_tier, init_reason) = decide_initial_tier(req, has_t1, has_t2)
+
+    if init_tier is .Tier1Bareweb {
+        if inv.tier1_bareweb is .Some(bw_bin) {
+            let cfg = BarewebConfig {
+                profile: req.profile.clone(),
+                include_chrome: req.include_chrome,
+                viewport_w: req.viewport_w,
+                viewport_h: req.viewport_h,
+                timeout_secs: req.timeout_secs,
+                allow_loopback: req.allow_loopback,
+            }
+            let run = if req.screenshot_path.trim().is_empty() {
+                run_bareweb_dump(bw_bin, req.url, req.format, cfg)?
+            } else {
+                run_bareweb_screenshot(bw_bin, req.url, req.screenshot_path, cfg)?
+            }
+            if run.ok && run.escalation is .None {
+                return TwoTierBrowseResult {
+                    tier_used: .Tier1Bareweb,
+                    escalation: .None,
+                    ok: true,
+                    content: run.stdout,
+                    stderr: run.stderr,
+                    elapsed_ms: run.elapsed_ms,
+                    tier1_attempted: true,
+                    tier2_binary: inv.tier2_chromium,
+                    tier2_launch_args: [],
+                }
+            }
+            return TwoTierBrowseResult {
+                tier_used: .Tier2Chromium,
+                escalation: run.escalation,
+                ok: false,
+                content: run.stdout,
+                stderr: run.stderr,
+                elapsed_ms: run.elapsed_ms,
+                tier1_attempted: true,
+                tier2_binary: inv.tier2_chromium,
+                tier2_launch_args: low_memory_chromium_args(profile_dir, true, false),
+            }
+        }
+    }
+
+    TwoTierBrowseResult {
+        tier_used: .Tier2Chromium,
+        escalation: init_reason,
+        ok: false,
+        content: "",
+        stderr: "",
+        elapsed_ms: 0u64,
+        tier1_attempted: false,
+        tier2_binary: inv.tier2_chromium,
+        tier2_launch_args: low_memory_chromium_args(profile_dir, true, false),
+    }
+}
