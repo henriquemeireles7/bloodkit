@@ -1,18 +1,34 @@
 <!-- standalone-oss-split: henriquemeireles7/bloodkit (Apache-2.0) from getzenyOS -->
-# bloodkit
+<div align="center">
 
-> **Where to start:** Building a full Blood web application? Start with **`spine`** (which composes `bloodkit` for you). Use **`bloodkit`** directly when you want individual, zero-bloat native [Blood](https://blood-lang.org) (`0.0.23`, pinned via [`blood-toolchain.toml`](blood-toolchain.toml)) runtime libraries (`http`, `sqlite`, `mcp`, `proc`, `vault`, `otel_sink`, `browser`, `visual`, `resilience`, and more).
+<img src="assets/bloodkit-logo.svg" alt="bloodkit" width="220">
 
-[![Release](https://img.shields.io/github/v/release/henriquemeireles7/bloodkit?color=dc1f3a)](https://github.com/henriquemeireles7/bloodkit/releases)
-![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)
-![18 Packages](https://img.shields.io/badge/packages-18-18191b)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-18191b)](LICENSE)
+<p><strong>18 hardened, zero-bloat Layer 1 native Blood runtime libraries—HTTP, SQLite WAL, MCP, Vault, Resilience, OTel, Proc, Browser, and more.</strong></p>
 
-Pure zero-I/O validators (`caps: []`) live in [`clot.lib`](https://github.com/henriquemeireles7/clot); `bloodkit` is the Layer 1 runtime and I/O library suite underneath `freewill`, `bloodbot`, `spine`, and external Blood services.
+<p>
+  <a href="LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-18191b"></a>
+  <img alt="Blood 0.0.23" src="https://img.shields.io/badge/Blood-0.0.23-dc1f3a">
+  <img alt="Layer 1" src="https://img.shields.io/badge/layer-1%20runtime-18191b">
+  <img alt="Zero Telemetry" src="https://img.shields.io/badge/telemetry-zero-0f766e">
+</p>
 
-## 60-Second Quickstart
+<p>
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#examples">Examples</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#agent-skill">Agent Skill</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
 
-Add `bloodkit.http` or `bloodkit.sqlite` to any standalone `package.blood` (pinned to tag `v0.3.0`), or run the ready-made standalone sample in [`examples/quickstart/`](examples/quickstart/README.md):
+</div>
+
+> [!NOTE]
+> **Status & Trust:** Pre-1.0 (`v0.3.0`) on pinned [Blood `0.0.23`](https://blood-lang.org) with **zero telemetry** and compiler-enforced capability sets per package.
+> Building a full web app? Start with [`spine`](https://github.com/henriquemeireles7/spine); import `bloodkit.*` directly when you want individual native libraries without framework coupling.
+
+## Quickstart
+
+Add `bloodkit.http` or `bloodkit.sqlite` to any standalone `package.blood` (pinned to `v0.3.0`), or run [`examples/quickstart/`](examples/quickstart/README.md):
 
 ```blood
 Package {
@@ -29,18 +45,19 @@ Package {
 }
 ```
 
-Try the standalone quickstart without modifying anything in your project:
+Run the self-contained quickstart or full workspace check without touching your home directory:
 
 ```sh
-cd examples/quickstart
-blood pkg lock && blood check && blood run
+cd examples/quickstart && blood pkg lock && blood check && blood run
+# Or from repo root:
+blood check && blood test && sh scripts/check-layer-wall.sh
 ```
 
-## Quick Examples
+## Examples
 
 ### 1. Hardened HTTP/1.1 + Keep-Alive + SSE Server (`bloodkit.http`)
 
-Non-blocking `std.sys.Poll` server with DNS-rebinding, CSRF/Origin, strict CSP, and `CL:0` smuggling guards:
+Non-blocking `std.sys.Poll` server with DNS-rebinding, Origin/CSRF, strict CSP, and `CL:0` smuggling guards built in:
 
 ```blood
 fn handle(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
@@ -60,28 +77,20 @@ pub fn main() -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
 }
 ```
 
-### 2. WAL SQLite with Migrations & Batched Transactions (`bloodkit.sqlite`)
+### 2. WAL SQLite with Versioned Migrations & Batched Inserts (`bloodkit.sqlite`)
 
-Opens a WAL database with a random `SipKey`, runs `user_version` migrations once, and reuses a prepared statement inside one atomic transaction:
+Opens a WAL database with a random `SipKey`, runs `user_version` migrations once, and reuses one prepared statement inside an atomic transaction:
 
 ```blood
 pub fn init_store(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let db = bloodkit.sqlite.open_wal_db(path)?
     defer bsqlite.Database.close(move db)
-
     let migs: Vec<bloodkit.sqlite.Migration> = [
-        bloodkit.sqlite.Migration {
-            version: 1i64,
-            sql: "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)",
-        },
+        bloodkit.sqlite.Migration { version: 1i64, sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL)" },
     ]
     let _ = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
-
     let stats = bloodkit.sqlite.BusyStats {}
-    let rows: Vec<Vec<bsqlite.OwnedVal>> = [
-        [bloodkit.sqlite.sql_text("alpha")],
-        [bloodkit.sqlite.sql_text("beta")],
-    ]
+    let rows: Vec<Vec<bsqlite.OwnedVal>> = [[bloodkit.sqlite.sql_text("alpha")], [bloodkit.sqlite.sql_text("beta")]]
     bloodkit.sqlite.batch_insert_in_tx(mut db, "INSERT INTO items (title) VALUES (?1)", rows.view_of(), mut stats)?
 }
 ```
@@ -93,81 +102,102 @@ Serves JSON-RPC 2.0 MCP over stdio with pre-cached `initialize`/`tools/list` pay
 ```blood
 fn dispatch(tool: str, args_json: str) -> bloodkit.mcp.McpResponse {
     if tool == "echo" { return bloodkit.mcp.mcp_ok("echo:${args_json}") }
-    if tool == "billing_refund" { return bloodkit.mcp.mcp_tool_err("blocked pending founder approval") }
+    if tool == "billing_refund" { return bloodkit.mcp.mcp_tool_err("blocked pending human approval") }
     bloodkit.mcp.mcp_tool_err("unknown tool: ${tool}")
 }
 
 pub fn run_mcp() needs { std.sys.Stdio } {
     let tools: Vec<bloodkit.mcp.McpTool> = [
         bloodkit.mcp.McpTool { name: "echo", description: "Echo arguments" },
-        bloodkit.mcp.McpTool {
-            name: "billing_refund",
-            description: "Issue a customer refund",
-            money_gated: true,
-            auto_heal_allowed: false,
-        },
+        bloodkit.mcp.McpTool { name: "billing_refund", description: "Issue a refund", money_gated: true, auto_heal_allowed: false },
     ]
-    let srv = bloodkit.mcp.new_mcp_server(
-        bloodkit.mcp.McpServerInfo { name: "my-mcp", version: "0.1.0" },
-        tools,
-    )
+    let srv = bloodkit.mcp.new_mcp_server(bloodkit.mcp.McpServerInfo { name: "my-mcp", version: "0.1.0" }, tools)
     bloodkit.mcp.run_stdio_loop(srv, dispatch)
 }
 ```
 
-## Packages
+## Architecture
+
+`bloodkit` sits strictly at **Layer 1** of the Blood stack:
+
+- **Below `bloodkit`:** Blood `std`, approved Blood registry libraries (`bsqlite`, `tls`, `brotli`, `pdf`, `xml`), and Layer 0 pure validators in [`clot`](https://github.com/henriquemeireles7/clot) (`clot.lib`, `caps: []`).
+- **Inside `bloodkit`:** 3 pure zero-I/O packages (`color`, `tz`, `resilience_core` with `caps: []`) + 15 capability-scoped runtime packages.
+- **Above `bloodkit`:** Layer 2 engines (`freewill`, `bloodbot`, `openvein`, `hollyblood`, `bloodui`, `bloodflows`, `bloodserver`), Layer 3 [`spine`](https://github.com/henriquemeireles7/spine), and Layer 4 apps—never imported back into `bloodkit` (enforced by [`scripts/check-layer-wall.sh`](scripts/check-layer-wall.sh)).
 
 | Package | Path | Capabilities | Scope |
 |---|---|---|---|
-| `bloodkit.http` | `packages/http` | `[.Net, .Clock, .Random, .Scheduler, .Fs]` | Hardened HTTP/1.1 + Keep-Alive + SSE + `Poll` server (`serve_loop_with_stats`, `serve_poll_loop_ctx`, `HttpResponse.body_bytes`), SSRF-safe client, non-blocking `ResponseReadBuf`, RFC 3986 `url_encode`/`url_decode` |
-| `bloodkit.sqlite` | `packages/sqlite` | `[.Fs, .Clock, .Random, .Stdio]` | Hardened `bsqlite` WAL + `synchronous=NORMAL` + `temp_store=MEMORY` + `user_version` migrations + `with_immediate_tx` / `PreparedTx` + strict nullable `row_opt_i64` + FTS5 + batch inserts + random `SipKey` |
-| `bloodkit.mcp` | `packages/mcp` | `[.Stdio]` | High-speed stdio & Streamable HTTP (`POST /mcp`, bearer auth, per-call tool filter) JSON-RPC 2.0 MCP server + typed tool registry + Four-Stops money-gate middleware + OTel spans |
-| `bloodkit.mcp_client` | `packages/mcp-client` | `[.Fs, .Env, .Process, .Clock, .Stdio]` | Sandboxed stdio MCP client built on `bloodkit.mcp` + `bloodkit.proc` |
-| `bloodkit.proc` | `packages/proc` | `[.Fs, .Env, .Process, .Clock]` | Sandboxed subprocess runner (`run_sandboxed_env`, `spawn_detached`, `scrub_child_env`, allowlist, signal exit codes, arg validation, timeout/kill, RSS measurement) |
-| `bloodkit.vault` | `packages/vault` | `[.Fs, .Random]` | Authenticated encryption at rest + `0600` file vault + fast secret & log-line redaction (`redact_secrets`, `redact_log_lines`) |
-| `bloodkit.otel_sink` | `packages/otel-sink` | `[.Fs, .Clock, .Random]` | Rotating JSONL OTel writer, batch reader, and fast p50/p95/p99 rollup engine (`freewill.otel.v1` compatible) |
-| `bloodkit.browser` | `packages/browser` | `[.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]` | Pure native Blood CDP browser engine (`DevToolsActivePort` launcher, fenced SSRF guard with binary subresources, `[ref=e1]` ARIA tree formatter, LCS snapshot diff, isolated profiles, zero-leak secret fill) |
-| `bloodkit.color` | `packages/color` | `[]` | Pure-Blood color parsing, contrast math, and WCAG 2.2 AA helpers |
+| `bloodkit.http` | `packages/http` | `[.Net, .Clock, .Random, .Scheduler, .Fs]` | Hardened HTTP/1.1 + Keep-Alive + SSE + `Poll` server, SSRF-safe client, non-blocking `ResponseReadBuf`, RFC 3986 URL helpers |
+| `bloodkit.sqlite` | `packages/sqlite` | `[.Fs, .Clock, .Random, .Stdio]` | WAL `bsqlite` (`synchronous=NORMAL`, `temp_store=MEMORY`), `user_version` migrations, `PreparedTx`, strict nullable `row_opt_i64`, FTS5, batch inserts, random `SipKey` |
+| `bloodkit.mcp` | `packages/mcp` | `[.Stdio]` | Stdio & Streamable HTTP (`POST /mcp`) JSON-RPC 2.0 MCP server, typed tool registry, Four-Stops money-gate middleware, OTel spans |
+| `bloodkit.mcp_client` | `packages/mcp-client` | `[.Stdio, .Fs, .Env, .Process, .Clock]` | Sandboxed stdio MCP client built on `bloodkit.mcp` + `bloodkit.proc` |
+| `bloodkit.proc` | `packages/proc` | `[.Fs, .Env, .Process, .Clock]` | Sandboxed subprocess runner (`run_sandboxed_env`, `spawn_detached`, `scrub_child_env`), shell blocking, timeout/kill, RSS measurement |
+| `bloodkit.vault` | `packages/vault` | `[.Fs, .Random]` | Authenticated encryption at rest (`0600` atomic files, PBKDF2-HMAC-SHA256) + `redact_secrets` / `redact_log_lines` |
+| `bloodkit.otel_sink` | `packages/otel-sink` | `[.Fs, .Clock, .Random, .Net, .Scheduler]` | Rotating JSONL OTel writer, batch reader, and p50/p95/p99 rollup engine |
+| `bloodkit.browser` | `packages/browser` | `[.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]` | Pure native Blood CDP browser engine (`DevToolsActivePort`), fenced SSRF guard, `[ref=e1]` ARIA tree, LCS snapshot diff, zero-leak secret fill |
+| `bloodkit.color` | `packages/color` | `[]` | Pure-Blood color parsing, luminance, and WCAG 2.2 AA contrast helpers |
 | `bloodkit.tz` | `packages/tz` | `[]` | Pure-Blood IANA timezone offset and conversion primitives |
 | `bloodkit.visual` | `packages/visual` | `[.Fs]` | Native PNG IHDR/CRC/pixel-diff, WCAG 2.2 AA contrast checker, and viewport QA harness |
 | `bloodkit.resilience_core` | `packages/resilience-core` | `[]` | Pure-Blood backoff, sliding-window, `Retry-After`, and circuit-breaker algorithms |
-| `bloodkit.resilience` | `packages/resilience` | `[.Clock, .Fs, .Random, .Stdio]` | Persistent rate limiter, bounded-LRU `KeyedSlidingWindow`, exponential backoff + jitter retry runner, circuit breaker, and idempotency key store |
+| `bloodkit.resilience` | `packages/resilience` | `[.Clock, .Fs, .Random, .Stdio]` | Persistent rate limiter, bounded-LRU `KeyedSlidingWindow`, jitter retry runner, circuit breaker, and idempotency key store |
 | `bloodkit.extract` | `packages/extract` | `[.Fs]` | Native PDF, DOCX, PPTX, XLSX, and HTML document extraction to clean text/Markdown |
 | `bloodkit.search` | `packages/search` | `[.Fs, .Clock, .Random, .Stdio]` | SQLite FTS5 BM25 full-text search index with fast term-union queries |
 | `bloodkit.queue` | `packages/queue` | `[.Fs, .Clock, .Random, .Stdio]` | Persistent SQLite job queue with leases, retries, dead-letter tracking, and indexed pruning |
 | `bloodkit.crawl` | `packages/crawl` | `[.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]` | Clean-room native web crawler, Markdown extractor, sitemap/link frontier, SQLite cache, and fenced browser rendering |
 | `bloodkit.crawl_cli` | `packages/crawl-cli` | `[.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]` | CLI & MCP binary entrypoint (`bloodkit.crawl_cli.main`) for `bloodkit.crawl` |
 
-## Run Workspace Tests
+## Agent Skill
 
-From the repository root:
+`bloodkit` ships a dedicated agent skill at [`skills/bloodkit/SKILL.md`](skills/bloodkit/SKILL.md), wired from [`AGENTS.md`](AGENTS.md) and [`CLAUDE.md`](CLAUDE.md).
 
-```sh
-blood check && blood test
-```
+**One-line paste prompt for Claude Code, Codex, Gemini, or Cursor (read-only first):**
 
-Verify the Layer 1 dependency wall:
+> Read `skills/bloodkit/SKILL.md` and `AGENTS.md`, run `blood check && blood test && sh scripts/check-layer-wall.sh` first without modifying files, then report the matching `bloodkit.*` package, minimal `caps`, and exact `package.blood` dependency block for my task.
 
-```sh
-sh scripts/check-layer-wall.sh
-```
+## Platform & Prerequisites
 
-## AI Agent Contract
-
-Coding agents (Claude Code, Codex, Gemini, Cursor, OpenCode) should read [`AGENTS.md`](AGENTS.md) before editing any package. Run read-only checks first (`blood check && blood test` and `sh scripts/check-layer-wall.sh`) and keep every package strictly within its declared `package.blood` capability set.
-
-## The Blood Stack
-
-Compiled native [Blood](https://blood-lang.org) (`0.0.23`) libraries and engines—zero Electron, zero Node/Python runtime bloat, embedded `bsqlite`.
-
-| Project | Role | License |
+| Requirement | Supported / Version | Notes |
 |---|---|---|
-| [`clot`](https://github.com/henriquemeireles7/clot) | Layer 0 sub-100 ms local CI gate, anti-cheat linter, secret scanner, merge queue & `clot issue` board | Apache-2.0 |
-| [**`bloodkit`**](https://github.com/henriquemeireles7/bloodkit) | Layer 1 shared native runtime & I/O libraries (`http`, `sqlite`, `mcp`, `proc`, `vault`, `otel_sink`, `browser`, `visual`, `resilience`, and more) | Apache-2.0 |
-| [`freewill`](https://github.com/henriquemeireles7/freewill) | Layer 2 headless CRM, decision ledger, For-You ranking, OTel, A/B experiments & Four-Stops money lock | Apache-2.0 |
-| `bloodbot` | Layer 2 subscription-native AI agent cockpit, Kanban board & distributed worker pool | Apache-2.0 |
-| `spine` | Layer 3 full-stack Blood application framework composing `bloodkit`, `bloodui`, `bloodflows`, and `freewill` | Apache-2.0 |
-| `decidy` | Layer 4 decision & taste application built on `spine` and headless `freewill` | AGPL-3.0 |
+| OS & Arch | Linux (`x86_64`, `aarch64`), macOS (`arm64`) | Native compiled binaries; zero Electron, Node, Python, or Docker runtime |
+| Blood toolchain | `0.0.23` ([`blood-toolchain.toml`](blood-toolchain.toml)) | Verify with `blood --version` |
+| C toolchain | Clang 16+ | Used by Blood native codegen and `bsqlite` |
+| Local gate (optional) | [`clot`](https://github.com/henriquemeireles7/clot) | Sub-100 ms anti-cheat lint + secret scan |
+
+## Troubleshooting & FAQ
+
+- **Capability grant error when importing `bloodkit.http`:** Add the TLS transitive grants in your `package.blood`: `Grant { via: ["bloodkit.http", "tls"], caps: [.Fs] }` and `Grant { via: ["bloodkit.http", "tls.io"], caps: [.Fs, .Net] }`.
+- **SQLite `SQLITE_BUSY` under concurrent writers:** Open via `bloodkit.sqlite.open_wal_db(path)` (sets WAL + busy timeout automatically) and wrap multi-row writes in `with_immediate_tx` or `batch_insert_in_tx`.
+- **`check-layer-wall.sh` fails on a new dependency:** Move shared logic down to Layer 0/1 instead of importing Layer 2+ repos (`freewill`, `spine`, `bloodui`, etc.) from `bloodkit`.
+- **Do I need Chromium installed for `bloodkit`?** Only if you run live browser tests in `packages/browser` or `packages/crawl`; the other 16 packages have zero browser dependency.
+
+## Repository Map
+
+| Path | Purpose |
+|---|---|
+| [`workspace.blood`](workspace.blood) | Workspace manifest pinning all 18 member packages and Blood `0.0.23` |
+| `packages/` | 18 independent `bloodkit.*` packages (each with its own `package.blood` and unit tests) |
+| [`examples/`](examples/README.md) | Standalone runnable examples with zero monorepo relative paths |
+| [`skills/bloodkit/SKILL.md`](skills/bloodkit/SKILL.md) | Reusable AI agent skill (package selection, imports, Layer 1 invariants) |
+| [`scripts/check-layer-wall.sh`](scripts/check-layer-wall.sh) | Mechanical Layer 1 dependency-wall check |
+| [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) | Agent contract and build/verify commands |
+
+## Blood Ecosystem (`Apache-2.0`)
+
+| Repository | Layer | Role |
+|---|---|---|
+| [`clot`](https://github.com/henriquemeireles7/clot) | Layer 0 | Sub-100 ms local CI gate, anti-cheat linter, secret scanner, issue board, and merge queue |
+| [**`bloodkit`**](https://github.com/henriquemeireles7/bloodkit) | Layer 1 | 18 hardened native Blood runtime libraries (`http`, `sqlite`, `mcp`, `vault`, `resilience`, `otel_sink`, `proc`, `browser`, `visual`, and more) |
+| [`bloodbot`](https://github.com/henriquemeireles7/bloodbot) | Layer 2 | Subscription-native internal agent cockpit, Kanban board, and distributed worker pool |
+| [`freewill`](https://github.com/henriquemeireles7/freewill) | Layer 2 | Headless decision ledger, For-You ranking, CRM, Four-Stops money locks, and OTel telemetry |
+| [`openvein`](https://github.com/henriquemeireles7/openvein) | Layer 2 | Pure-Blood LLM router and minimalist Pi agent loop for commercial apps and local models |
+| [`hollyblood`](https://github.com/henriquemeireles7/hollyblood) | Layer 2 | 100% headless video editing, BYO-key AI media generation, and 3D motion graphics engine |
+| [`bloodui`](https://github.com/henriquemeireles7/bloodui) | Layer 2 | Headless and styled UI primitives, WCAG 2.2 AA themes, and static Website/Blog/Docs kit |
+| [`bloodflows`](https://github.com/henriquemeireles7/bloodflows) | Layer 2 | Headless transactional workflow engine, 30 reusable business blueprints, and SQLite/UI adapters |
+| [`bloodserver`](https://github.com/henriquemeireles7/bloodserver) | Layer 2 | Self-hosted fleet control plane: distributed compute balancer, SSH deployer, and storage cleaner |
+| [`spine`](https://github.com/henriquemeireles7/spine) | Layer 3 | Opinionated, single-binary full-stack Blood framework composing Layers 0–2 |
+
+## Contributing
+
+Contributions, benchmarks, and bug reports are welcome—read [`CONTRIBUTING.md`](CONTRIBUTING.md), our [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md), and [`SECURITY.md`](SECURITY.md) before opening a pull request.
 
 ## License
 
