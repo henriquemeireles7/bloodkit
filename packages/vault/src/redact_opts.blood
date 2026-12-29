@@ -1,0 +1,769 @@
+namespace bloodkit.vault
+
+const REDACTED_EMAIL_MARKER: str = "[REDACTED_EMAIL]"
+const REDACTED_CARD_MARKER: str = "[REDACTED_CARD]"
+
+const TRIG_KV: u8 = 64u8
+const TRIG_EXTRA: u8 = 128u8
+const EXTRA_PREFIX_MIN_TAIL: u64 = 6u64
+
+/// Configuration for `redact_secrets_with`, `needs_redaction_with`, and `redact_log_lines_with`.
+@derive(Eq, Show)
+pub struct RedactOptions {
+    pub typed_markers: bool = false
+    pub kv_keys: Vec<str> = []
+    pub extra_prefixes: Vec<str> = []
+}
+
+/// Returns the default set of sensitive key names for key=value / key:value / JSON redaction.
+pub fn default_kv_keys() -> Vec<str> {
+    [
+        "password", "passwd", "passphrase", "token", "cookie", "set-cookie",
+        "api_key", "api-key", "apikey", "secret", "authorization",
+        "private_key", "private-key", "access_key", "access-key",
+        "client_secret", "access_token", "refresh_token", "session_id", "session",
+    ]
+}
+
+/// Standard redaction profile: typed markers (`[REDACTED_EMAIL]` / `[REDACTED_CARD]`)
+/// plus `default_kv_keys()`.
+pub fn RedactOptions.standard() -> RedactOptions {
+    RedactOptions { typed_markers: true, kv_keys: default_kv_keys(), extra_prefixes: [] }
+}
+
+priv struct CompiledRedactOpts {
+    typed_markers: bool
+    has_kv: bool
+    has_extra: bool
+    kv_fast3: bool
+    trig0: [u8; 256]
+    trig1: [u8; 256]
+    kv_b2_mask: [u32; 26]
+    kv_b3_mask: [u32; 26]
+    kv_alpha_start: [u16; 27]
+    kv_alpha_end: [u16; 27]
+    kv_keys_lower: Vec<str>
+    extra_prefixes: Vec<str>
+}
+
+priv fn ascii_lowercase_if_needed(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len
+    let i: u64 = 0u64
+    let has_upper = false
+    while i < n {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' {
+            has_upper = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_upper { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0u64
+    while j < n {
+        out.push_byte(to_lower_byte(bs[j]))
+        j += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+@inline
+priv fn kv_alpha_slot(b0_lower: u8) -> u64 {
+    if b0_lower >= 'a' && b0_lower <= 'z' { (b0_lower - 'a').to_u64() } else { 26u64 }
+}
+
+@inline
+priv fn set_ci_trig(mut lut: [u8; 256], b: u8, bit: u8) {
+    let lb = to_lower_byte(b)
+    lut[lb.to_u64()] = lut[lb.to_u64()] | bit
+    if lb >= 'a' && lb <= 'z' {
+        let ub = lb - 32u8
+        lut[ub.to_u64()] = lut[ub.to_u64()] | bit
+    }
+}
+
+priv fn register_kv_triggers(
+    mut trig0: [u8; 256],
+    mut trig1: [u8; 256],
+    mut kv_b2_mask: [u32; 26],
+    mut kv_b3_mask: [u32; 26],
+    mut kv_fast3: bool,
+    key_lower: str,
+) {
+    let kb: [u8] = key_lower
+    if kb.len == 0u64 { return }
+    let b0 = kb[0u64]
+    set_ci_trig(mut trig0, b0, TRIG_KV)
+    if kb.len >= 2u64 {
+        let b1 = kb[1u64]
+        set_ci_trig(mut trig1, b1, TRIG_KV)
+        if kb.len >= 3u64 && b0 >= 'a' && b0 <= 'z' && b1 >= 'a' && b1 <= 'z' {
+            let b2 = kb[2u64]
+            if b2 >= 'a' && b2 <= 'z' {
+                let i0 = (b0 - 'a').to_u64()
+                kv_b2_mask[i0] = kv_b2_mask[i0] | (1u32 << (b1 - 'a').to_u32())
+                kv_b3_mask[i0] = kv_b3_mask[i0] | (1u32 << (b2 - 'a').to_u32())
+                return
+            }
+        }
+        kv_fast3 = false
+        return
+    }
+    kv_fast3 = false
+    let seps: [u8; 7] = ['=', ':', ' ', '\t', '"', '\'', '\\']
+    let s: u64 = 0u64
+    while s < 7u64 {
+        let idx = seps[s].to_u64()
+        trig1[idx] = trig1[idx] | TRIG_KV
+        s += 1u64
+    }
+}
+
+priv fn register_extra_triggers(mut trig0: [u8; 256], mut trig1: [u8; 256], pref: str) {
+    let pb: [u8] = pref
+    if pb.len == 0u64 { return }
+    let i0 = pb[0u64].to_u64()
+    trig0[i0] = trig0[i0] | TRIG_EXTRA
+    if pb.len >= 2u64 {
+        let i1 = pb[1u64].to_u64()
+        trig1[i1] = trig1[i1] | TRIG_EXTRA
+        return
+    }
+    let b: u64 = 0u64
+    while b < 128u64 {
+        if is_token_char(b.to_u8()) {
+            trig1[b] = trig1[b] | TRIG_EXTRA
+        }
+        b += 1u64
+    }
+}
+
+priv fn bucket_kv_keys(
+    items: Vec<str>,
+    mut b_start: [u16; 27],
+    mut b_end: [u16; 27],
+) -> Vec<str> {
+    let n = items.len()
+    if n == 0u64 { return [] }
+    let counts: [u16; 27] = [0u16; 27]
+    let i: u64 = 0u64
+    while i < n {
+        let ib: [u8] = items[i]
+        let slot = kv_alpha_slot(ib[0u64])
+        counts[slot] = counts[slot] + 1u16
+        i += 1u64
+    }
+    let running: u16 = 0u16
+    let s: u64 = 0u64
+    while s < 27u64 {
+        b_start[s] = running
+        running = running + counts[s]
+        b_end[s] = running
+        s += 1u64
+    }
+    let sorted: Vec<str> = []
+    let k: u64 = 0u64
+    while k < n {
+        sorted.push("")
+        k += 1u64
+    }
+    let cursor = b_start
+    let j: u64 = 0u64
+    while j < n {
+        let item = items[j]
+        let ib: [u8] = item
+        let slot = kv_alpha_slot(ib[0u64])
+        let dst = cursor[slot].to_u64()
+        sorted[dst] = item.clone()
+        cursor[slot] = cursor[slot] + 1u16
+        j += 1u64
+    }
+    sorted
+}
+
+priv fn compile_redact_opts(opts: RedactOptions) -> CompiledRedactOpts {
+    let trig0 = REDACT_TRIGGER_LUT
+    let trig1 = REDACT_SECOND_LUT
+    let kv_b2_mask: [u32; 26] = [0u32; 26]
+    let kv_b3_mask: [u32; 26] = [0u32; 26]
+    let kv_fast3 = true
+    let kv_raw: Vec<str> = []
+    let extras: Vec<str> = []
+
+    let ki: u64 = 0u64
+    while ki < opts.kv_keys.len() {
+        let k = opts.kv_keys[ki]
+        if !k.is_empty() {
+            let lk = ascii_lowercase_if_needed(k)
+            register_kv_triggers(mut trig0, mut trig1, mut kv_b2_mask, mut kv_b3_mask, mut kv_fast3, lk)
+            kv_raw.push(lk)
+        }
+        ki += 1u64
+    }
+
+    let ei: u64 = 0u64
+    while ei < opts.extra_prefixes.len() {
+        let p = opts.extra_prefixes[ei]
+        if !p.is_empty() {
+            register_extra_triggers(mut trig0, mut trig1, p)
+            extras.push(p.clone())
+        }
+        ei += 1u64
+    }
+
+    let kv_alpha_start: [u16; 27] = [0u16; 27]
+    let kv_alpha_end: [u16; 27] = [0u16; 27]
+    let kv_sorted = bucket_kv_keys(kv_raw, mut kv_alpha_start, mut kv_alpha_end)
+
+    CompiledRedactOpts {
+        typed_markers: opts.typed_markers,
+        has_kv: !kv_sorted.is_empty(),
+        has_extra: !extras.is_empty(),
+        kv_fast3: kv_fast3 && !kv_sorted.is_empty(),
+        trig0: trig0,
+        trig1: trig1,
+        kv_b2_mask: kv_b2_mask,
+        kv_b3_mask: kv_b3_mask,
+        kv_alpha_start: kv_alpha_start,
+        kv_alpha_end: kv_alpha_end,
+        kv_keys_lower: kv_sorted,
+        extra_prefixes: extras,
+    }
+}
+
+priv fn redacted_marker_end(bs: [u8], pos: u64) -> u64 {
+    if !starts_with_ci(bs, pos, "[redacted") { return pos }
+    let next = pos + 9u64
+    if next >= bs.len { return pos }
+    let b = bs[next]
+    if b == ']' { return next + 1u64 }
+    if b != ':' && b != '_' { return pos }
+    let k = next + 1u64
+    let limit = std.num.min(bs.len, next + 64u64)
+    while k < limit {
+        let c = bs[k]
+        if c == ']' { return if k > next + 1u64 { k + 1u64 } else { pos } }
+        if is_param_val_stop(c) { return pos }
+        k += 1u64
+    }
+    pos
+}
+
+@inline
+priv fn is_kv_key_end_byte(b: u8) -> bool {
+    b == '=' || b == ':' || b == '"' || b == '\'' || b == '\\' || b == ' ' || b == '\t'
+}
+
+@inline
+priv fn skip_hws_bytes(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bs.len && (bs[i] == ' ' || bs[i] == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+priv fn skip_known_auth_scheme(bs: [u8], pos: u64, limit: u64) -> Option<u64> {
+    let slen = if starts_with_ci(bs, pos, "bearer") { 6u64 }
+        else if starts_with_ci(bs, pos, "basic") { 5u64 }
+        else if starts_with_ci(bs, pos, "token") { 5u64 }
+        else if starts_with_ci(bs, pos, "key") { 3u64 }
+        else if starts_with_ci(bs, pos, "digest") { 6u64 }
+        else if starts_with_ci(bs, pos, "apikey") { 6u64 }
+        else { return .None }
+    let after = pos + slen
+    if after >= limit || (bs[after] != ' ' && bs[after] != '\t') { return .None }
+    let p = after
+    while p < limit && (bs[p] == ' ' || bs[p] == '\t') {
+        p += 1u64
+    }
+    .Some(p)
+}
+
+priv fn token_looks_kv(bs: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let ch = bs[i]
+        if ch == ':' && i + 1u64 == end { return true }
+        if ch == '=' && i > start && i + 1u64 < end && bs[i + 1u64] != '=' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn extend_auth_unquoted(bs: [u8], start: u64, first_end: u64) -> u64 {
+    let n = bs.len
+    if first_end >= n || (bs[first_end] != ' ' && bs[first_end] != '\t') {
+        return first_end
+    }
+    if token_looks_kv(bs, start, first_end) {
+        return first_end
+    }
+    let t2_start = skip_hws_bytes(bs, first_end)
+    let q = t2_start
+    while q < n && !is_param_val_stop(bs[q]) {
+        q += 1u64
+    }
+    if q > t2_start && !token_looks_kv(bs, t2_start, q) {
+        return q
+    }
+    first_end
+}
+
+priv fn scan_quoted_kv_end(bs: [u8], start: u64, quote: u8) -> u64 {
+    let n = bs.len
+    let i = start
+    while i < n {
+        let b = bs[i]
+        if b == '\\' && i + 1u64 < n {
+            i += 2u64
+            continue
+        }
+        if b == quote || b == '\n' || b == '\r' {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+priv fn scan_escaped_json_kv_end(bs: [u8], start: u64) -> u64 {
+    let n = bs.len
+    let i = start
+    while i < n {
+        let b = bs[i]
+        if b == '\n' || b == '\r' { break }
+        if b == '\\' && i + 1u64 < n && bs[i + 1u64] == '"' { break }
+        i += 1u64
+    }
+    i
+}
+
+priv fn finalize_kv_span(bs: [u8], start: u64, end: u64, is_auth: bool) -> (u64, u64) {
+    let vs = start
+    if is_auth {
+        if skip_known_auth_scheme(bs, vs, end) is .Some(after_scheme) {
+            vs = after_scheme
+        }
+    }
+    if end <= vs || redacted_marker_end(bs, vs) == end {
+        return (0u64, 0u64)
+    }
+    (vs, end)
+}
+
+priv fn scan_unquoted_token_or_skip_marker(bs: [u8], val_pos: u64) -> u64 {
+    let n = bs.len
+    let m_end = redacted_marker_end(bs, val_pos)
+    if m_end > val_pos {
+        if m_end >= n || is_param_val_stop(bs[m_end]) {
+            return val_pos
+        }
+        let ve = m_end
+        while ve < n && !is_param_val_stop(bs[ve]) { ve += 1u64 }
+        return ve
+    }
+    let ve = val_pos
+    while ve < n && !is_param_val_stop(bs[ve]) { ve += 1u64 }
+    ve
+}
+
+priv fn scan_unquoted_kv_val(bs: [u8], val_pos: u64, is_auth: bool) -> (u64, u64) {
+    let n = bs.len
+    if bs[val_pos] == '-' && starts_with_exact(bs, val_pos, "-----BEGIN ") {
+        let pem_end = match_pem_end(bs, val_pos)
+        if pem_end > val_pos { return (val_pos, pem_end) }
+    }
+    if is_auth {
+        if skip_known_auth_scheme(bs, val_pos, n) is .Some(vs) {
+            let ve = scan_unquoted_token_or_skip_marker(bs, vs)
+            return if ve > vs { (vs, ve) } else { (0u64, 0u64) }
+        }
+    }
+    let ve = scan_unquoted_token_or_skip_marker(bs, val_pos)
+    if ve <= val_pos {
+        return (0u64, 0u64)
+    }
+    let end = if is_auth { extend_auth_unquoted(bs, val_pos, ve) } else { ve }
+    (val_pos, end)
+}
+
+priv fn scan_kv_val_after_sep(bs: [u8], val_pos: u64, esc_json: bool, is_auth: bool) -> (u64, u64) {
+    let n = bs.len
+    if val_pos >= n { return (0u64, 0u64) }
+    if esc_json && val_pos + 1u64 < n && bs[val_pos] == '\\' && bs[val_pos + 1u64] == '"' {
+        let inner_start = val_pos + 2u64
+        let inner_end = scan_escaped_json_kv_end(bs, inner_start)
+        return finalize_kv_span(bs, inner_start, inner_end, is_auth)
+    }
+    let qb = bs[val_pos]
+    if qb == '"' || qb == '\'' {
+        let inner_start = val_pos + 1u64
+        if inner_start < n && bs[inner_start] == '-' && starts_with_exact(bs, inner_start, "-----BEGIN ") {
+            let pem_end = match_pem_end(bs, inner_start)
+            if pem_end > inner_start { return (inner_start, pem_end) }
+        }
+        let inner_end = scan_quoted_kv_end(bs, inner_start, qb)
+        return finalize_kv_span(bs, inner_start, inner_end, is_auth)
+    }
+    scan_unquoted_kv_val(bs, val_pos, is_auth)
+}
+
+priv fn try_kv_value_after_key(bs: [u8], after_key: u64, is_auth: bool) -> (u64, u64) {
+    let n = bs.len
+    let p = after_key
+    let esc_json = p + 1u64 < n && bs[p] == '\\' && bs[p + 1u64] == '"'
+    if esc_json {
+        p += 2u64
+    } else if p < n && (bs[p] == '"' || bs[p] == '\'') {
+        p += 1u64
+    }
+    p = skip_hws_bytes(bs, p)
+    if p >= n || (bs[p] != '=' && bs[p] != ':') { return (0u64, 0u64) }
+    let val_pos = skip_hws_bytes(bs, p + 1u64)
+    scan_kv_val_after_sep(bs, val_pos, esc_json, is_auth)
+}
+
+@inline
+priv fn kv_prefix3_possible(mut copts: CompiledRedactOpts, bs: [u8], pos: u64, b0: u8, b1: u8) -> bool {
+    if !copts.kv_fast3 { return true }
+    if pos + 3u64 >= bs.len { return false }
+    let lb0 = b0 | 32u8
+    let lb1 = b1 | 32u8
+    let lb2 = bs[pos + 2u64] | 32u8
+    if lb0 < 'a' || lb0 > 'z' || lb1 < 'a' || lb1 > 'z' || lb2 < 'a' || lb2 > 'z' { return false }
+    let i0 = (lb0 - 'a').to_u64()
+    if (copts.kv_b2_mask[i0] & (1u32 << (lb1 - 'a').to_u32())) == 0u32 { return false }
+    (copts.kv_b3_mask[i0] & (1u32 << (lb2 - 'a').to_u32())) != 0u32
+}
+
+priv fn match_kv_secret(mut copts: CompiledRedactOpts, bs: [u8], pos: u64, floor: u64) -> (u64, u64, str) {
+    if pos > floor && is_ascii_alnum(bs[pos - 1u64]) { return (pos, pos, "") }
+    let n = bs.len
+    let b0 = to_lower_byte(bs[pos])
+    let slot = kv_alpha_slot(b0)
+    let ki = copts.kv_alpha_start[slot].to_u64()
+    let end_ki = copts.kv_alpha_end[slot].to_u64()
+    while ki < end_ki {
+        let key = copts.kv_keys_lower[ki]
+        let klen = key.len()
+        if pos + klen < n && is_kv_key_end_byte(bs[pos + klen]) && starts_with_ci(bs, pos, key) {
+            let is_auth = klen == 13u64 && key == "authorization"
+            let (vs, ve) = try_kv_value_after_key(bs, pos + klen, is_auth)
+            if ve > vs { return (vs, ve, REDACTED_MARKER) }
+        }
+        ki += 1u64
+    }
+    (pos, pos, "")
+}
+
+priv fn match_extra_prefix_end(mut copts: CompiledRedactOpts, bs: [u8], pos: u64, floor: u64) -> u64 {
+    if !is_boundary_before(bs, pos, floor) { return pos }
+    let n = bs.len
+    let count = copts.extra_prefixes.len()
+    let ei: u64 = 0u64
+    while ei < count {
+        let pref = copts.extra_prefixes[ei]
+        let plen = pref.len()
+        if pos + plen + EXTRA_PREFIX_MIN_TAIL <= n && starts_with_exact(bs, pos, pref) {
+            let body_start = pos + plen
+            let end = body_start
+            while end < n && is_token_char(bs[end]) { end += 1u64 }
+            while end > body_start && bs[end - 1u64] == '.' { end -= 1u64 }
+            if end - body_start >= EXTRA_PREFIX_MIN_TAIL { return end }
+        }
+        ei += 1u64
+    }
+    pos
+}
+
+@inline
+priv fn filter_kv_flag(mut copts: CompiledRedactOpts, bs: [u8], pos: u64, floor: u64, b: u8, b1: u8, flags: u8) -> u8 {
+    if (flags & TRIG_KV) == 0u8 { return flags }
+    if (pos > floor && is_ascii_alnum(bs[pos - 1u64])) || !kv_prefix3_possible(mut copts, bs, pos, b, b1) {
+        return flags & (255u8 ^ TRIG_KV)
+    }
+    flags
+}
+
+priv fn match_builtin_flagged_opts(
+    typed_markers: bool, mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, b: u8, flags: u8,
+) -> (u64, u64, str) {
+    if (flags & TRIG_HDR) != 0u8 {
+        let (hs, he, hrepl) = match_header_or_query_secret(bs, pos, floor)
+        if he > hs { return (hs, he, hrepl) }
+    }
+    if (flags & TRIG_PEM) != 0u8 {
+        let p_end = match_pem_end(bs, pos)
+        if p_end > pos { return (pos, p_end, REDACTED_MARKER) }
+    } else if (flags & TRIG_AUTH) != 0u8 {
+        let (a_end, a_repl) = match_auth_header(bs, pos, floor)
+        if a_end > pos { return (pos, a_end, a_repl) }
+    } else if (flags & TRIG_JWT) != 0u8 {
+        if pos >= memo.jwt_skip {
+            let (j_end, j_run) = match_jwt_end(bs, pos, floor)
+            if j_end > pos { return (pos, j_end, REDACTED_MARKER) }
+            memo.jwt_skip = j_run
+        }
+    } else if (flags & TRIG_KEY) != 0u8 {
+        let k_end = match_prefixed_key_end(bs, pos, floor, b)
+        if k_end > pos { return (pos, k_end, REDACTED_MARKER) }
+    } else if (flags & TRIG_CARD) != 0u8 {
+        let c_end = match_card_guarded(bs, pos, floor)
+        if c_end > pos {
+            let marker = if typed_markers { REDACTED_CARD_MARKER } else { REDACTED_MARKER }
+            return (pos, c_end, marker)
+        }
+    }
+    (pos, pos, "")
+}
+
+@cold
+priv fn match_flagged_secret_opts(
+    mut copts: CompiledRedactOpts, mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, b: u8, flags: u8,
+) -> (u64, u64, str) {
+    if (flags & TRIG_EXTRA) != 0u8 {
+        let x_end = match_extra_prefix_end(mut copts, bs, pos, floor)
+        if x_end > pos { return (pos, x_end, REDACTED_MARKER) }
+    }
+    if (flags & TRIG_KV) != 0u8 {
+        let (ks, ke, krepl) = match_kv_secret(mut copts, bs, pos, floor)
+        if ke > ks { return (ks, ke, krepl) }
+    }
+    let builtin_flags = flags & 63u8
+    if builtin_flags != 0u8 {
+        return match_builtin_flagged_opts(copts.typed_markers, mut memo, bs, pos, floor, b, builtin_flags)
+    }
+    (pos, pos, "")
+}
+
+@cold
+priv fn match_secret_at_opts(
+    mut copts: CompiledRedactOpts, mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, in_at_win: bool, flags: u8,
+) -> (u64, u64, str) {
+    let b = bs[pos]
+    if flags != 0u8 {
+        let (s, e, repl) = match_flagged_secret_opts(mut copts, mut memo, bs, pos, floor, b, flags)
+        if e > s { return (s, e, repl) }
+    }
+    if in_at_win {
+        if b == ':' {
+            let u_end = match_url_cred_end(bs, pos)
+            if u_end > pos { return (pos, u_end, "://[REDACTED]@") }
+        }
+        if pos >= memo.email_skip {
+            let (e_end, e_run) = match_email_end(bs, pos, floor)
+            if e_end > pos {
+                let marker = if copts.typed_markers { REDACTED_EMAIL_MARKER } else { REDACTED_MARKER }
+                return (pos, e_end, marker)
+            }
+            memo.email_skip = e_run
+        }
+    }
+    (pos, pos, "")
+}
+
+@inline
+priv fn at_win_flags(mut copts: CompiledRedactOpts, bs: [u8], i: u64, floor: u64, b: u8, n_m1: u64) -> u8 {
+    let f0 = copts.trig0[b.to_u64()]
+    if f0 == 0u8 || i >= n_m1 { return 0u8 }
+    let b1 = bs[i + 1u64]
+    filter_kv_flag(mut copts, bs, i, floor, b, b1, f0 & copts.trig1[b1.to_u64()])
+}
+
+priv fn scan_first_fast_range(
+    mut copts: CompiledRedactOpts, mut memo: ScanMemo, bs: [u8], mut i: u64, fast_end: u64,
+) -> (u64, u64, str) {
+    while i < fast_end {
+        let b = bs[i]
+        let f0 = copts.trig0[b.to_u64()]
+        if f0 != 0u8 {
+            let b1 = bs[i + 1u64]
+            let flags = filter_kv_flag(mut copts, bs, i, 0u64, b, b1, f0 & copts.trig1[b1.to_u64()])
+            if flags != 0u8 {
+                let (s, e, repl) = match_flagged_secret_opts(mut copts, mut memo, bs, i, 0u64, b, flags)
+                if e > s { return (s, e, repl) }
+            }
+        }
+        i += 1u64
+    }
+    (0u64, 0u64, "")
+}
+
+priv fn scan_first_at_range(
+    mut copts: CompiledRedactOpts, mut memo: ScanMemo, bs: [u8], mut i: u64, win_end: u64, n_m1: u64,
+) -> (u64, u64, str) {
+    while i < win_end {
+        let b = bs[i]
+        let flags = at_win_flags(mut copts, bs, i, 0u64, b, n_m1)
+        if may_match_at(memo, flags, b, i, true) {
+            let (s, e, repl) = match_secret_at_opts(mut copts, mut memo, bs, i, 0u64, true, flags)
+            if e > s { return (s, e, repl) }
+        }
+        i += 1u64
+    }
+    (0u64, 0u64, "")
+}
+
+priv fn find_first_secret_opts(mut copts: CompiledRedactOpts, mut memo: ScanMemo, bs: [u8]) -> (u64, u64, str) {
+    let n = bs.len
+    if n < 2u64 { return (0u64, 0u64, "") }
+    let n_m1 = n - 1u64
+    advance_at_window(mut memo, bs, 0u64)
+    let i: u64 = 0u64
+    while i < n_m1 {
+        let fast_end = std.num.min(memo.at_win_start, n_m1)
+        let (fs, fe, frepl) = scan_first_fast_range(mut copts, mut memo, bs, mut i, fast_end)
+        if fe > fs { return (fs, fe, frepl) }
+        if i >= n_m1 { break }
+        let (as_, ae, arepl) = scan_first_at_range(mut copts, mut memo, bs, mut i, memo.at_pos, n_m1)
+        if ae > as_ { return (as_, ae, arepl) }
+        if i < n_m1 {
+            i += 1u64
+            advance_at_window(mut memo, bs, i)
+        }
+    }
+    (0u64, 0u64, "")
+}
+
+priv fn redact_fast_chunk_opts(
+    mut copts: CompiledRedactOpts, mut out: std.bytes.Bytes, mut memo: ScanMemo,
+    bs: [u8], mut i: u64, mut copy_from: u64, fast_end: u64,
+) {
+    let scan_end = std.num.min(fast_end, bs.len - 1u64)
+    while i < scan_end {
+        let b = bs[i]
+        let f0 = copts.trig0[b.to_u64()]
+        if f0 != 0u8 {
+            let b1 = bs[i + 1u64]
+            let flags = filter_kv_flag(mut copts, bs, i, copy_from, b, b1, f0 & copts.trig1[b1.to_u64()])
+            if flags != 0u8 {
+                let (start, end, repl) = match_flagged_secret_opts(mut copts, mut memo, bs, i, copy_from, b, flags)
+                if end > start {
+                    i = emit_redacted_span(mut out, bs, mut copy_from, start, end, repl)
+                    continue
+                }
+            }
+        }
+        i += 1u64
+    }
+    if i < fast_end { i = fast_end }
+}
+
+priv fn redact_at_chunk_opts(
+    mut copts: CompiledRedactOpts, mut out: std.bytes.Bytes, mut memo: ScanMemo,
+    bs: [u8], mut i: u64, mut copy_from: u64, win_end: u64,
+) {
+    let n_m1 = bs.len - 1u64
+    while i < win_end {
+        let b = bs[i]
+        let flags = at_win_flags(mut copts, bs, i, copy_from, b, n_m1)
+        if may_match_at(memo, flags, b, i, true) {
+            let (start, end, repl) = match_secret_at_opts(mut copts, mut memo, bs, i, copy_from, true, flags)
+            if end > start {
+                i = emit_redacted_span(mut out, bs, mut copy_from, start, end, repl)
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn needs_redaction_compiled(mut copts: CompiledRedactOpts, bs: [u8]) -> bool {
+    let min_len = if copts.has_kv || copts.has_extra { 2u64 } else { 5u64 }
+    if bs.len < min_len { return false }
+    let memo = ScanMemo {}
+    let (start, end, _) = find_first_secret_opts(mut copts, mut memo, bs)
+    end > start
+}
+
+/// Zero-allocation fast predicate returning `true` iff `redact_secrets_with(input, opts)`
+/// would modify `input`. Delegates directly to `needs_redaction` when `kv_keys` and
+/// `extra_prefixes` are empty.
+pub fn needs_redaction_with(input: str, opts: RedactOptions) -> bool {
+    if opts.kv_keys.is_empty() && opts.extra_prefixes.is_empty() {
+        return needs_redaction(input)
+    }
+    let copts = compile_redact_opts(opts)
+    let bs: [u8] = input
+    needs_redaction_compiled(mut copts, bs)
+}
+
+/// Configurable secret & PII scrubber supporting typed markers (`[REDACTED_EMAIL]`,
+/// `[REDACTED_CARD]`), case-insensitive `key=value` / `key: value` / JSON `"key": "value"`
+/// redaction (`opts.kv_keys`), and caller-supplied token prefixes (`opts.extra_prefixes`).
+/// Delegates directly to `redact_secrets` with zero overhead when all options are default.
+pub fn redact_secrets_with(input: str, opts: RedactOptions) -> str {
+    if !opts.typed_markers && opts.kv_keys.is_empty() && opts.extra_prefixes.is_empty() {
+        return redact_secrets(input)
+    }
+    let copts = compile_redact_opts(opts)
+    let bs: [u8] = input
+    let n = bs.len
+    let min_len = if copts.has_kv || copts.has_extra { 2u64 } else { 5u64 }
+    if n < min_len { return input.clone() }
+    let memo = ScanMemo {}
+    let (first_start, first_end, first_repl) = find_first_secret_opts(mut copts, mut memo, bs)
+    if first_end == 0u64 {
+        return input.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let copy_from: u64 = 0u64
+    let i = emit_redacted_span(mut out, bs, mut copy_from, first_start, first_end, first_repl)
+    advance_at_window(mut memo, bs, i)
+    while i < n {
+        redact_fast_chunk_opts(mut copts, mut out, mut memo, bs, mut i, mut copy_from, memo.at_win_start)
+        if i >= n { break }
+        let win_end = memo.at_pos
+        redact_at_chunk_opts(mut copts, mut out, mut memo, bs, mut i, mut copy_from, win_end)
+        if i == win_end && i < n { i += 1u64 }
+        if i < n { advance_at_window(mut memo, bs, i) }
+    }
+    if copy_from < n { out.push_bytes(bs[copy_from..n]) }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Line-mode fail-closed log scrubber honoring `opts.kv_keys` and `opts.extra_prefixes`
+/// in addition to `redact_log_lines` controls, PEM blocks, keywords, and built-in secrets.
+pub fn redact_log_lines_with(input: str, opts: RedactOptions) -> str {
+    if opts.kv_keys.is_empty() && opts.extra_prefixes.is_empty() {
+        return redact_log_lines(input)
+    }
+    let bs: [u8] = input
+    let n = bs.len
+    if n == 0u64 { return "" }
+    let copts = compile_redact_opts(opts)
+    let has_trailing_nl = bs[n - 1u64] == '\n'
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_pem = false
+    let kept_any = false
+    let start: u64 = 0u64
+    while start < n {
+        let end = std.bytes.find_byte(bs, start, n, '\n')
+        let line_bs = bs[start..end]
+        let verdict = scan_log_line_fused(line_bs, mut in_pem, true)
+        if verdict == LINE_KEEP_RAW {
+            if !needs_redaction_compiled(mut copts, line_bs) {
+                if kept_any { out.push_byte('\n') }
+                out.push_bytes(line_bs)
+                kept_any = true
+            }
+        } else if verdict == LINE_HAS_CTRL {
+            let clean_buf = strip_log_controls(bs, start, end)
+            let clean_bs = clean_buf.view_of()
+            if scan_log_line_fused(clean_bs, mut in_pem, false) == LINE_KEEP_RAW
+                && !needs_redaction_compiled(mut copts, clean_bs) {
+                if kept_any { out.push_byte('\n') }
+                out.push_bytes(clean_bs)
+                kept_any = true
+            }
+        }
+        start = end + 1u64
+    }
+    if kept_any && has_trailing_nl {
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

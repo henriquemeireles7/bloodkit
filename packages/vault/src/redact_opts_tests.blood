@@ -1,0 +1,395 @@
+namespace bloodkit.vault
+
+priv fn make_bloodspine_opts() -> RedactOptions {
+    RedactOptions {
+        typed_markers: true,
+        kv_keys: default_kv_keys(),
+        extra_prefixes: ["sh1.", "gza_"],
+    }
+}
+
+priv fn assert_opts_invariants(s: str, opts: RedactOptions) {
+    let out = redact_secrets_with(s, opts.clone())
+    let need = needs_redaction_with(s, opts.clone())
+    assert need == (out != s)
+    let twice = redact_secrets_with(out, opts.clone())
+    assert twice == out
+    assert !needs_redaction_with(out, opts)
+}
+
+test "cl-9bd3: default options preserve exact parity with redact_secrets and needs_redaction" {
+    let p_sk = "sk-proj-"
+    let p_gh = "ghp_"
+    let p_b = "Bearer "
+    let cases: Vec<str> = [
+        "",
+        "abc",
+        "clean log line ts=1700000000000 status=200",
+        "mail alice@example.com card 4111-1111-1111-1111",
+        "key=${p_sk}default998877 gh=${p_gh}default112233 auth=${p_b}tok_def9988",
+        "password=not_redacted_without_kv_keys",
+        "share=sh1.eddy.abc123456789 not_redacted_without_extra",
+    ]
+    let def_opts = RedactOptions {}
+    for c in cases {
+        assert redact_secrets_with(c, def_opts.clone()) == redact_secrets(c)
+        assert needs_redaction_with(c, def_opts.clone()) == needs_redaction(c)
+        assert_opts_invariants(c, def_opts.clone())
+    }
+}
+
+test "cl-9bd3: typed_markers emits [REDACTED_EMAIL] and [REDACTED_CARD] and stays idempotent" {
+    let opts = RedactOptions { typed_markers: true, kv_keys: [], extra_prefixes: [] }
+    let p_sk = "sk_live_"
+    let p_jwt = "eyJ"
+    let jwt = "${p_jwt}hbGciOiJIUzI1NiJ9.${p_jwt}zdWIiOiIxMjM0NTY3ODkwIn0.sig_typed_999"
+    let pem_h = "-----BEGIN RSA "
+    let pem_t = "-----END RSA "
+    let pem = "${pem_h}PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n${pem_t}PRIVATE KEY-----"
+
+    let email_in = "Contact alice.smith+ops@example.org for billing"
+    let email_out = redact_secrets_with(email_in, opts.clone())
+    assert email_out == "Contact [REDACTED_EMAIL] for billing"
+    assert_opts_invariants(email_in, opts.clone())
+
+    let card_in = "cards 4111-1111-1111-1111 and 4242424242424242 ts=1700000000000"
+    let card_out = redact_secrets_with(card_in, opts.clone())
+    assert card_out == "cards [REDACTED_CARD] and [REDACTED_CARD] ts=1700000000000"
+    assert_opts_invariants(card_in, opts.clone())
+
+    let mixed_in = "e=dev@getzeny.io c=4111 1111 1111 1111 k=${p_sk}typed998877 j=${jwt}"
+    let mixed_out = redact_secrets_with(mixed_in, opts.clone())
+    assert mixed_out == "e=[REDACTED_EMAIL] c=[REDACTED_CARD] k=[REDACTED] j=[REDACTED]"
+    assert_opts_invariants(mixed_in, opts.clone())
+
+    let pem_out = redact_secrets_with("pem=${pem}", opts.clone())
+    assert pem_out == "pem=[REDACTED]"
+    assert_opts_invariants("pem=${pem}", opts.clone())
+
+    // Already typed markers stay untouched (idempotency)
+    let already = "e=[REDACTED_EMAIL] c=[REDACTED_CARD] k=[REDACTED] x=[REDACTED:custom]"
+    assert !needs_redaction_with(already, opts.clone())
+    assert redact_secrets_with(already, opts) == already
+}
+
+test "cl-9bd3: kv_keys redacts k=v, quoted, k:v, JSON, escaped JSON, query, cookie, auth, private_key" {
+    let opts = RedactOptions.standard()
+
+    // Basic unquoted, quoted, single-quoted, colon, spaced forms
+    assert redact_secrets_with("password=secret123", opts.clone()) == "password=[REDACTED]"
+    assert redact_secrets_with("password=\"s3cr3t\"", opts.clone()) == "password=\"[REDACTED]\""
+    assert redact_secrets_with("password='s3cr3t'", opts.clone()) == "password='[REDACTED]'"
+    assert redact_secrets_with("password: s3cr3t", opts.clone()) == "password: [REDACTED]"
+    assert redact_secrets_with("PASSWD = hunter2", opts.clone()) == "PASSWD = [REDACTED]"
+    assert redact_secrets_with("passphrase=\"my long phrase\"", opts.clone()) == "passphrase=\"[REDACTED]\""
+    assert redact_secrets_with("password=\"a\\\"b\\\"c\" ok=1", opts.clone()) == "password=\"[REDACTED]\" ok=1"
+
+    // JSON and escaped JSON
+    let json_in = "{\"password\": \"s3cr3t\", \"api_key\": \"ak_9988\", \"secret\": \"shh\", \"session_id\": \"sid_42\", \"token_id\": \"fat_03\"}"
+    let json_out = redact_secrets_with(json_in, opts.clone())
+    assert json_out == "{\"password\": \"[REDACTED]\", \"api_key\": \"[REDACTED]\", \"secret\": \"[REDACTED]\", \"session_id\": \"[REDACTED]\", \"token_id\": \"fat_03\"}"
+
+    let esc_json = "{\\\"password\\\":\\\"esc_pw1\\\",\\\"api_key\\\":\\\"esc_ak2\\\"}"
+    assert redact_secrets_with(esc_json, opts.clone()) == "{\\\"password\\\":\\\"[REDACTED]\\\",\\\"api_key\\\":\\\"[REDACTED]\\\"}"
+
+    // Cookie & Set-Cookie headers
+    assert redact_secrets_with("cookie: sid=abc; theme=dark", opts.clone()) == "cookie: [REDACTED]; theme=dark"
+    assert redact_secrets_with("Set-Cookie: sess=xyz999; Path=/; HttpOnly", opts.clone()) == "Set-Cookie: [REDACTED]; Path=/; HttpOnly"
+    assert redact_secrets_with("\"cookie\": \"sid=abc; theme=dark\"", opts.clone()) == "\"cookie\": \"[REDACTED]\""
+
+    // Authorization header variants (Bearer, Basic, Key, Token, CustomScheme, raw, JSON-quoted)
+    assert redact_secrets_with("Authorization: Bearer tok_abc12345", opts.clone()) == "Authorization: Bearer [REDACTED]"
+    assert redact_secrets_with("Authorization: Bearer   tok_abc12345", opts.clone()) == "Authorization: Bearer   [REDACTED]"
+    assert redact_secrets_with("Authorization: Basic dXNlcjpwYXNz", opts.clone()) == "Authorization: Basic [REDACTED]"
+    assert redact_secrets_with("Authorization: Key fal_0123456789", opts.clone()) == "Authorization: Key [REDACTED]"
+    assert redact_secrets_with("Authorization: Token r8_0123456789", opts.clone()) == "Authorization: Token [REDACTED]"
+    assert redact_secrets_with("Authorization: CustomScheme otel_auth_sec", opts.clone()) == "Authorization: [REDACTED]"
+    assert redact_secrets_with("{\"authorization\": \"Bearer tok_json_99\"}", opts.clone()) == "{\"authorization\": \"Bearer [REDACTED]\"}"
+    assert redact_secrets_with("Authorization: Bearer [REDACTED]", opts.clone()) == "Authorization: Bearer [REDACTED]"
+    assert redact_secrets_with("Authorization: [REDACTED] ok", opts.clone()) == "Authorization: [REDACTED] ok"
+
+    // Query params, underscore prefixes, session vs session_id, private_key PEM & raw
+    let url = "https://api.example.com/v1?api_key=mykey123&token=mytok456&page=2#top"
+    assert redact_secrets_with(url, opts.clone()) == "https://api.example.com/v1?api_key=[REDACTED]&token=[REDACTED]&page=2#top"
+    assert redact_secrets_with("db_password=pgpass1 client_secret=csec2 refresh_token=rtok3 access_token=atok4 session=s5", opts.clone())
+        == "db_password=[REDACTED] client_secret=[REDACTED] refresh_token=[REDACTED] access_token=[REDACTED] session=[REDACTED]"
+    assert redact_secrets_with("private_key=rawprivkeyval99", opts.clone()) == "private_key=[REDACTED]"
+
+    let pem_h = "-----BEGIN RSA "
+    let pem_t = "-----END RSA "
+    let pk_pem = "private_key=${pem_h}PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n${pem_t}PRIVATE KEY-----"
+    assert redact_secrets_with(pk_pem, opts.clone()) == "private_key=[REDACTED]"
+
+    // Bypass attempts after existing [REDACTED] markers still redacted
+    assert redact_secrets_with("password=[REDACTED]leak123", opts.clone()) == "password=[REDACTED]"
+    assert redact_secrets_with("\"password\": \"[REDACTED]leak123\"", opts.clone()) == "\"password\": \"[REDACTED]\""
+    assert redact_secrets_with("password=[REDACTED:unclosed", opts.clone()) == "password=[REDACTED]"
+
+    // Every case satisfies idempotency & needs_redaction_with parity
+    let check_cases: Vec<str> = [
+        json_in,
+        esc_json,
+        url,
+        pk_pem,
+        "cookie: sid=abc; theme=dark",
+        "Authorization: Bearer tok_abc12345",
+        "Authorization: CustomScheme otel_auth_sec",
+        "password=\"s3cr3t\" token='t1' secret: s2",
+    ]
+    for c in check_cases {
+        assert_opts_invariants(c, opts.clone())
+    }
+}
+
+test "cl-9bd3: kv_keys boundary guards preserve safe words, empty values, and short custom keys" {
+    let opts = RedactOptions.standard()
+    let safe_cases: Vec<str> = [
+        "compassword=12345",
+        "my_secret_note=hello_world",
+        "\"token_id\": \"fat_03\"",
+        "tokenized=yes",
+        "max_tokens=100",
+        "passwords_count=5",
+        "cookie_consent=true",
+        "session_count=42",
+        "password=",
+        "password=\"\"",
+        "password=''",
+        "password=\nuser=alice",
+        "password=[REDACTED]",
+        "\"password\": \"[REDACTED]\"",
+        "Authorization: Bearer [REDACTED]",
+        "Authorization: [REDACTED] ok",
+        "plain password mention without separator",
+    ]
+    for c in safe_cases {
+        assert !needs_redaction_with(c, opts.clone())
+        assert redact_secrets_with(c, opts.clone()) == c
+    }
+
+    // Short 1-char and mixed-case custom kv_keys work cleanly (even on < 5 byte input)
+    let custom = RedactOptions {
+        typed_markers: false,
+        kv_keys: ["k", "MyPin", ""],
+        extra_prefixes: [],
+    }
+    assert redact_secrets_with("k=9", custom.clone()) == "k=[REDACTED]"
+    assert needs_redaction_with("k=9", custom.clone())
+    assert redact_secrets_with("mypin: 4321 ok=1", custom.clone()) == "mypin: [REDACTED] ok=1"
+    assert redact_secrets_with("ok=1", custom.clone()) == "ok=1"
+    assert_opts_invariants("k=9 mypin: 4321", custom)
+}
+
+test "cl-9bd3: extra_prefixes redacts sh1. and gza_ with boundaries and suffix length guard" {
+    let opts = make_bloodspine_opts()
+    let p_gza = "gza_"
+    let p_sh = "sh1."
+    let gza_tok = "${p_gza}1a2b3c4d_0123456789abcdef0123456789"
+    let sh_tok = "${p_sh}eddy.sh_abc123.1800000000.0123456789abcdef"
+
+    // Bare, kv, JSON-quoted, and trailing sentence punctuation
+    let line = "auth failed key=${gza_tok} share=${sh_tok} ok"
+    let out = redact_secrets_with(line, opts.clone())
+    assert out == "auth failed key=[REDACTED] share=[REDACTED] ok"
+    assert !out.contains("1a2b3c4d")
+    assert !out.contains("sh_abc123")
+    assert_opts_invariants(line, opts.clone())
+
+    let json_line = "{\"share\":\"${sh_tok}\",\"api\":\"${gza_tok}\"}"
+    assert redact_secrets_with(json_line, opts.clone()) == "{\"share\":\"[REDACTED]\",\"api\":\"[REDACTED]\"}"
+    assert_opts_invariants(json_line, opts.clone())
+
+    let sent = "See ${sh_tok}."
+    assert redact_secrets_with(sent, opts.clone()) == "See [REDACTED]."
+    assert_opts_invariants(sent, opts.clone())
+
+    // Boundary checks: mid-word prefixes MUST NOT match
+    let neg_cases: Vec<str> = [
+        "foo_${gza_tok}",
+        "x${gza_tok}",
+        "a${sh_tok}",
+        "foo_${sh_tok}",
+        "${p_sh}abc12",
+        "${p_gza}12345",
+        "${p_sh}",
+        "${p_gza}",
+        "See ${p_sh}abc12.",
+    ]
+    for c in neg_cases {
+        assert !needs_redaction_with(c, opts.clone())
+        assert redact_secrets_with(c, opts.clone()) == c
+    }
+
+    // Exact 6-char suffix threshold matches
+    let min_ok = "${p_sh}123456 ${p_gza}abcdef"
+    assert redact_secrets_with(min_ok, opts.clone()) == "[REDACTED] [REDACTED]"
+    assert_opts_invariants(min_ok, opts.clone())
+
+    // 1-char custom extra_prefix and empty prefix ignored safely
+    let single = RedactOptions { typed_markers: false, kv_keys: [], extra_prefixes: ["", "z"] }
+    assert redact_secrets_with("v=z123456 ok", single.clone()) == "v=[REDACTED] ok"
+    assert redact_secrets_with("v=z12345 ok", single.clone()) == "v=z12345 ok"
+    assert_opts_invariants("v=z123456 ok", single)
+}
+
+test "cl-9bd3: redact_log_lines_with drops extra_prefixes and custom kv_keys lines fail-closed" {
+    let opts = RedactOptions {
+        typed_markers: true,
+        kv_keys: ["session_id", "custom_pin"],
+        extra_prefixes: ["sh1.", "gza_"],
+    }
+    let p_gza = "gza_"
+    let p_sh = "sh1."
+    let raw = "INFO boot ok\nWARN leak ${p_gza}1a2b3c4d_998877\nINFO share ${p_sh}eddy.sh_abc123.99\nINFO session_id=sess_9988\n\x1b[32mINFO\x1b[0m custom_pin=1234\n\x1b[32mINFO\x1b[0m clean ansi line\nINFO done\n"
+    let out = redact_log_lines_with(raw, opts.clone())
+    assert out == "INFO boot ok\nINFO clean ansi line\nINFO done\n"
+    assert !out.contains("1a2b3c4d")
+    assert !out.contains("sh_abc123")
+    assert !out.contains("sess_9988")
+    assert !out.contains("1234")
+    assert !out.contains("\x1b")
+
+    // Default options delegate cleanly to redact_log_lines
+    let def_raw = "INFO a\npassword=abc\nINFO b\n"
+    assert redact_log_lines_with(def_raw, RedactOptions {}) == redact_log_lines(def_raw)
+}
+
+priv fn lcg_next(mut state: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    state
+}
+
+test "cl-9bd3: randomized fuzz verifies needs_redaction_with parity and idempotency" {
+    let opts = make_bloodspine_opts()
+    let p_sk = "sk-proj-"
+    let p_gza = "gza_"
+    let p_sh = "sh1."
+    let atoms: Vec<str> = [
+        "INFO ",
+        "status=200 ",
+        "compassword=ok ",
+        "my_secret_note=hi ",
+        "token_id=fat_03 ",
+        "alice@example.com ",
+        "4111-1111-1111-1111 ",
+        "ts=1700000000000 ",
+        "password=pw99 ",
+        "\"password\": \"q_pw\" ",
+        "\\\"secret\\\":\\\"e_sec\\\" ",
+        "cookie: sid=abc; theme=dark ",
+        "Authorization: Bearer tok_fuzz123 ",
+        "Authorization: CustomScheme fuzz_sec ",
+        "api_key=ak_fuzz12 ",
+        "session_id=sid_fuzz ",
+        "${p_sk}fuzz998877 ",
+        "${p_gza}fuzz12345678 ",
+        "${p_sh}eddy.fuzz123456 ",
+        "[REDACTED] ",
+        "[REDACTED_EMAIL] ",
+        "[REDACTED_CARD] ",
+        "password=[REDACTED] ",
+        "\"token\": \"[REDACTED]\" ",
+        "?token=qtok99&page=1 ",
+        "\n",
+    ]
+    let rng: u64 = 0x9bd3_c0de_cafe_1234u64
+    let round: u64 = 0u64
+    while round < 120u64 {
+        let len_atoms = 1u64 + (lcg_next(mut rng) % 8u64)
+        let buf = std.bytes.Bytes.with_capacity(256u64)
+        let j: u64 = 0u64
+        while j < len_atoms {
+            let idx = lcg_next(mut rng) % atoms.len()
+            buf.push_str(atoms[idx])
+            j += 1u64
+        }
+        let sample = std.bytes.Bytes.into_str_lossy(move buf)
+        assert_opts_invariants(sample, opts.clone())
+        round += 1u64
+    }
+}
+
+priv fn build_200kb_clean_corpus() -> str {
+    let out = std.bytes.Bytes.with_capacity(210_000u64)
+    let i: u64 = 0u64
+    while out.len() < 200_000u64 {
+        let m = i % 4u64
+        if m == 0u64 {
+            out.push_str("2026-12-29T00:00:01Z INFO req_id=req_0011223344 GET /api/v1/health status=200 duration_ms=1.8 ts=1766894400000\n")
+        } else if m == 1u64 {
+            out.push_str("2026-12-29T00:00:02Z INFO worker=4 processed batch=128 items=4096 status=ok host=node-01.internal duration_ms=4.3\n")
+        } else if m == 2u64 {
+            out.push_str("2026-12-29T00:00:03Z INFO route=/api/campaigns/metrics region=us-west-2 cache=hit latency_ms=2.4 count=512\n")
+        } else {
+            out.push_str("2026-12-29T00:00:04Z DEBUG compassword=safe my_secret_note=ok token_id=fat_03 max_tokens=100 session_count=9\n")
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn build_200kb_mixed_opts_corpus() -> str {
+    let out = std.bytes.Bytes.with_capacity(210_000u64)
+    let p_sk = "sk-proj-"
+    let p_gza = "gza_"
+    let p_sh = "sh1."
+    let i: u64 = 0u64
+    while out.len() < 200_000u64 {
+        let m = i % 20u64
+        if m == 0u64 {
+            out.push_str("2026-12-29T00:00:01Z INFO req_id=req_0011223344 GET /api/v1/health status=200 duration_ms=1.8 ts=1766894400000\n")
+        } else if m == 5u64 {
+            out.push_str("2026-12-29T00:00:02Z WARN auth password=\"s3cr3t\" cookie: sid=abc; theme=dark Authorization: Bearer tok_bench9988\n")
+        } else if m == 10u64 {
+            out.push_str("2026-12-29T00:00:03Z ERROR leak ${p_gza}1a2b3c4d_bench9988 share=${p_sh}eddy.sh_abc123.1800000000.abcdef1234\n")
+        } else if m == 15u64 {
+            out.push_str("2026-12-29T00:00:04Z ERROR provider ${p_sk}bench9988776655 email=ops@example.com card=4111-1111-1111-1111\n")
+        } else {
+            out.push_str("2026-12-29T00:00:05Z INFO worker=4 processed batch=128 items=4096 status=ok host=node-01.internal duration_ms=4.3\n")
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "bench: 200KB clean and mixed corpus redact_secrets_with throughput" {
+    provide { std.sys.Host } {
+        let opts = make_bloodspine_opts()
+        let clean = build_200kb_clean_corpus()
+        let mixed = build_200kb_mixed_opts_corpus()
+
+        // Warmup & correctness verification
+        assert !needs_redaction_with(clean, opts.clone())
+        assert redact_secrets_with(clean, opts.clone()) == clean
+        let w_mixed = redact_secrets_with(mixed, opts.clone())
+        assert !w_mixed.contains("s3cr3t")
+        assert !w_mixed.contains("tok_bench9988")
+        assert !w_mixed.contains("1a2b3c4d_bench9988")
+        assert !w_mixed.contains("sh_abc123")
+        assert w_mixed.contains("[REDACTED_EMAIL]")
+        assert w_mixed.contains("[REDACTED_CARD]")
+
+        let iters: u64 = 30u64
+        let t0 = std.sys.Clock.now()
+        let k: u64 = 0u64
+        let acc1: u64 = 0u64
+        while k < iters {
+            let r = redact_secrets_with(clean, opts.clone())
+            acc1 += r.len()
+            k += 1u64
+        }
+        let t1 = std.sys.Clock.now()
+        let j: u64 = 0u64
+        let acc2: u64 = 0u64
+        while j < iters {
+            let r = redact_secrets_with(mixed, opts.clone())
+            acc2 += r.len()
+            j += 1u64
+        }
+        let t2 = std.sys.Clock.now()
+        let clean_us = (t1 - t0) / (iters * 1_000u64)
+        let mixed_us = (t2 - t1) / (iters * 1_000u64)
+        assert acc1 > 0u64 && acc2 > 0u64
+        std.sys.Stdio.eprintln("BENCH_OPTS_200KB clean_bytes=${clean.len()} mixed_bytes=${mixed.len()} clean_us=${clean_us} mixed_us=${mixed_us}")
+    }
+}
