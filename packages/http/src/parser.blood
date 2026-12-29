@@ -134,14 +134,14 @@ priv fn intern_header_name(bs: [u8], s: u64, e: u64) -> str {
     if !hit.is_empty() { hit } else { lower_slice_to_str(bs, s, e) }
 }
 
-priv fn intern_header_val(raw: str, bs: [u8], vs: u64, ve: u64) -> str {
+priv fn intern_header_val_bytes(bs: [u8], vs: u64, ve: u64) -> str {
     let len = ve - vs
     if len == 10u64 && slice_eq_lit(bs, vs, ve, "keep-alive") { return "keep-alive" }
     if len == 5u64 && slice_eq_lit(bs, vs, ve, "close") { return "close" }
     if len == 11u64 && slice_eq_lit(bs, vs, ve, "same-origin") { return "same-origin" }
     if len == 16u64 && slice_eq_lit(bs, vs, ve, "application/json") { return "application/json" }
     if len == 4u64 && slice_eq_lit(bs, vs, ve, "none") { return "none" }
-    raw[vs..ve].clone()
+    std.text.from_utf8_lossy(bs[vs..ve])
 }
 
 priv fn lower_or_reuse_val(val: str, bs: [u8], vs: u64, ve: u64) -> str {
@@ -164,7 +164,7 @@ priv fn slice_eq_lit(bs: [u8], start: u64, end: u64, lit: str) -> bool {
     std.bytes.eq(bs[start..end], lb)
 }
 
-priv fn intern_method(raw: str, bs: [u8], s: u64, e: u64) -> str {
+priv fn intern_method_bytes(bs: [u8], s: u64, e: u64) -> str {
     let len = e - s
     if len == 3u64 {
         if slice_eq_lit(bs, s, e, "GET") { return "GET" }
@@ -179,7 +179,7 @@ priv fn intern_method(raw: str, bs: [u8], s: u64, e: u64) -> str {
     } else if len == 7u64 && slice_eq_lit(bs, s, e, "OPTIONS") {
         return "OPTIONS"
     }
-    raw[s..e].clone()
+    std.text.from_utf8_lossy(bs[s..e])
 }
 
 priv fn record_connection_tokens(mut h: ParsedHead, bs: [u8], vs: u64, ve: u64) {
@@ -276,7 +276,6 @@ priv fn apply_known_header(
 
 priv fn parse_header_line(
     mut h: ParsedHead,
-    raw: str,
     bs: [u8],
     start: u64,
     end: u64,
@@ -288,12 +287,12 @@ priv fn parse_header_line(
     let (vs, ve) = trim_bounds(bs, colon + 1u64, end)
     if !bytes_valid_header_value(bs, vs, ve) { h.err = .Some(.HeaderInjection); return }
     let name = intern_header_name(bs, start, colon)
-    let val = intern_header_val(raw, bs, vs, ve)
+    let val = intern_header_val_bytes(bs, vs, ve)
     apply_known_header(mut h, name, bs, vs, ve, val, max_body_bytes)
     h.headers.push(HttpHeader { name: move name, value: move val })
 }
 
-priv fn parse_request_line(mut h: ParsedHead, raw: str, bs: [u8], start: u64, end: u64) {
+priv fn parse_request_line(mut h: ParsedHead, bs: [u8], start: u64, end: u64) {
     if start >= end || bs[start] == ' ' || bs[start] == '\t' || bs[end - 1u64] == ' ' || bs[end - 1u64] == '\t' {
         h.err = .Some(.HeaderInjection)
         return
@@ -319,18 +318,17 @@ priv fn parse_request_line(mut h: ParsedHead, raw: str, bs: [u8], start: u64, en
         return
     }
     let q_pos = find_byte_range(bs, sp1 + 1u64, sp2, '?')
-    let dec_path = url_decode_range(raw, bs, sp1 + 1u64, q_pos)
+    let dec_path = url_decode_bytes_range(bs, sp1 + 1u64, q_pos)
     let dec_bs: [u8] = dec_path
     if range_has_ctl(dec_bs, 0u64, dec_bs.len) { h.err = .Some(.HeaderInjection); return }
-    h.method = intern_method(raw, bs, start, sp1)
+    h.method = intern_method_bytes(bs, start, sp1)
     h.path = move dec_path
-    h.query = if q_pos < sp2 { raw[(q_pos + 1u64)..sp2].clone() } else { "" }
+    h.query = if q_pos < sp2 { std.text.from_utf8_lossy(bs[(q_pos + 1u64)..sp2]) } else { "" }
     h.version = ver
 }
 
-priv fn parse_head_block(raw: str, head_end: u64, max_body_bytes: u64) -> ParsedHead {
+priv fn parse_head_block_bytes(bs: [u8], head_end: u64, max_body_bytes: u64) -> ParsedHead {
     let h = ParsedHead { headers: Vec.with_capacity<HttpHeader>(8u64) }
-    let bs: [u8] = raw
     let pos: u64 = 0u64
     let is_first = true
     while pos < head_end {
@@ -344,15 +342,20 @@ priv fn parse_head_block(raw: str, head_end: u64, max_body_bytes: u64) -> Parsed
         let next_pos = if lf < head_end { lf + 1u64 } else { head_end }
         if is_first {
             is_first = false
-            parse_request_line(mut h, raw, bs, pos, clean_end)
+            parse_request_line(mut h, bs, pos, clean_end)
         } else if clean_end > pos {
-            parse_header_line(mut h, raw, bs, pos, clean_end, max_body_bytes)
+            parse_header_line(mut h, bs, pos, clean_end, max_body_bytes)
         }
         if h.err.is_some() { return h }
         pos = next_pos
     }
     if is_first || (h.version == "HTTP/1.1" && !h.seen_host) { h.err = .Some(.BadRequest) }
     h
+}
+
+priv fn parse_head_block(raw: str, head_end: u64, max_body_bytes: u64) -> ParsedHead {
+    let bs: [u8] = raw
+    parse_head_block_bytes(bs, head_end, max_body_bytes)
 }
 
 priv fn connection_wants_keep_alive(version: str, saw_close: bool, saw_ka: bool) -> bool {

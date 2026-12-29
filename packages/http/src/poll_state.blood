@@ -27,11 +27,14 @@ priv struct ConnState {
     read_deadline_ms: i64 = 0i64
     served_on_conn: u64 = 0u64
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf_off: u64 = 0u64
     have_head: bool = false
     hdr_end: u64 = 0u64
     head: ParsedHead = ParsedHead {}
     scanned_to: u64 = 0u64
     has_ready_buffered: bool = false
+    last_req_keep_alive: bool = false
+    steps_left: u64 = 0u64
     write_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     write_pos: u64 = 0u64
     write_keep_alive: bool = false
@@ -49,6 +52,53 @@ priv enum WriteStep {
     Sent { n: u64 }
     WouldBlock
     Failed
+}
+
+@inline
+priv fn mono_ms() -> i64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() / 1_000_000u64).to_i64()
+}
+
+@inline
+priv fn record_reject_status(mut stats: ServeStats, status: u16) {
+    match status {
+        400u16 => { stats.rejected_400 += 1u64 }
+        408u16 => { stats.rejected_408 += 1u64 }
+        413u16 => { stats.rejected_413 += 1u64 }
+        431u16 => { stats.rejected_431 += 1u64 }
+        _ => ()
+    }
+}
+
+@inline
+priv fn stats_add_pending_write(mut stats: ServeStats, n: u64) {
+    stats.final_pending_write_bytes += n
+    if stats.final_pending_write_bytes > stats.peak_pending_write_bytes {
+        stats.peak_pending_write_bytes = stats.final_pending_write_bytes
+    }
+}
+
+@inline
+priv fn stats_sub_pending_write(mut stats: ServeStats, n: u64) {
+    if n >= stats.final_pending_write_bytes {
+        stats.final_pending_write_bytes = 0u64
+    } else {
+        stats.final_pending_write_bytes -= n
+    }
+}
+
+@inline
+priv fn conn_unread_len(c: ConnState) -> u64 {
+    if c.buf.len() > c.buf_off { c.buf.len() - c.buf_off } else { 0u64 }
+}
+
+@inline
+priv fn conn_pending_write_bytes(c: ConnState) -> u64 {
+    if c.phase == .Writing && c.write_buf.len() > c.write_pos {
+        c.write_buf.len() - c.write_pos
+    } else {
+        0u64
+    }
 }
 
 priv fn is_retryable_io(err: std.sys.IoError) -> bool {
@@ -141,8 +191,7 @@ priv fn try_parse_head_incremental(
     let start = if scanned_to >= 3u64 { scanned_to - 3u64 } else { 0u64 }
     if find_crlf_crlf_from(buf, start) is .Some(pos) {
         if pos > max_hdr { return .Err(error_response(431u16, "Request headers too large")) }
-        let hdr_str = std.text.from_utf8_lossy(buf[0u64..pos])
-        let head = parse_head_block(hdr_str, hdr_str.len(), max_body)
+        let head = parse_head_block_bytes(buf, pos, max_body)
         if head.err is .Some(pe) { return .Err(parse_error_to_response(pe)) }
         if (head.method == "GET" || head.method == "HEAD" || head.method == "TRACE") && head.content_length > 0u64 {
             return .Err(error_response(400u16, "Rejected body on GET/HEAD/TRACE request"))
@@ -219,14 +268,12 @@ priv fn send_from_raw(raw: i32, tx: std.bytes.Bytes, from: u64) -> WriteStep nee
     step
 }
 
-priv fn try_start_write_raw(
+priv fn try_start_write_slices_raw(
     raw: i32,
-    res: HttpResponse,
+    hdr_view: [u8],
+    body: [u8],
     max_write_buf: u64,
 ) -> Result<Option<std.bytes.Bytes>, ()> needs { std.sys.Net } {
-    let hdr = encode_headers_bytes(res)
-    let hdr_view = hdr.view_of()
-    let body: [u8] = res.body
     let total = hdr_view.len + body.len
     let fd = std.os.from_raw(raw)
     let out: Result<Option<std.bytes.Bytes>, ()> = try {
@@ -249,6 +296,24 @@ priv fn try_start_write_raw(
     }
     let _ = std.os.into_raw(move fd)
     out
+}
+
+priv fn try_start_write_raw_with_buf(
+    raw: i32,
+    res: HttpResponse,
+    max_write_buf: u64,
+    mut hdr_buf: std.bytes.Bytes,
+) -> Result<Option<std.bytes.Bytes>, ()> needs { std.sys.Net } {
+    hdr_buf.clear()
+    push_wire_headers(mut hdr_buf, res)
+    let hdr_view = hdr_buf.view_of()
+    match res.body_bytes {
+        .Some(bs) => try_start_write_slices_raw(raw, hdr_view, bs.view_of(), max_write_buf)
+        .None => {
+            let body: [u8] = res.body
+            try_start_write_slices_raw(raw, hdr_view, body, max_write_buf)
+        }
+    }
 }
 
 priv struct PollLoopSummary {
@@ -329,7 +394,7 @@ priv fn summarize_poll_loop(list: [ConnState], now: i64, idle_ms: i64, default_w
 priv fn classify_expired_conn(c: ConnState, now: i64, idle_ms: i64) -> i32 {
     match c.phase {
         .Reading => if c.read_deadline_ms > 0i64 && now >= c.read_deadline_ms { 2i32 } else { 0i32 }
-        .Writing => if c.write_deadline_ms > 0i64 && now >= c.write_deadline_ms { 1i32 } else { 0i32 }
+        .Writing => if c.write_deadline_ms > 0i64 && now >= c.write_deadline_ms { 3i32 } else { 0i32 }
         .Idle => if now - c.since_ms >= idle_ms { 1i32 } else { 0i32 }
     }
 }
@@ -337,6 +402,7 @@ priv fn classify_expired_conn(c: ConnState, now: i64, idle_ms: i64) -> i32 {
 priv fn sweep_expired_conns(
     mut p: std.sys.Poller,
     mut conns: Vec<ConnState>,
+    mut stats: ServeStats,
     now: i64,
     idle_ms: i64,
 ) needs { std.sys.Net, std.sys.Poll } {
@@ -347,7 +413,12 @@ priv fn sweep_expired_conns(
         if act == 0i32 { continue }
         if pop_conn_at(mut conns, i) is .Some(c) {
             if act == 2i32 {
+                stats.rejected_408 += 1u64
                 try_send_error_close(mut p, c.raw, c.registered, error_response(408u16, "Request read timed out"))
+            } else if act == 3i32 {
+                stats.timed_out_writes += 1u64
+                stats_sub_pending_write(mut stats, conn_pending_write_bytes(c))
+                close_conn_raw(mut p, c.raw, c.registered)
             } else {
                 close_conn_raw(mut p, c.raw, c.registered)
             }
@@ -358,6 +429,7 @@ priv fn sweep_expired_conns(
 priv fn evict_excess_idle_conns(
     mut p: std.sys.Poller,
     mut conns: Vec<ConnState>,
+    mut stats: ServeStats,
     cap: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
     let idle_count: u64 = 0u64
@@ -367,6 +439,7 @@ priv fn evict_excess_idle_conns(
     while idle_count > cap {
         let .Some(idx) = find_oldest_idle_index(conns.view_of()) else { break }
         if pop_conn_at(mut conns, idx) is .Some(c) {
+            stats.evicted += 1u64
             close_conn_raw(mut p, c.raw, c.registered)
         }
         idle_count -= 1u64
@@ -376,17 +449,19 @@ priv fn evict_excess_idle_conns(
 priv fn sweep_conns(
     mut p: std.sys.Poller,
     mut conns: Vec<ConnState>,
+    mut stats: ServeStats,
     now: i64,
     idle_ms: i64,
     cap: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
     if conns.is_empty() { return }
-    sweep_expired_conns(mut p, mut conns, now, idle_ms)
-    evict_excess_idle_conns(mut p, mut conns, cap)
+    sweep_expired_conns(mut p, mut conns, mut stats, now, idle_ms)
+    evict_excess_idle_conns(mut p, mut conns, mut stats, cap)
 }
 
-priv fn close_all_conns(mut p: std.sys.Poller, conns: [ConnState]) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_all_conns(mut p: std.sys.Poller, mut stats: ServeStats, conns: [ConnState]) needs { std.sys.Net, std.sys.Poll } {
     for item in conns {
+        stats_sub_pending_write(mut stats, conn_pending_write_bytes(item))
         if item.registered {
             try { std.sys.Poll.deregister(mut p, item.raw)? } catch { std.sys.IoError { .. } => () }
         }

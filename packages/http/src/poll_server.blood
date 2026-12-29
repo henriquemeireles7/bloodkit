@@ -1,18 +1,64 @@
 namespace bloodkit.http
 
 // ---------------------------------------------------------------------------
-// Non-Blocking std.sys.Poll Event Loop (Incremental Read + Async Write)
+// Non-Blocking std.sys.Poll Event Loop (Pull-Step Engine + Context + Tick)
 // ---------------------------------------------------------------------------
 
+priv enum PollAction {
+    Dispatch { conn: ConnState, req: HttpRequest }
+    Tick
+    Done
+}
+
+priv struct PollEngine {
+    p: std.sys.Poller
+    cfg: ServerConfig
+    max_requests: u64
+    max_hdr: u64
+    max_body: u64
+    max_read: u64
+    read_budget: i64
+    write_budget: i64
+    write_cap: u64
+    max_conns: u64
+    max_ka: u64
+    idle_ms: i64
+    idle_cap: u64
+    default_wait_ns: u64
+    tick_ms: i64
+    last_sweep_ms: i64
+    last_tick_ms: i64
+    tick_now: i64
+    conns: Vec<ConnState> = []
+    evs: Vec<std.sys.PollEvent> = []
+    hdr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    ev_pos: u64 = 0u64
+    accept_rem: u64 = 0u64
+    active_conn: Option<ConnState> = .None
+    has_buffered_ready: bool = false
+    pending_pump: bool = false
+    pending_sweep: bool = false
+    listener_alive: bool = true
+    stats: ServeStats = ServeStats {}
+}
+
 priv fn reset_conn_after_request(mut c: ConnState, body_end: u64, now: i64, read_budget: i64) {
-    consume_prefix(mut c.buf, body_end)
+    c.buf_off += body_end
+    if c.buf_off >= c.buf.len() {
+        if c.buf.cap() > COMPACT_BUF_THRESHOLD {
+            c.buf = std.bytes.Bytes.new()
+        } else {
+            c.buf.clear()
+        }
+        c.buf_off = 0u64
+    }
     c.have_head = false
     c.hdr_end = 0u64
     c.head = ParsedHead {}
     c.scanned_to = 0u64
     c.has_ready_buffered = false
     c.since_ms = now
-    if c.buf.is_empty() {
+    if conn_unread_len(c) == 0u64 {
         c.phase = .Idle
         c.read_deadline_ms = 0i64
     } else {
@@ -24,7 +70,7 @@ priv fn reset_conn_after_request(mut c: ConnState, body_end: u64, now: i64, read
 priv fn flush_pending_write(
     mut p: std.sys.Poller,
     move c: ConnState,
-    served: u64,
+    mut stats: ServeStats,
     max_requests: u64,
     tick_now: i64,
     read_budget: i64,
@@ -32,9 +78,14 @@ priv fn flush_pending_write(
     let steps: u64 = 0u64
     while steps < MAX_WRITE_STEPS_PER_TICK && c.write_pos < c.write_buf.len() {
         match send_from_raw(c.raw, c.write_buf, c.write_pos) {
-            .Sent { n } => { c.write_pos += n; steps += 1u64 }
+            .Sent { n } => {
+                c.write_pos += n
+                stats_sub_pending_write(mut stats, n)
+                steps += 1u64
+            }
             .WouldBlock => break
             .Failed => {
+                stats_sub_pending_write(mut stats, conn_pending_write_bytes(c))
                 close_conn_raw(mut p, c.raw, c.registered)
                 return (.None, false)
             }
@@ -42,6 +93,7 @@ priv fn flush_pending_write(
     }
     if c.write_pos < c.write_buf.len() {
         if !watch_conn(mut p, mut c, std.sys.Interest.of(.Writable)) {
+            stats_sub_pending_write(mut stats, conn_pending_write_bytes(c))
             close_conn_raw(mut p, c.raw, c.registered)
             return (.None, false)
         }
@@ -51,11 +103,11 @@ priv fn flush_pending_write(
     c.write_pos = 0u64
     c.write_deadline_ms = 0i64
     c.since_ms = tick_now
-    if !c.write_keep_alive || (max_requests > 0u64 && served >= max_requests) {
+    if !c.write_keep_alive || (max_requests > 0u64 && stats.served >= max_requests) {
         close_conn_raw(mut p, c.raw, c.registered)
         return (.None, false)
     }
-    if c.buf.is_empty() {
+    if conn_unread_len(c) == 0u64 {
         c.phase = .Idle
         c.read_deadline_ms = 0i64
     } else {
@@ -67,60 +119,6 @@ priv fn flush_pending_write(
         return (.None, false)
     }
     (.Some(move c), true)
-}
-
-priv fn dispatch_completed_request(
-    mut p: std.sys.Poller,
-    cfg: ServerConfig,
-    move c: ConnState,
-    mut served: u64,
-    max_requests: u64,
-    tick_now: i64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> (Option<ConnState>, bool) needs { std.sys.Net, std.sys.Poll } {
-    let body_end = sat_add_u64(c.hdr_end, c.head.content_length)
-    let body = if c.head.content_length > 0u64 {
-        std.text.from_utf8_lossy(c.buf.view_range(c.hdr_end, body_end))
-    } else {
-        ""
-    }
-    let read_budget = cfg_read_budget_ms(cfg)
-    let taken_head = std.mem.replace(mut c.head, ParsedHead {})
-    let req = head_to_http_request(move taken_head, move body)
-    reset_conn_after_request(mut c, body_end, tick_now, read_budget)
-    let max_ka = if cfg.max_keepalive_requests == 0u64 { 1u64 } else { cfg.max_keepalive_requests }
-    let res = match check_request_security(req, cfg) {
-        .Some(denied) => denied
-        .None => handler(req)
-    }
-    let force_close = max_requests > 0u64 && served + 1u64 >= max_requests
-    let allow_ka = !force_close && req.keep_alive && !res.is_sse && (c.served_on_conn + 1u64 < max_ka) && res.status < 400u16
-    res.keep_alive = allow_ka
-    served += 1u64
-    c.served_on_conn += 1u64
-    let write_cap = cfg_effective_write_cap(cfg)
-    match move try_start_write_raw(c.raw, res, write_cap) {
-        .Err(_) => {
-            close_conn_raw(mut p, c.raw, c.registered)
-            (.None, false)
-        }
-        .Ok(.None) => {
-            if !allow_ka || (max_requests > 0u64 && served >= max_requests) {
-                close_conn_raw(mut p, c.raw, c.registered)
-                return (.None, false)
-            }
-            (.Some(move c), true)
-        }
-        .Ok(.Some(tail)) => {
-            c.phase = .Writing
-            c.has_ready_buffered = false
-            c.write_buf = move tail
-            c.write_pos = 0u64
-            c.write_keep_alive = allow_ka
-            c.write_deadline_ms = tick_now + cfg_write_budget_ms(cfg)
-            flush_pending_write(mut p, move c, served, max_requests, tick_now, read_budget)
-        }
-    }
 }
 
 priv fn ensure_conn_registered_read(
@@ -137,8 +135,10 @@ priv fn ensure_conn_registered_read(
 priv fn handle_read_eof(
     mut p: std.sys.Poller,
     c: ConnState,
+    mut stats: ServeStats,
 ) needs { std.sys.Net, std.sys.Poll } {
-    if c.have_head || !c.buf.is_empty() {
+    if c.have_head || conn_unread_len(c) > 0u64 {
+        stats.rejected_400 += 1u64
         let msg = if c.have_head { "Truncated HTTP request body" } else { "Malformed HTTP request" }
         try_send_error_close(mut p, c.raw, c.registered, error_response(400u16, msg))
     } else {
@@ -149,9 +149,15 @@ priv fn handle_read_eof(
 priv fn try_read_more_bytes(
     mut p: std.sys.Poller,
     mut c: ConnState,
+    mut stats: ServeStats,
     max_read: u64,
 ) -> i32 needs { std.sys.Net, std.sys.Poll } {
+    if c.buf_off > 0u64 {
+        consume_prefix(mut c.buf, c.buf_off)
+        c.buf_off = 0u64
+    }
     if c.buf.len() >= max_read {
+        stats.rejected_413 += 1u64
         try_send_error_close(mut p, c.raw, c.registered, error_response(413u16, "Payload too large"))
         return -1i32
     }
@@ -161,7 +167,7 @@ priv fn try_read_more_bytes(
     match recv_once_raw(c.raw, mut c.buf, want) {
         .Got { .. } => 1i32
         .WouldBlock => 0i32
-        .Eof => { handle_read_eof(mut p, c); -1i32 }
+        .Eof => { handle_read_eof(mut p, c, mut stats); -1i32 }
         .Failed => { close_conn_raw(mut p, c.raw, c.registered); -1i32 }
     }
 }
@@ -173,12 +179,13 @@ priv fn finalize_parked_read(
     tick_now: i64,
     hit_step_limit: bool,
 ) -> Option<ConnState> needs { std.sys.Net, std.sys.Poll } {
-    if c.have_head || !c.buf.is_empty() {
+    let unread = conn_unread_len(c)
+    if c.have_head || unread > 0u64 {
         if c.phase != .Reading {
             c.phase = .Reading
             c.read_deadline_ms = tick_now + read_budget
         }
-        c.has_ready_buffered = hit_step_limit && !c.buf.is_empty()
+        c.has_ready_buffered = hit_step_limit && unread > 0u64
     } else {
         c.phase = .Idle
         c.read_deadline_ms = 0i64
@@ -189,16 +196,32 @@ priv fn finalize_parked_read(
 
 priv fn step_parse_head_if_needed(
     mut p: std.sys.Poller,
+    cfg: ServerConfig,
     mut c: ConnState,
+    mut stats: ServeStats,
     max_hdr: u64,
     max_body: u64,
     max_read: u64,
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
-    if c.have_head || c.buf.is_empty() { return true }
-    match move try_parse_head_incremental(c.buf.view_of(), mut c.scanned_to, max_hdr, max_body) {
-        .Err(err_res) => { try_send_error_close(mut p, c.raw, c.registered, move err_res); false }
+    if c.have_head || conn_unread_len(c) == 0u64 { return true }
+    match move try_parse_head_incremental(c.buf.view_range(c.buf_off, c.buf.len()), mut c.scanned_to, max_hdr, max_body) {
+        .Err(err_res) => {
+            record_reject_status(mut stats, err_res.status)
+            try_send_error_close(mut p, c.raw, c.registered, move err_res)
+            false
+        }
         .Ok(.Some((he, parsed))) => {
+            if !is_safe_request_path(parsed.path) {
+                stats.rejected_400 += 1u64
+                try_send_error_close(mut p, c.raw, c.registered, error_response(400u16, "Unsafe request path"))
+                return false
+            }
+            if check_host_header(parsed.host, cfg) is .Some(denied) {
+                try_send_error_close(mut p, c.raw, c.registered, move denied)
+                return false
+            }
             if sat_add_u64(he, parsed.content_length) > max_read {
+                stats.rejected_413 += 1u64
                 try_send_error_close(mut p, c.raw, c.registered, error_response(413u16, "Payload too large"))
                 return false
             }
@@ -211,248 +234,426 @@ priv fn step_parse_head_if_needed(
     }
 }
 
-priv fn step_conn_read(
-    mut p: std.sys.Poller,
-    cfg: ServerConfig,
+priv fn park_conn_after_write(mut eng: PollEngine, move c: ConnState, steps_left: u64) needs { std.sys.Net, std.sys.Poll } {
+    let has_unread = conn_unread_len(c) > 0u64
+    if has_unread && steps_left > 0u64 && (eng.max_requests == 0u64 || eng.stats.served < eng.max_requests) {
+        c.steps_left = steps_left
+        eng.active_conn = .Some(move c)
+        return
+    }
+    let hit_limit = has_unread && steps_left == 0u64
+    if hit_limit { eng.has_buffered_ready = true }
+    if finalize_parked_read(mut eng.p, move c, eng.read_budget, eng.tick_now, hit_limit) is .Some(kept) {
+        eng.conns.push(move kept)
+    }
+}
+
+priv fn poll_engine_finish_response(
+    mut eng: PollEngine,
     move c: ConnState,
-    mut served: u64,
-    max_requests: u64,
-    tick_now: i64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> Option<ConnState> needs { std.sys.Net, std.sys.Poll } {
-    let max_hdr = cfg_max_hdr(cfg)
-    let max_body = cfg_max_body(cfg)
-    let max_read = cfg_effective_read_cap(cfg)
-    let read_budget = cfg_read_budget_ms(cfg)
+    move res: HttpResponse,
+) needs { std.sys.Net, std.sys.Poll } {
+    let force_close = eng.max_requests > 0u64 && eng.stats.served + 1u64 >= eng.max_requests
+    let allow_ka = !force_close && c.last_req_keep_alive && !res.is_sse && (c.served_on_conn + 1u64 < eng.max_ka) && res.status < 400u16
+    res.keep_alive = allow_ka
+    eng.stats.served += 1u64
+    c.served_on_conn += 1u64
+    let steps_left = c.steps_left
+    match move try_start_write_raw_with_buf(c.raw, res, eng.write_cap, mut eng.hdr_buf) {
+        .Err(_) => close_conn_raw(mut eng.p, c.raw, c.registered)
+        .Ok(.None) => {
+            if !allow_ka || (eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests) {
+                close_conn_raw(mut eng.p, c.raw, c.registered)
+                return
+            }
+            park_conn_after_write(mut eng, move c, steps_left)
+        }
+        .Ok(.Some(tail)) => {
+            let tail_len = tail.len()
+            c.phase = .Writing
+            c.has_ready_buffered = false
+            c.write_buf = move tail
+            c.write_pos = 0u64
+            c.write_keep_alive = allow_ka
+            c.write_deadline_ms = eng.tick_now + eng.write_budget
+            stats_add_pending_write(mut eng.stats, tail_len)
+            let (next_c, finished) = flush_pending_write(mut eng.p, move c, mut eng.stats, eng.max_requests, eng.tick_now, eng.read_budget)
+            let .Some(kept) = move next_c else { return }
+            if finished {
+                park_conn_after_write(mut eng, move kept, steps_left)
+            } else {
+                eng.conns.push(move kept)
+            }
+        }
+    }
+}
+
+priv fn take_ready_request(
+    mut eng: PollEngine,
+    move c: ConnState,
+    steps: u64,
+    budget_steps: u64,
+) -> Option<(ConnState, HttpRequest)> needs { std.sys.Net, std.sys.Poll } {
+    let body_end = sat_add_u64(c.hdr_end, c.head.content_length)
+    let body = if c.head.content_length > 0u64 {
+        std.text.from_utf8_lossy(c.buf.view_range(c.buf_off + c.hdr_end, c.buf_off + body_end))
+    } else {
+        ""
+    }
+    let taken_head = std.mem.replace(mut c.head, ParsedHead {})
+    let req = head_to_http_request(move taken_head, move body)
+    c.last_req_keep_alive = req.keep_alive
+    c.steps_left = if steps + 1u64 < budget_steps { budget_steps - steps - 1u64 } else { 0u64 }
+    reset_conn_after_request(mut c, body_end, eng.tick_now, eng.read_budget)
+    if check_request_csrf(req, eng.cfg) is .Some(denied) {
+        poll_engine_finish_response(mut eng, move c, move denied)
+        return .None
+    }
+    .Some((move c, move req))
+}
+
+priv fn step_conn_for_request(
+    mut eng: PollEngine,
+    move c: ConnState,
+    budget_steps: u64,
+) -> Option<(ConnState, HttpRequest)> needs { std.sys.Net, std.sys.Poll } {
     c.has_ready_buffered = false
     let steps: u64 = 0u64
     let hit_step_limit = false
     loop {
-        if !step_parse_head_if_needed(mut p, mut c, max_hdr, max_body, max_read) { return .None }
-        if c.have_head && c.buf.len() >= sat_add_u64(c.hdr_end, c.head.content_length) {
-            let (next_c, can_continue) = dispatch_completed_request(mut p, cfg, move c, mut served, max_requests, tick_now, handler)
-            let .Some(kept) = move next_c else { return .None }
-            c = move kept
-            if !can_continue { return .Some(move c) }
-            steps += 1u64
-            if !c.buf.is_empty() && steps < MAX_READ_STEPS_PER_TICK { continue }
+        if !step_parse_head_if_needed(mut eng.p, eng.cfg, mut c, mut eng.stats, eng.max_hdr, eng.max_body, eng.max_read) {
+            return .None
         }
-        if steps >= MAX_READ_STEPS_PER_TICK {
-            hit_step_limit = !c.buf.is_empty() && (!c.have_head || c.buf.len() >= sat_add_u64(c.hdr_end, c.head.content_length))
+        if c.have_head && conn_unread_len(c) >= sat_add_u64(c.hdr_end, c.head.content_length) {
+            return take_ready_request(mut eng, move c, steps, budget_steps)
+        }
+        if steps >= budget_steps {
+            let unread = conn_unread_len(c)
+            hit_step_limit = unread > 0u64 && (!c.have_head || unread >= sat_add_u64(c.hdr_end, c.head.content_length))
             break
         }
-        let rc = try_read_more_bytes(mut p, mut c, max_read)
+        let rc = try_read_more_bytes(mut eng.p, mut c, mut eng.stats, eng.max_read)
         if rc < 0i32 { return .None }
         if rc == 0i32 { break }
         steps += 1u64
     }
-    finalize_parked_read(mut p, move c, read_budget, tick_now, hit_step_limit)
+    if hit_step_limit { eng.has_buffered_ready = true }
+    if finalize_parked_read(mut eng.p, move c, eng.read_budget, eng.tick_now, hit_step_limit) is .Some(kept) {
+        eng.conns.push(move kept)
+    }
+    .None
 }
 
 priv fn admit_conn_slot(
     mut p: std.sys.Poller,
     mut conns: Vec<ConnState>,
+    mut stats: ServeStats,
     max_conns: u64,
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
     if conns.len() < max_conns { return true }
     let .Some(evict_idx) = find_oldest_idle_index(conns.view_of()) else { return false }
     if pop_conn_at(mut conns, evict_idx) is .Some(old) {
+        stats.evicted += 1u64
         close_conn_raw(mut p, old.raw, old.registered)
     }
     true
 }
 
-priv fn handle_listen_event(
-    mut p: std.sys.Poller,
-    mut conns: Vec<ConnState>,
+priv fn step_accept_batch(
+    mut eng: PollEngine,
     listener: std.os.Fd,
-    cfg: ServerConfig,
-    mut served: u64,
-    max_requests: u64,
-    tick_now: i64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> (bool, u64) needs { std.sys.Net, std.sys.Poll } {
-    let max_conns = cfg_max_conns(cfg)
-    let accepted: u64 = 0u64
-    while accepted < ACCEPT_BATCH_LIMIT {
-        if max_requests > 0u64 && served >= max_requests { break }
+) -> Option<(ConnState, HttpRequest)> needs { std.sys.Net, std.sys.Poll } {
+    while eng.accept_rem > 0u64 {
+        if eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests {
+            eng.accept_rem = 0u64
+            return .None
+        }
         let got: Result<std.os.Fd, std.sys.IoError> = try {
             .Ok(std.sys.Net.accept_nonblocking(listener)?)
         } catch { e => .Err(e) }
         match move got {
             .Err(err) => {
-                if err.kind is .Invalid { return (false, served) }
+                if err.kind is .Invalid {
+                    eng.listener_alive = false
+                    eng.accept_rem = 0u64
+                    return .None
+                }
                 if err.kind is .Other(code) && code == std.os.EINTR { continue }
-                break
+                eng.accept_rem = 0u64
+                return .None
             }
             .Ok(conn) => {
-                accepted += 1u64
+                eng.accept_rem -= 1u64
                 let _nb = try std.sys.Net.set_nonblocking(conn, true)
                 let raw = std.os.into_raw(move conn)
-                if !admit_conn_slot(mut p, mut conns, max_conns) {
-                    try_send_error_close(mut p, raw, false, error_response(503u16, "Server at connection capacity"))
+                if !admit_conn_slot(mut eng.p, mut eng.conns, mut eng.stats, eng.max_conns) {
+                    try_send_error_close(mut eng.p, raw, false, error_response(503u16, "Server at connection capacity"))
                     continue
                 }
-                let st = ConnState { raw: raw, since_ms: tick_now }
-                if step_conn_read(mut p, cfg, move st, mut served, max_requests, tick_now, handler) is .Some(kept) {
-                    conns.push(move kept)
+                let st = ConnState { raw: raw, since_ms: eng.tick_now }
+                if step_conn_for_request(mut eng, move st, MAX_READ_STEPS_PER_TICK) is .Some(ready) {
+                    return .Some(move ready)
                 }
             }
         }
     }
-    (true, served)
+    .None
 }
 
-priv fn handle_client_event(
-    mut p: std.sys.Poller,
-    mut conns: Vec<ConnState>,
-    cfg: ServerConfig,
+priv fn step_client_event(
+    mut eng: PollEngine,
     ev: std.sys.PollEvent,
-    mut served: u64,
-    max_requests: u64,
-    tick_now: i64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> u64 needs { std.sys.Net, std.sys.Poll } {
+) -> Option<(ConnState, HttpRequest)> needs { std.sys.Net, std.sys.Poll } {
     let raw = (ev.token.raw - 1u64).to_i32()
-    let .Some(idx) = conn_index(conns.view_of(), raw) else { return served }
-    let .Some(c) = pop_conn_at(mut conns, idx) else { return served }
+    let .Some(idx) = conn_index(eng.conns.view_of(), raw) else { return .None }
+    let .Some(c) = pop_conn_at(mut eng.conns, idx) else { return .None }
     if ev.error && !ev.readable && !ev.writable {
-        close_conn_raw(mut p, c.raw, c.registered)
-        return served
+        stats_sub_pending_write(mut eng.stats, conn_pending_write_bytes(c))
+        close_conn_raw(mut eng.p, c.raw, c.registered)
+        return .None
     }
     if ev.hangup && !ev.readable && !ev.writable {
         if c.phase == .Writing {
-            close_conn_raw(mut p, c.raw, c.registered)
+            stats_sub_pending_write(mut eng.stats, conn_pending_write_bytes(c))
+            close_conn_raw(mut eng.p, c.raw, c.registered)
         } else {
-            handle_read_eof(mut p, c)
+            handle_read_eof(mut eng.p, c, mut eng.stats)
         }
-        return served
+        return .None
     }
     if c.phase == .Writing {
-        let (next_c, finished) = flush_pending_write(mut p, move c, served, max_requests, tick_now, cfg_read_budget_ms(cfg))
-        let .Some(kept) = move next_c else { return served }
-        if finished && !kept.buf.is_empty() && (max_requests == 0u64 || served < max_requests) {
-            if step_conn_read(mut p, cfg, move kept, mut served, max_requests, tick_now, handler) is .Some(after) {
-                conns.push(move after)
-            }
-        } else {
-            conns.push(move kept)
+        let (next_c, finished) = flush_pending_write(mut eng.p, move c, mut eng.stats, eng.max_requests, eng.tick_now, eng.read_budget)
+        let .Some(kept) = move next_c else { return .None }
+        if finished && conn_unread_len(kept) > 0u64 && (eng.max_requests == 0u64 || eng.stats.served < eng.max_requests) {
+            return step_conn_for_request(mut eng, move kept, MAX_READ_STEPS_PER_TICK)
         }
-        return served
+        eng.conns.push(move kept)
+        return .None
     }
-    if max_requests > 0u64 && served >= max_requests {
-        close_conn_raw(mut p, c.raw, c.registered)
-        return served
+    if eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests {
+        close_conn_raw(mut eng.p, c.raw, c.registered)
+        return .None
     }
-    if step_conn_read(mut p, cfg, move c, mut served, max_requests, tick_now, handler) is .Some(kept) {
-        conns.push(move kept)
-    }
-    served
+    step_conn_for_request(mut eng, move c, MAX_READ_STEPS_PER_TICK)
 }
 
-priv fn dispatch_poll_events(
-    mut p: std.sys.Poller,
-    mut conns: Vec<ConnState>,
-    listener: std.os.Fd,
-    cfg: ServerConfig,
-    evs: [std.sys.PollEvent],
-    mut served: u64,
-    max_requests: u64,
-    tick_now: i64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> (bool, u64) needs { std.sys.Net, std.sys.Poll } {
-    for ev in evs {
-        if ev.token.raw == LISTEN_TOKEN {
-            if max_requests > 0u64 && served >= max_requests { continue }
-            let (alive, next) = handle_listen_event(mut p, mut conns, listener, cfg, mut served, max_requests, tick_now, handler)
-            served = next
-            if !alive { return (false, served) }
-        } else {
-            served = handle_client_event(mut p, mut conns, cfg, ev, mut served, max_requests, tick_now, handler)
-        }
+priv fn step_pump_buffered(mut eng: PollEngine) -> Option<(ConnState, HttpRequest)> needs { std.sys.Net, std.sys.Poll } {
+    if !eng.has_buffered_ready {
+        eng.pending_pump = false
+        return .None
     }
-    (true, served)
-}
-
-priv fn pump_buffered_conns(
-    mut p: std.sys.Poller,
-    mut conns: Vec<ConnState>,
-    cfg: ServerConfig,
-    mut served: u64,
-    max_requests: u64,
-    tick_now: i64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> u64 needs { std.sys.Net, std.sys.Poll } {
-    let i = conns.len()
+    let i = eng.conns.len()
     while i > 0u64 {
         i -= 1u64
-        if max_requests > 0u64 && served >= max_requests { break }
-        if !conns[i].has_ready_buffered || conns[i].phase == .Writing { continue }
-        if pop_conn_at(mut conns, i) is .Some(c) {
-            if step_conn_read(mut p, cfg, move c, mut served, max_requests, tick_now, handler) is .Some(kept) {
-                conns.push(move kept)
+        if eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests { break }
+        if !eng.conns[i].has_ready_buffered || eng.conns[i].phase == .Writing { continue }
+        if pop_conn_at(mut eng.conns, i) is .Some(c) {
+            if step_conn_for_request(mut eng, move c, MAX_READ_STEPS_PER_TICK) is .Some(ready) {
+                return .Some(move ready)
             }
         }
     }
-    served
+    eng.has_buffered_ready = false
+    eng.pending_pump = false
+    .None
 }
 
-priv fn maybe_sweep_conns(
-    mut p: std.sys.Poller,
-    mut conns: Vec<ConnState>,
-    tick_now: i64,
-    mut last_sweep_ms: i64,
-    idle_ms: i64,
-    cap: u64,
-    has_active: bool,
-) needs { std.sys.Net, std.sys.Poll } {
-    if conns.is_empty() { return }
-    if has_active || conns.len() > cap || tick_now - last_sweep_ms >= 250i64 {
-        last_sweep_ms = tick_now
-        sweep_conns(mut p, mut conns, tick_now, idle_ms, cap)
+priv fn maybe_sweep_and_summarize(mut eng: PollEngine, now: i64) -> PollLoopSummary needs { std.sys.Net, std.sys.Poll } {
+    if eng.conns.is_empty() {
+        return PollLoopSummary { wait_ns: eng.default_wait_ns }
     }
+    let sum = summarize_poll_loop(eng.conns.view_of(), now, eng.idle_ms, eng.default_wait_ns)
+    if sum.has_active || sum.has_ready_buf || eng.conns.len() > eng.idle_cap || now - eng.last_sweep_ms >= 250i64 {
+        eng.last_sweep_ms = now
+        let before = eng.conns.len()
+        sweep_conns(mut eng.p, mut eng.conns, mut eng.stats, now, eng.idle_ms, eng.idle_cap)
+        if eng.conns.len() != before {
+            return summarize_poll_loop(eng.conns.view_of(), now, eng.idle_ms, eng.default_wait_ns)
+        }
+    }
+    sum
 }
 
-priv fn serve_poll_loop_inner(
+@inline
+priv fn clamp_wait_for_tick(wait_ns: u64, now: i64, last_tick_ms: i64, tick_ms: i64) -> u64 {
+    if tick_ms <= 0i64 { return wait_ns }
+    let elapsed = now - last_tick_ms
+    let rem_ms = if elapsed >= tick_ms { 0i64 } else { tick_ms - elapsed }
+    std.num.min(wait_ns, rem_ms.to_u64() * 1_000_000u64)
+}
+
+priv fn poll_engine_open(
     listener: std.os.Fd,
     cfg: ServerConfig,
     max_requests: u64,
-    handler: (HttpRequest) -> HttpResponse,
-) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return 0u64 }
-    defer { try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () } }
+    tick_ms: i64,
+) -> Option<PollEngine> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let p = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return .None }
     let _nb_on = try std.sys.Net.set_nonblocking(listener, true)
-    defer { let _nb_off = try std.sys.Net.set_nonblocking(listener, false) }
     let lraw = listener.borrow().raw_fd()
     let armed = try {
         std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable))?
         true
     } catch { std.sys.IoError { .. } => false }
-    if !armed { return 0u64 }
-    let conns = Vec.new<ConnState>()
-    let evs = Vec.with_capacity<std.sys.PollEvent>(64u64)
-    let served: u64 = 0u64
-    let idle_ms = cfg_idle_timeout_ms(cfg)
-    let cap = cfg_idle_conn_cap(cfg)
-    let default_wait_ns = std.num.max(1i64, std.num.min(idle_ms, 1000i64)).to_u64() * 1_000_000u64
-    let last_sweep_ms = now_ms()
-    loop {
-        let sum = summarize_poll_loop(conns.view_of(), now_ms(), idle_ms, default_wait_ns)
-        if max_requests > 0u64 && served >= max_requests && !sum.has_writing { break }
-        evs.clear()
-        let n_evs = try { std.sys.Poll.wait(mut p, mut evs, .Some(sum.wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
-        let tick_now = now_ms()
-        if n_evs > 0u64 {
-            let (alive, next_served) = dispatch_poll_events(mut p, mut conns, listener, cfg, evs.view_of(), mut served, max_requests, tick_now, handler)
-            served = next_served
-            if !alive { break }
-        }
-        let post = summarize_poll_loop(conns.view_of(), tick_now, idle_ms, default_wait_ns)
-        if post.has_ready_buf && (max_requests == 0u64 || served < max_requests) {
-            served = pump_buffered_conns(mut p, mut conns, cfg, mut served, max_requests, tick_now, handler)
-        }
-        maybe_sweep_conns(mut p, mut conns, tick_now, mut last_sweep_ms, idle_ms, cap, post.has_active || post.has_ready_buf)
+    if !armed {
+        let _nb_off = try std.sys.Net.set_nonblocking(listener, false)
+        try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () }
+        return .None
     }
-    close_all_conns(mut p, conns.view_of())
-    served
+    let idle_ms = cfg_idle_timeout_ms(cfg)
+    let start_ms = mono_ms()
+    .Some(PollEngine {
+        p: move p,
+        cfg: cfg.clone(),
+        max_requests: max_requests,
+        max_hdr: cfg_max_hdr(cfg),
+        max_body: cfg_max_body(cfg),
+        max_read: cfg_effective_read_cap(cfg),
+        read_budget: cfg_read_budget_ms(cfg),
+        write_budget: cfg_write_budget_ms(cfg),
+        write_cap: cfg_effective_write_cap(cfg),
+        max_conns: cfg_max_conns(cfg),
+        max_ka: if cfg.max_keepalive_requests == 0u64 { 1u64 } else { cfg.max_keepalive_requests },
+        idle_ms: idle_ms,
+        idle_cap: cfg_idle_conn_cap(cfg),
+        default_wait_ns: std.num.max(1i64, std.num.min(idle_ms, 1000i64)).to_u64() * 1_000_000u64,
+        tick_ms: tick_ms,
+        last_sweep_ms: start_ms,
+        last_tick_ms: start_ms,
+        tick_now: start_ms,
+        evs: Vec.with_capacity<std.sys.PollEvent>(64u64),
+        hdr_buf: std.bytes.Bytes.with_capacity(512u64),
+    })
+}
+
+priv fn poll_engine_finish(move eng: PollEngine, listener: std.os.Fd) -> ServeStats needs { std.sys.Net, std.sys.Poll } {
+    if std.mem.replace(mut eng.active_conn, .None) is .Some(c) {
+        stats_sub_pending_write(mut eng.stats, conn_pending_write_bytes(c))
+        close_conn_raw(mut eng.p, c.raw, c.registered)
+    }
+    close_all_conns(mut eng.p, mut eng.stats, eng.conns.view_of())
+    let _nb_off = try std.sys.Net.set_nonblocking(listener, false)
+    try { std.sys.Poll.close(mut eng.p)? } catch { std.sys.IoError { .. } => () }
+    eng.stats
+}
+
+priv fn poll_engine_drain_events(mut eng: PollEngine, listener: std.os.Fd) -> Option<(ConnState, HttpRequest)> needs { std.sys.Net, std.sys.Poll } {
+    if eng.accept_rem > 0u64 {
+        if step_accept_batch(mut eng, listener) is .Some(ready) { return .Some(move ready) }
+        if !eng.listener_alive { return .None }
+    }
+    while eng.ev_pos < eng.evs.len() {
+        let ev = eng.evs[eng.ev_pos]
+        eng.ev_pos += 1u64
+        if ev.token.raw == LISTEN_TOKEN {
+            if eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests { continue }
+            eng.accept_rem = ACCEPT_BATCH_LIMIT
+            if step_accept_batch(mut eng, listener) is .Some(ready) { return .Some(move ready) }
+            if !eng.listener_alive { return .None }
+        } else if step_client_event(mut eng, ev) is .Some(ready) {
+            return .Some(move ready)
+        }
+    }
+    .None
+}
+
+priv fn step_active_conn(mut eng: PollEngine) -> Option<(ConnState, HttpRequest)> needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = std.mem.replace(mut eng.active_conn, .None) else { return .None }
+    if eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests {
+        close_conn_raw(mut eng.p, c.raw, c.registered)
+        return .None
+    }
+    let budget = c.steps_left
+    step_conn_for_request(mut eng, move c, budget)
+}
+
+priv fn maybe_fire_idle_tick(mut eng: PollEngine) -> bool needs { std.sys.Clock } {
+    if eng.tick_ms <= 0i64 { return false }
+    let after_ms = mono_ms()
+    if after_ms - eng.last_tick_ms < eng.tick_ms { return false }
+    eng.last_tick_ms = after_ms
+    true
+}
+
+priv fn poll_engine_wait_cycle(mut eng: PollEngine) -> Option<PollAction> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let now = if eng.pending_sweep { eng.tick_now } else { mono_ms() }
+    let sum = if eng.pending_sweep {
+        eng.pending_sweep = false
+        let s = maybe_sweep_and_summarize(mut eng, now)
+        if maybe_fire_idle_tick(mut eng) { return .Some(.Tick) }
+        s
+    } else {
+        summarize_poll_loop(eng.conns.view_of(), now, eng.idle_ms, eng.default_wait_ns)
+    }
+    if eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests && !sum.has_writing {
+        return .Some(.Done)
+    }
+    let wait_ns = clamp_wait_for_tick(sum.wait_ns, now, eng.last_tick_ms, eng.tick_ms)
+    eng.evs.clear()
+    eng.ev_pos = 0u64
+    let _n = try { std.sys.Poll.wait(mut eng.p, mut eng.evs, .Some(wait_ns))? } catch { std.sys.IoError { .. } => 0u64 }
+    eng.tick_now = mono_ms()
+    eng.pending_pump = true
+    eng.pending_sweep = true
+    .None
+}
+
+priv fn poll_engine_step(mut eng: PollEngine, listener: std.os.Fd) -> PollAction needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    loop {
+        if step_active_conn(mut eng) is .Some((conn, req)) {
+            return .Dispatch { conn: move conn, req: move req }
+        }
+        if poll_engine_drain_events(mut eng, listener) is .Some((conn, req)) {
+            return .Dispatch { conn: move conn, req: move req }
+        }
+        if !eng.listener_alive { return .Done }
+        if eng.pending_pump {
+            if step_pump_buffered(mut eng) is .Some((conn, req)) {
+                return .Dispatch { conn: move conn, req: move req }
+            }
+        }
+        if poll_engine_wait_cycle(mut eng) is .Some(act) { return move act }
+    }
+}
+
+/// Non-blocking std.sys.Poll server loop with mutable context, periodic idle tick hook,
+/// binary `HttpResponse.body_bytes` support, head-only Host rejection, and full `ServeStats`.
+/// Pass `max_requests == 0` to run until the listener closes, or `> 0` for bounded serving.
+@inline
+pub fn serve_poll_loop_ctx_bounded<C>(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    max_requests: u64,
+    mut ctx: C,
+    handler: |mut C, move HttpRequest| -> HttpResponse from { handler },
+    tick: |mut C| -> () from { tick },
+    tick_ms: i64,
+) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(eng) = move poll_engine_open(listener, cfg, max_requests, tick_ms) else {
+        return ServeStats {}
+    }
+    loop {
+        match move poll_engine_step(mut eng, listener) {
+            .Dispatch { conn, req } => {
+                let res = handler(mut ctx, move req)
+                poll_engine_finish_response(mut eng, move conn, move res)
+            }
+            .Tick => tick(mut ctx)
+            .Done => break
+        }
+    }
+    poll_engine_finish(move eng, listener)
+}
+
+/// Unbounded variant of `serve_poll_loop_ctx_bounded` (`max_requests == 0`, runs until listener closes).
+@inline
+pub fn serve_poll_loop_ctx<C>(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    mut ctx: C,
+    handler: |mut C, move HttpRequest| -> HttpResponse from { handler },
+    tick: |mut C| -> () from { tick },
+    tick_ms: i64,
+) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    serve_poll_loop_ctx_bounded(listener, cfg, 0u64, mut ctx, handler, tick, tick_ms)
 }

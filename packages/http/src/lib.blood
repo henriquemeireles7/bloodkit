@@ -45,17 +45,60 @@ pub struct HttpRequest {
     pub body: str = ""
 }
 
-@derive(Eq, Show)
 pub struct HttpResponse {
     pub status: u16 = 200u16
     pub status_text: str = "OK"
     pub content_type: str = "application/json; charset=utf-8"
     pub body: str = ""
+    pub body_bytes: Option<std.bytes.Bytes> = .None
     pub cache_control: str = "no-cache"
     pub extra_headers: Vec<HttpHeader> = []
     pub keep_alive: bool = false
     pub is_sse: bool = false
     pub use_sandbox_csp: bool = false
+}
+
+impl std.Show for HttpResponse {
+    fn show(x: HttpResponse, mut s: str) {
+        let blen = match x.body_bytes {
+            .None => "None"
+            .Some(b) => "Some(<${b.len()} bytes>)"
+        }
+        s.push("HttpResponse { status: ${x.status}, status_text: ${x.status_text}, content_type: ${x.content_type}, body_len: ${x.body.len()}, body_bytes: ${blen}, keep_alive: ${x.keep_alive}, is_sse: ${x.is_sse} }")
+    }
+}
+
+impl std.Eq for HttpResponse {
+    fn eq(a: HttpResponse, b: HttpResponse) -> bool {
+        let bytes_eq = match (a.body_bytes, b.body_bytes) {
+            (.None, .None) => true
+            (.Some(ab), .Some(bb)) => std.bytes.eq(ab.view_of(), bb.view_of())
+            _ => false
+        }
+        a.status == b.status
+            && a.status_text == b.status_text
+            && a.content_type == b.content_type
+            && a.body == b.body
+            && bytes_eq
+            && a.cache_control == b.cache_control
+            && a.extra_headers == b.extra_headers
+            && a.keep_alive == b.keep_alive
+            && a.is_sse == b.is_sse
+            && a.use_sandbox_csp == b.use_sandbox_csp
+    }
+}
+
+@derive(Eq, Show)
+pub struct ServeStats {
+    pub served: u64 = 0u64
+    pub rejected_400: u64 = 0u64
+    pub rejected_408: u64 = 0u64
+    pub rejected_413: u64 = 0u64
+    pub rejected_431: u64 = 0u64
+    pub evicted: u64 = 0u64
+    pub timed_out_writes: u64 = 0u64
+    pub peak_pending_write_bytes: u64 = 0u64
+    pub final_pending_write_bytes: u64 = 0u64
 }
 
 @derive(Eq, Show)
@@ -263,6 +306,16 @@ pub fn sandbox_html_response(status: u16, body_html: str) -> HttpResponse {
     }
 }
 
+pub fn bytes_response(status: u16, content_type: str, body: std.bytes.Bytes) -> HttpResponse {
+    HttpResponse {
+        status: status,
+        status_text: status_reason(status),
+        content_type: content_type.clone(),
+        body: "",
+        body_bytes: .Some(body.clone()),
+    }
+}
+
 pub fn error_response(status: u16, message: str) -> HttpResponse {
     let w = std.json.Writer.with_capacity(message.len() + 64u64)
     w.begin_object()
@@ -361,7 +414,45 @@ priv fn push_extra_headers(mut out: std.bytes.Bytes, headers: [HttpHeader]) {
     }
 }
 
+@inline
+priv fn response_body_len(res: HttpResponse) -> u64 {
+    match res.body_bytes {
+        .Some(bs) => bs.len()
+        .None => res.body.len()
+    }
+}
+
+priv const FAST_HDR_200_JSON_PREFIX: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+priv const FAST_HDR_200_BIN_PREFIX: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
+priv const FAST_HDR_200_TEXT_PREFIX: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+priv const FAST_HDR_TAIL_KA: str = "\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: keep-alive\r\n\r\n"
+priv const FAST_HDR_TAIL_CLOSE: str = "\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
+
+@inline
+priv fn try_push_fast_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) -> bool {
+    if res.status != 200u16 || res.is_sse || res.use_sandbox_csp || !res.extra_headers.is_empty() {
+        return false
+    }
+    if res.status_text != "OK" || res.cache_control != "no-cache" {
+        return false
+    }
+    let prefix = if res.content_type == "application/json; charset=utf-8" {
+        FAST_HDR_200_JSON_PREFIX
+    } else if res.content_type == "application/octet-stream" {
+        FAST_HDR_200_BIN_PREFIX
+    } else if res.content_type == "text/plain; charset=utf-8" {
+        FAST_HDR_200_TEXT_PREFIX
+    } else {
+        return false
+    }
+    out.push_str(prefix)
+    out.push_u64(response_body_len(res))
+    out.push_str(if res.keep_alive { FAST_HDR_TAIL_KA } else { FAST_HDR_TAIL_CLOSE })
+    true
+}
+
 priv fn push_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) {
+    if try_push_fast_wire_headers(mut out, res) { return }
     out.push_str("HTTP/1.1 ")
     out.push_u64(res.status.to_u64())
     out.push_byte(' ')
@@ -378,7 +469,7 @@ priv fn push_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) {
     }
     if !res.is_sse {
         out.push_str("\r\nContent-Length: ")
-        out.push_u64(res.body.len())
+        out.push_u64(response_body_len(res))
     }
     out.push_str("\r\nCache-Control: ")
     if !res.cache_control.is_empty() && is_valid_header_value(res.cache_control) {
@@ -409,11 +500,18 @@ pub fn encode_headers(res: HttpResponse) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-pub fn encode_response(res: HttpResponse) -> str {
-    let out = std.bytes.Bytes.with_capacity(res.body.len() + 420u64)
+pub fn encode_response_bytes(res: HttpResponse) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(response_body_len(res) + 420u64)
     push_wire_headers(mut out, res)
-    out.push_str(res.body)
-    std.bytes.Bytes.into_str_lossy(move out)
+    match res.body_bytes {
+        .Some(bs) => out.push_bytes(bs.view_of())
+        .None => out.push_str(res.body)
+    }
+    out
+}
+
+pub fn encode_response(res: HttpResponse) -> str {
+    std.bytes.Bytes.into_str_lossy(encode_response_bytes(res))
 }
 
 pub fn get_header(req: HttpRequest, name: str) -> str {
@@ -452,9 +550,9 @@ priv fn range_has_pct_or_plus_bytes(bs: [u8], start: u64, end: u64) -> bool {
     false
 }
 
-priv fn url_decode_range(s: str, bs: [u8], start: u64, end: u64) -> str {
+priv fn url_decode_bytes_range(bs: [u8], start: u64, end: u64) -> str {
     if !range_has_pct_or_plus_bytes(bs, start, end) {
-        return s[start..end].clone()
+        return std.text.from_utf8_lossy(bs[start..end])
     }
     let out = std.bytes.Bytes.with_capacity(end - start)
     let i = start
@@ -479,6 +577,13 @@ priv fn url_decode_range(s: str, bs: [u8], start: u64, end: u64) -> str {
         }
     }
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn url_decode_range(s: str, bs: [u8], start: u64, end: u64) -> str {
+    if !range_has_pct_or_plus_bytes(bs, start, end) {
+        return s[start..end].clone()
+    }
+    url_decode_bytes_range(bs, start, end)
 }
 
 pub fn url_decode(s: str) -> str {

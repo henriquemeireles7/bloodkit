@@ -112,8 +112,7 @@ priv fn try_parse_buffered_head(
 ) -> Result<Option<(u64, ParsedHead)>, HttpResponse> {
     if find_crlf_crlf_fast(buf) is .Some(pos) {
         if pos > max_hdr { return .Err(error_response(431u16, "Request headers too large")) }
-        let hdr_str = std.text.from_utf8_lossy(buf[0u64..pos])
-        let head = parse_head_block(hdr_str, hdr_str.len(), max_body)
+        let head = parse_head_block_bytes(buf, pos, max_body)
         if head.err is .Some(pe) { return .Err(parse_error_to_response(pe)) }
         return .Ok(.Some((pos + 4u64, move head)))
     }
@@ -182,10 +181,11 @@ priv fn read_one_request_framed(
     finish_framed_request(buf.view_of(), have_head, hdr_end, move head)
 }
 
-pub fn write_response_to_fd(fd: std.os.Fd, res: HttpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
-    let hdr = encode_headers_bytes(res)
-    let hdr_view = hdr.view_of()
-    let body: [u8] = res.body
+priv fn write_response_slices_to_fd(
+    fd: std.os.Fd,
+    hdr_view: [u8],
+    body: [u8],
+) needs { std.sys.Net } fails { std.sys.IoError } {
     let total = hdr_view.len + body.len
     let wrote = std.sys.Net.send_vectored2(fd, hdr_view, body)?
     if wrote >= total { return }
@@ -204,6 +204,18 @@ pub fn write_response_to_fd(fd: std.os.Fd, res: HttpResponse) needs { std.sys.Ne
                 }
                 fail std.sys.IoError { kind: e.kind, path: e.path.clone() }
             }
+        }
+    }
+}
+
+pub fn write_response_to_fd(fd: std.os.Fd, res: HttpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr = encode_headers_bytes(res)
+    let hdr_view = hdr.view_of()
+    match res.body_bytes {
+        .Some(bs) => write_response_slices_to_fd(fd, hdr_view, bs.view_of())?
+        .None => {
+            let body: [u8] = res.body
+            write_response_slices_to_fd(fd, hdr_view, body)?
         }
     }
 }
@@ -258,6 +270,30 @@ pub fn serve_once(
     }
 }
 
+/// Non-blocking std.sys.Poll TCP server loop with full ServeStats telemetry.
+/// Pass `max_requests == 0` to run indefinitely, or `> 0` for bounded serving/testing.
+pub fn serve_loop_with_stats(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    max_requests: u64,
+    handler: (HttpRequest) -> HttpResponse,
+) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(eng) = move poll_engine_open(listener, cfg, max_requests, 0i64) else {
+        return ServeStats {}
+    }
+    loop {
+        match move poll_engine_step(mut eng, listener) {
+            .Dispatch { conn, req } => {
+                let res = handler(req)
+                poll_engine_finish_response(mut eng, move conn, move res)
+            }
+            .Tick => ()
+            .Done => break
+        }
+    }
+    poll_engine_finish(move eng, listener)
+}
+
 /// Non-blocking std.sys.Poll TCP server loop with HTTP/1.1 Keep-Alive connection reuse.
 /// Pass `max_requests == 0` to run indefinitely, or `> 0` for bounded serving/testing.
 pub fn serve_loop(
@@ -266,5 +302,5 @@ pub fn serve_loop(
     max_requests: u64,
     handler: (HttpRequest) -> HttpResponse,
 ) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    serve_poll_loop_inner(listener, cfg, max_requests, handler)
+    serve_loop_with_stats(listener, cfg, max_requests, handler).served
 }

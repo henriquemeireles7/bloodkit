@@ -1,0 +1,406 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Tests for ServeStats (cl-57eb) & Stateful Poll Server + Bytes Body (cl-0c44)
+// ---------------------------------------------------------------------------
+
+priv struct PollTestCtx {
+    req_count: u64 = 0u64
+    tick_count: u64 = 0u64
+    last_tick_ns: u64 = 0u64
+    fs_checked: bool = false
+    paths: Vec<str> = []
+}
+
+priv fn recv_all_bytes(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    loop {
+        let got: Result<u64, std.sys.IoError> = try { .Ok(std.sys.Net.recv_upto(fd, mut buf, 16_384u64)?) } catch { e => .Err(e) }
+        match got {
+            .Ok(0u64) => break
+            .Ok(_) => ()
+            .Err(_) => break
+        }
+    }
+    buf
+}
+
+test "cl-57eb: serve_loop_with_stats tracks served, 400/408/413/431, evicted, timed_out_writes and pending write bytes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig {
+            bind_host: "127.0.0.1",
+            port: port,
+            max_connections: 3u64,
+            idle_conn_cap: 2u64,
+            max_header_bytes: 256u64,
+            max_body_bytes: 128u64,
+            read_timeout_ms: 120i64,
+            write_timeout_ms: 180i64,
+            idle_timeout_ms: 5_000i64,
+            max_write_buf_bytes: 16_777_216u64,
+        }
+        let addr = loopback_addr(port)
+        scope {
+            // 1 slow /huge + 2 normal /ok = 3 served requests
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    serve_loop_with_stats(listener, cfg, 3u64, poll_test_handler)
+                }
+            }
+
+            // 1) Trigger 400 (Transfer-Encoding smuggling)
+            let c400 = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c400)
+            must_send_str(c400, "POST /smug HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            must_shutdown_write(c400)
+            assert recv_all_str(c400).starts_with("HTTP/1.1 400 Bad Request\r\n")
+
+            // 2) Trigger 413 (Content-Length > max_body_bytes)
+            let c413 = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c413)
+            must_send_str(c413, "POST /big HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 500\r\n\r\n")
+            must_shutdown_write(c413)
+            assert recv_all_str(c413).starts_with("HTTP/1.1 413 Payload Too Large\r\n")
+
+            // 3) Trigger 431 (Headers > max_header_bytes)
+            let c431 = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c431)
+            let big_hdr = repeat_byte_str('H', 300u64)
+            must_send_str(c431, "GET /hdr HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nX-Big: ${big_hdr}\r\n\r\n")
+            must_shutdown_write(c431)
+            assert recv_all_str(c431).starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n")
+
+            // 4) Trigger 408 (partial header read timeout)
+            let c408 = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c408)
+            must_send_str(c408, "G")
+            assert recv_all_str(c408).starts_with("HTTP/1.1 408 Request Timeout\r\n")
+
+            // 5) Trigger idle eviction (3 idle conns exceed idle_conn_cap=2 / max_connections=3)
+            {
+                let i1 = must_connect(addr)
+                defer std.sys.Net.close_quiet(move i1)
+                std.time.sleep(std.time.millis(15i64))
+                let i2 = must_connect(addr)
+                defer std.sys.Net.close_quiet(move i2)
+                std.time.sleep(std.time.millis(15i64))
+                let i3 = must_connect(addr)
+                defer std.sys.Net.close_quiet(move i3)
+                std.time.sleep(std.time.millis(15i64))
+                let ok1 = must_connect(addr)
+                defer std.sys.Net.close_quiet(move ok1)
+                must_send_str(ok1, "GET /ok1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+                must_shutdown_write(ok1)
+                assert recv_all_str(ok1).starts_with("HTTP/1.1 200 OK\r\n")
+                assert recv_all_str(i1).is_empty()
+            }
+            std.time.sleep(std.time.millis(20i64))
+
+            // 6) Trigger timed_out_writes + peak_pending_write_bytes > 0 on slow reader
+            let slow = must_connect(addr)
+            defer std.sys.Net.close_quiet(move slow)
+            must_send_str(slow, "GET /huge HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            must_shutdown_write(slow)
+            std.time.sleep(std.time.millis(30i64))
+
+            // Final healthy request completes served=3 while slow writer finishes timing out
+            let ok2 = must_connect(addr)
+            defer std.sys.Net.close_quiet(move ok2)
+            must_send_str(ok2, "GET /ok2 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            must_shutdown_write(ok2)
+            assert recv_all_str(ok2).starts_with("HTTP/1.1 200 OK\r\n")
+
+            let joined = std.tasks.Task.join(move srv)
+            assert joined is .Ok(_)
+            if joined is .Ok(st) {
+                assert st.served == 3u64
+                assert st.rejected_400 >= 1u64
+                assert st.rejected_408 >= 1u64
+                assert st.rejected_413 >= 1u64
+                assert st.rejected_431 >= 1u64
+                assert st.evicted >= 1u64
+                assert st.timed_out_writes == 1u64
+                assert st.peak_pending_write_bytes > 0u64
+                assert st.final_pending_write_bytes == 0u64
+            }
+            let _ = drain_fd_bytes(slow)
+        }
+    }
+}
+
+test "cl-0c44: serve_poll_loop_ctx_bounded persists mutable ctx, fires idle ticks, and runs effectful closures" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig {
+            bind_host: "127.0.0.1",
+            port: port,
+            max_keepalive_requests: 10u64,
+            idle_timeout_ms: 5_000i64,
+        }
+        let addr = loopback_addr(port)
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let ctx = PollTestCtx {}
+                    let stats = serve_poll_loop_ctx_bounded(
+                        listener,
+                        cfg,
+                        3u64,
+                        mut ctx,
+                        |mut c, move req| {
+                            c.req_count += 1u64
+                            c.paths.push(req.path.clone())
+                            // Exercise std.sys.Fs + std.sys.Clock inside effect-polymorphic handler
+                            if (try std.sys.Fs.exists("/")) is .Ok(true) { c.fs_checked = true }
+                            let now_ns = std.sys.Clock.now()
+                            json_response(200u16, "{\"n\":${c.req_count},\"ticks\":${c.tick_count},\"ns\":${now_ns}}")
+                        },
+                        |mut c| {
+                            c.tick_count += 1u64
+                            c.last_tick_ns = std.sys.Clock.now()
+                            if (try std.sys.Fs.exists("/")) is .Ok(true) { c.fs_checked = true }
+                        },
+                        25i64,
+                    )
+                    (stats, ctx)
+                }
+            }
+
+            // Stay completely idle for 95ms -> tick_ms=25 must fire >= 2 times with zero traffic
+            std.time.sleep(std.time.millis(95i64))
+
+            let client = must_connect(addr)
+            defer std.sys.Net.close_quiet(move client)
+            let carry = std.bytes.Bytes.with_capacity(1024u64)
+
+            must_send_str(client, "GET /one HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            let r1 = recv_one_http_response(client, mut carry)
+            assert r1.starts_with("HTTP/1.1 200 OK\r\n") && r1.contains("\"n\":1")
+
+            must_send_str(client, "GET /two HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n")
+            let r2 = recv_one_http_response(client, mut carry)
+            assert r2.starts_with("HTTP/1.1 200 OK\r\n") && r2.contains("\"n\":2")
+
+            must_send_str(client, "GET /three HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            let r3 = recv_one_http_response(client, mut carry)
+            assert r3.starts_with("HTTP/1.1 200 OK\r\n") && r3.contains("\"n\":3")
+
+            let joined = std.tasks.Task.join(move srv)
+            assert joined is .Ok(_)
+            if joined is .Ok((stats, ctx)) {
+                assert stats.served == 3u64
+                assert stats.final_pending_write_bytes == 0u64
+                assert ctx.req_count == 3u64
+                assert ctx.tick_count >= 2u64
+                assert ctx.last_tick_ns > 0u64
+                assert ctx.fs_checked
+                assert ctx.paths.len() == 3u64
+                assert ctx.paths[0u64] == "/one" && ctx.paths[1u64] == "/two" && ctx.paths[2u64] == "/three"
+            }
+        }
+    }
+}
+
+priv fn make_non_utf8_binary_payload() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(1036u64)
+    // Gzip magic + NUL + invalid UTF-8 lead/continuation bytes + 0xff/0xfe
+    b.push_byte(0x1fu8)
+    b.push_byte(0x8bu8)
+    b.push_byte(0x08u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0xffu8)
+    b.push_byte(0xfeu8)
+    b.push_byte(0x80u8)
+    b.push_byte(0xc0u8)
+    b.push_byte(0x00u8)
+    b.push_byte(0xedu8)
+    b.push_byte(0xa0u8)
+    b.push_byte(0x80u8)
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        b.push_byte((i % 256u64).to_u8())
+        i += 1u64
+    }
+    b
+}
+
+test "cl-0c44: HttpResponse.body_bytes delivers raw non-UTF-8 binary payload byte-for-byte over loopback" {
+    let payload = make_non_utf8_binary_payload()
+    let expected_len = payload.len()
+    assert expected_len == 1036u64
+
+    // Unit checks: bytes_response, Eq, Show, with_header, encode_response_bytes
+    let r_a = bytes_response(200u16, "application/gzip", payload)
+    let r_b = bytes_response(200u16, "application/gzip", payload)
+    assert r_a == r_b
+    let shown = "${r_a}"
+    assert shown.contains("Some(<1036 bytes>)")
+    let with_gz = with_header(r_a, "Content-Encoding", "gzip")
+    assert with_gz is .Ok(_)
+    if with_gz is .Ok(gz_res) {
+        let wire_b = encode_response_bytes(gz_res)
+        let he_opt = find_crlf_crlf_fast(wire_b.view_of())
+        assert he_opt is .Some(_)
+        if he_opt is .Some(he) {
+            let hdr_str = std.text.from_utf8_lossy(wire_b.view_range(0u64, he))
+            assert hdr_str.contains("Content-Length: 1036\r\n")
+            assert hdr_str.contains("Content-Encoding: gzip\r\n")
+            assert std.bytes.eq(wire_b.view_range(he + 4u64, wire_b.len()), payload.view_of())
+        }
+    }
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port }
+        let addr = loopback_addr(port)
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let ctx = 0u64
+                    serve_poll_loop_ctx_bounded(
+                        listener,
+                        cfg,
+                        1u64,
+                        mut ctx,
+                        |mut _c, move _req| {
+                            let res = bytes_response(200u16, "application/octet-stream", make_non_utf8_binary_payload())
+                            match with_header(res, "Content-Encoding", "gzip") {
+                                .Ok(r) => r
+                                .Err(_) => res
+                            }
+                        },
+                        |mut _c| (),
+                        0i64,
+                    )
+                }
+            }
+
+            let client = must_connect(addr)
+            defer std.sys.Net.close_quiet(move client)
+            must_send_str(client, "GET /asset.gz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            must_shutdown_write(client)
+            let raw_resp = recv_all_bytes(client)
+            let he_opt = find_crlf_crlf_fast(raw_resp.view_of())
+            assert he_opt is .Some(_)
+            if he_opt is .Some(he) {
+                let hdr_str = std.text.from_utf8_lossy(raw_resp.view_range(0u64, he))
+                assert hdr_str.starts_with("HTTP/1.1 200 OK\r\n")
+                assert hdr_str.contains("Content-Type: application/octet-stream\r\n")
+                assert hdr_str.contains("Content-Encoding: gzip\r\n")
+                assert hdr_str.contains("Content-Length: 1036\r\n")
+                let body_view = raw_resp.view_range(he + 4u64, raw_resp.len())
+                assert body_view.len == expected_len
+                assert std.bytes.eq(body_view, payload.view_of())
+            }
+            assert std.tasks.Task.join(move srv) is .Ok(st) && st.served == 1u64 && st.final_pending_write_bytes == 0u64
+        }
+    }
+}
+
+test "cl-0c44: head-only Host rejection returns 403 immediately before reading 1 MB body" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig {
+            bind_host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 5_000i64,
+        }
+        let addr = loopback_addr(port)
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let calls = 0u64
+                    let stats = serve_poll_loop_ctx_bounded(
+                        listener,
+                        cfg,
+                        1u64,
+                        mut calls,
+                        |mut n, move req| {
+                            n += 1u64
+                            json_response(200u16, "{\"path\":\"${req.path}\"}")
+                        },
+                        |mut _n| (),
+                        0i64,
+                    )
+                    (stats, calls)
+                }
+            }
+
+            // Send untrusted Host + Content-Length: 1000000 WITHOUT sending any body or EOF!
+            let t0 = mono_ms()
+            let bad = must_connect(addr)
+            defer std.sys.Net.close_quiet(move bad)
+            must_send_str(bad, "POST /upload HTTP/1.1\r\nHost: evil.example\r\nContent-Length: 1000000\r\n\r\n")
+            let resp_403 = recv_all_str(bad)
+            let elapsed_ms = mono_ms() - t0
+            assert resp_403.starts_with("HTTP/1.1 403 Forbidden\r\n")
+            assert resp_403.contains("untrusted Host")
+            assert elapsed_ms < 500i64
+
+            // Valid request still succeeds and handler is called exactly once (not for bad Host)
+            let good = must_connect(addr)
+            defer std.sys.Net.close_quiet(move good)
+            must_send_str(good, "GET /ok HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            must_shutdown_write(good)
+            let resp_ok = recv_all_str(good)
+            assert resp_ok.starts_with("HTTP/1.1 200 OK\r\n") && resp_ok.contains("/ok")
+
+            let joined = std.tasks.Task.join(move srv)
+            assert joined is .Ok(_)
+            if joined is .Ok((stats, calls)) {
+                assert stats.served == 1u64
+                assert calls == 1u64
+                assert stats.final_pending_write_bytes == 0u64
+            }
+        }
+    }
+}
+
+test "cl-0c44: serve_poll_loop_ctx clean exit on closed listener and fast-path wire header parity" {
+    // Verify fast-path wire header output matches standard framing byte-for-byte
+    let payload = make_non_utf8_binary_payload()
+    let r_bin_ka = bytes_response(200u16, "application/octet-stream", payload)
+    r_bin_ka.keep_alive = true
+    let w_bin = encode_response_bytes(r_bin_ka)
+    let he_bin = find_crlf_crlf_fast(w_bin.view_of())
+    assert he_bin is .Some(_)
+    if he_bin is .Some(he) {
+        let hdr = std.text.from_utf8_lossy(w_bin.view_range(0u64, he))
+        assert hdr.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1036\r\nCache-Control: no-cache\r\n")
+        assert hdr.contains("X-Content-Type-Options: nosniff\r\n")
+        assert hdr.ends_with("Connection: keep-alive")
+        assert std.bytes.eq(w_bin.view_range(he + 4u64, w_bin.len()), payload.view_of())
+    }
+    let r_json = json_response(200u16, "{\"ok\":true}")
+    let w_json = encode_response(r_json)
+    assert w_json.starts_with("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 11\r\nCache-Control: no-cache\r\n")
+    assert w_json.contains("Connection: close\r\n\r\n{\"ok\":true}")
+
+    // Verify unbounded serve_poll_loop_ctx returns zero ServeStats when listener fd is already invalid
+    provide { std.sys.Host } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        let raw = std.os.into_raw(move listener)
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        let dead_fd = std.os.from_raw(raw)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port }
+        let ctx = 0u64
+        let st = provide { std.sys.Poll.Live } {
+            serve_poll_loop_ctx(
+                dead_fd,
+                cfg,
+                mut ctx,
+                |mut n, move _req| { n += 1u64; json_response(200u16, "{}") },
+                |mut _n| (),
+                0i64,
+            )
+        }
+        let _ = std.os.into_raw(move dead_fd)
+        assert st == ServeStats {}
+        assert ctx == 0u64
+    }
+}

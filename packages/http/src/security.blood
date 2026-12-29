@@ -282,13 +282,14 @@ pub fn is_safe_request_path(path: str) -> bool {
     true
 }
 
-pub fn check_request_security(req: HttpRequest, cfg: ServerConfig) -> Option<HttpResponse> {
-    if !is_safe_request_path(req.path) {
-        return .Some(error_response(400u16, "Unsafe request path"))
-    }
-    if !is_allowed_host(req.host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
+pub fn check_host_header(host: str, cfg: ServerConfig) -> Option<HttpResponse> {
+    if !is_allowed_host(host, cfg.port, cfg.bind_host, cfg.extra_hosts) {
         return .Some(error_response(403u16, "Forbidden: untrusted Host header"))
     }
+    .None
+}
+
+priv fn check_request_csrf(req: HttpRequest, cfg: ServerConfig) -> Option<HttpResponse> {
     let mutating = is_mutating_method(req.method)
     let has_origin = !req.origin.is_empty()
     if mutating || has_origin {
@@ -302,6 +303,16 @@ pub fn check_request_security(req: HttpRequest, cfg: ServerConfig) -> Option<Htt
         }
     }
     .None
+}
+
+pub fn check_request_security(req: HttpRequest, cfg: ServerConfig) -> Option<HttpResponse> {
+    if !is_safe_request_path(req.path) {
+        return .Some(error_response(400u16, "Unsafe request path"))
+    }
+    if check_host_header(req.host, cfg) is .Some(denied) {
+        return .Some(denied)
+    }
+    check_request_csrf(req, cfg)
 }
 
 // ---------------------------------------------------------------------------
