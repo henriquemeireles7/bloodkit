@@ -67,6 +67,7 @@ pub fn row_str(row: bsqlite.OutRow, idx: u64) -> str {
     }
 }
 
+@inline
 pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
     if idx >= row.vals.len() { return 0i64 }
     match row.vals[idx] {
@@ -78,6 +79,15 @@ pub fn row_i64(row: bsqlite.OutRow, idx: u64) -> i64 {
         }
         .Null | .Blob(_) => 0i64
     }
+}
+
+/// Strict nullable integer accessor: returns `.Some(n)` only for SQLite `.Int(n)` values.
+/// `NULL`, non-integer types (`.Text`, `.Real`, `.Blob`), and out-of-bounds indices return `.None`
+/// so callers (e.g., money/ledger code) never conflate unknown with `0`.
+@inline
+pub fn row_opt_i64(row: bsqlite.OutRow, idx: u64) -> Option<i64> {
+    if idx >= row.vals.len() { return .None }
+    if row.vals[idx] is .Int(n) { .Some(n) } else { .None }
 }
 
 pub fn row_f64(row: bsqlite.OutRow, idx: u64) -> f64 {
@@ -108,11 +118,24 @@ pub fn stmt_col_str(st: bsqlite.Statement, col: u32) -> str fails { bsqlite.Erro
 }
 
 /// Reads a single column directly from an active `bsqlite.Statement` as `i64` without `OutRow` allocation.
+@inline
 pub fn stmt_col_i64(st: bsqlite.Statement, col: u32) -> i64 fails { bsqlite.Error } {
     match st.column(col)? {
         .Int(n) => n
         .Real(f) => if std.f64.is_finite(f) { f.to_i64() } else { 0i64 }
         .Null | .Text(_) | .Blob(_) => 0i64
+    }
+}
+
+/// Strict nullable integer accessor directly on an active `bsqlite.Statement` without `OutRow` allocation.
+/// Returns `.Some(n)` only for SQLite `.Int(n)` values; `NULL`, non-integers (`.Text`, `.Real`, `.Blob`),
+/// and out-of-bounds column indices return `.None`.
+@inline
+pub fn stmt_col_opt_i64(st: bsqlite.Statement, col: u32) -> Option<i64> fails { bsqlite.Error } {
+    match try st.column(col) {
+        .Ok(val) => if val is .Int(n) { .Some(n) } else { .None }
+        .Err(.Usage) => if col >= st.column_count() { .None } else { fail bsqlite.Error.Usage }
+        .Err(e) => fail e
     }
 }
 
@@ -326,13 +349,17 @@ pub fn apply_migrations(
 // Multi-Row Batch Transaction Helper (Prepared Statement Reuse) + Telemetry
 // ---------------------------------------------------------------------------
 
-priv fn begin_immediate_retry(
+priv fn begin_immediate_retry_slow(
     mut db: bsqlite.Database,
     mut stats: BusyStats,
     max_tries: i64,
 ) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let limit = if max_tries <= 0i64 { DEFAULT_BUSY_MAX_TRIES } else { max_tries }
-    let attempt = 0i64
+    if limit <= 1i64 {
+        fail bsqlite.Error.Busy
+    }
+    sleep_busy_backoff(mut stats, 0i64)
+    let attempt = 1i64
     while attempt + 1i64 < limit {
         match try db.exec("BEGIN IMMEDIATE") {
             .Ok(_) => return
@@ -342,6 +369,243 @@ priv fn begin_immediate_retry(
         attempt += 1i64
     }
     let _ = db.exec("BEGIN IMMEDIATE")?
+}
+
+/// Starts a `BEGIN IMMEDIATE` write transaction with jittered exponential backoff on
+/// `bsqlite.Error.Busy`, updating `stats.retries` and `stats.total_backoff_ms`.
+/// When `max_tries <= 0`, defaults to `DEFAULT_BUSY_MAX_TRIES`.
+@inline
+pub fn begin_immediate_retry(
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    max_tries: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    match try db.exec("BEGIN IMMEDIATE") {
+        .Ok(_) => ()
+        .Err(.Busy) => begin_immediate_retry_slow(mut db, mut stats, max_tries)?
+        .Err(e) => fail e
+    }
+}
+
+@inline
+priv fn rollback_open_tx(mut db: bsqlite.Database, mut stats: BusyStats) needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        let _rb = try db.exec("ROLLBACK")
+    }
+    stats.rollbacks += 1u64
+}
+
+@inline
+priv fn commit_open_tx(mut db: bsqlite.Database, mut stats: BusyStats) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("COMMIT")?
+    stats.transactions += 1u64
+}
+
+/// Runs `body` inside an atomic `BEGIN IMMEDIATE ... COMMIT` transaction with up to `max_tries`
+/// jittered busy-backoff attempts.
+/// On success, executes `COMMIT`, increments `stats.transactions`, and returns `body`'s value.
+/// On any failure from `body` or `COMMIT` (or early exit bypassing `COMMIT`), runs best-effort
+/// `ROLLBACK`, increments `stats.rollbacks`, and propagates the exact error.
+@inline
+pub fn with_immediate_tx_tries<T>(
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    max_tries: i64,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    begin_immediate_retry(mut db, mut stats, max_tries)?
+    let committed = false
+    defer { if !committed { rollback_open_tx(mut db, mut stats) } }
+    let out = body(mut db)?
+    commit_open_tx(mut db, mut stats)?
+    committed = true
+    out
+}
+
+/// Runs `body` inside an atomic `BEGIN IMMEDIATE ... COMMIT` transaction using
+/// `DEFAULT_BUSY_MAX_TRIES` busy-backoff attempts.
+/// Supports both SQLite failures (`bsqlite.Error`) and custom domain failures (`E`),
+/// rolling back cleanly and updating `BusyStats` telemetry on every path.
+@inline
+pub fn with_immediate_tx<T>(
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    begin_immediate_retry(mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
+    let committed = false
+    defer { if !committed { rollback_open_tx(mut db, mut stats) } }
+    let out = body(mut db)?
+    commit_open_tx(mut db, mut stats)?
+    committed = true
+    out
+}
+
+/// Runs `body` inside an atomic `BEGIN IMMEDIATE ... COMMIT` transaction for callers that
+/// report domain errors via `Result<T, E>` (e.g., `Result<T, str>`).
+/// Commits only when `body` returns `.Ok(v)`; rolls back and increments `stats.rollbacks`
+/// both when `body` returns `.Err(err)` (returning `.Err(err)` cleanly) and on any Blood failure.
+@inline
+pub fn with_immediate_tx_result<T, Err>(
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    body: |mut bsqlite.Database| -> Result<T, Err> from { body } fails E,
+) -> Result<T, Err> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    begin_immediate_retry(mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
+    let committed = false
+    defer { if !committed { rollback_open_tx(mut db, mut stats) } }
+    match body(mut db)? {
+        .Ok(v) => {
+            commit_open_tx(mut db, mut stats)?
+            committed = true
+            .Ok(v)
+        }
+        .Err(err) => .Err(err)
+    }
+}
+
+/// Reusable pre-prepared `BEGIN IMMEDIATE` / `COMMIT` / `ROLLBACK` statements bound to a
+/// `bsqlite.Database`, eliminating per-transaction SQL lexing/parsing on hot write loops.
+pub linear struct PreparedTx {
+    priv st_begin_imm: bsqlite.Statement
+    priv st_commit: bsqlite.Statement
+    priv st_rollback: bsqlite.Statement
+}
+
+@inline
+priv fn step_tx_stmt(mut st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    st.reset(mut db)?
+    while st.step(mut db)? is .Row { () }
+}
+
+@inline
+priv fn rollback_prepared_tx(
+    mut st_rollback: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+) needs { std.sys.Fs } {
+    if db.is_in_transaction() {
+        let _rb = try step_tx_stmt(mut st_rollback, mut db)
+    }
+    stats.rollbacks += 1u64
+}
+
+@inline
+priv fn commit_prepared_tx(
+    mut st_commit: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    step_tx_stmt(mut st_commit, mut db)?
+    stats.transactions += 1u64
+}
+
+/// Prepares reusable `BEGIN IMMEDIATE`, `COMMIT`, and `ROLLBACK` statements on `db`.
+pub fn PreparedTx.prepare(mut db: bsqlite.Database) -> PreparedTx needs { std.sys.Fs } fails { bsqlite.Error } {
+    let b = db.prepare("BEGIN IMMEDIATE")?
+    let c = match move try db.prepare("COMMIT") {
+        .Ok(st) => move st
+        .Err(e) => {
+            finish_statement_quiet(move b, mut db)
+            fail e
+        }
+    }
+    let r = match move try db.prepare("ROLLBACK") {
+        .Ok(st) => move st
+        .Err(e) => {
+            finish_statement_quiet(move b, mut db)
+            finish_statement_quiet(move c, mut db)
+            fail e
+        }
+    }
+    PreparedTx { st_begin_imm: move b, st_commit: move c, st_rollback: move r }
+}
+
+/// Finalizes all prepared transaction control statements on their owning `Database`.
+pub fn PreparedTx.finish(move tx: PreparedTx, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let PreparedTx { st_begin_imm, st_commit, st_rollback } = move tx
+    finish_statement_quiet(move st_begin_imm, mut db)
+    finish_statement_quiet(move st_commit, mut db)
+    finish_statement_quiet(move st_rollback, mut db)
+}
+
+priv fn prepared_begin_slow(
+    mut st_begin: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    max_tries: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let limit = if max_tries <= 0i64 { DEFAULT_BUSY_MAX_TRIES } else { max_tries }
+    if limit <= 1i64 {
+        fail bsqlite.Error.Busy
+    }
+    sleep_busy_backoff(mut stats, 0i64)
+    let attempt = 1i64
+    while attempt + 1i64 < limit {
+        match try step_tx_stmt(mut st_begin, mut db) {
+            .Ok(_) => return
+            .Err(.Busy) => sleep_busy_backoff(mut stats, attempt)
+            .Err(e) => fail e
+        }
+        attempt += 1i64
+    }
+    step_tx_stmt(mut st_begin, mut db)?
+}
+
+/// Starts a `BEGIN IMMEDIATE` transaction via pre-prepared statement with jittered busy backoff.
+@inline
+pub fn PreparedTx.begin_immediate_retry(
+    mut tx: PreparedTx,
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    max_tries: i64,
+) needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    match try step_tx_stmt(mut tx.st_begin_imm, mut db) {
+        .Ok(_) => ()
+        .Err(.Busy) => prepared_begin_slow(mut tx.st_begin_imm, mut db, mut stats, max_tries)?
+        .Err(e) => fail e
+    }
+}
+
+/// Runs `body` inside an atomic `BEGIN IMMEDIATE ... COMMIT` transaction using pre-prepared
+/// transaction control statements, rolling back cleanly and updating `BusyStats` on every path.
+@inline
+pub fn PreparedTx.with_immediate_tx<T>(
+    mut tx: PreparedTx,
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    body: |mut bsqlite.Database| -> T from { body } fails E,
+) -> T needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    PreparedTx.begin_immediate_retry(mut tx, mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
+    let committed = false
+    defer { if !committed { rollback_prepared_tx(mut tx.st_rollback, mut db, mut stats) } }
+    let out = body(mut db)?
+    commit_prepared_tx(mut tx.st_commit, mut db, mut stats)?
+    committed = true
+    out
+}
+
+/// Runs `body` inside an atomic `BEGIN IMMEDIATE ... COMMIT` transaction using pre-prepared
+/// transaction control statements, committing only on `.Ok(v)` and rolling back on `.Err(err)`
+/// or any Blood failure.
+@inline
+pub fn PreparedTx.with_immediate_tx_result<T, Err>(
+    mut tx: PreparedTx,
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    body: |mut bsqlite.Database| -> Result<T, Err> from { body } fails E,
+) -> Result<T, Err> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, E } {
+    PreparedTx.begin_immediate_retry(mut tx, mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
+    let committed = false
+    defer { if !committed { rollback_prepared_tx(mut tx.st_rollback, mut db, mut stats) } }
+    match body(mut db)? {
+        .Ok(v) => {
+            commit_prepared_tx(mut tx.st_commit, mut db, mut stats)?
+            committed = true
+            .Ok(v)
+        }
+        .Err(err) => .Err(err)
+    }
 }
 
 /// Executes a batch of parameterized statements atomically inside `BEGIN IMMEDIATE ... COMMIT`,

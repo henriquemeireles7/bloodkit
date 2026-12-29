@@ -166,6 +166,13 @@ priv fn build_secret_catalog() -> Vec<(str, str)> {
     out.push((make_sample_jwt("sig_jwt_776655"), "sig_jwt_776655"))
     out.push((make_sample_pem("MIIEpAIBAAKCAQEA998877"), "MIIEpAIBAAKCAQEA998877"))
     out.push((join2("x-api-key: ", "xhdrval1122"), "xhdrval1122"))
+    out.push((join2("x-key: ", "bfl_0123456789abcdef"), "bfl_0123456789abcdef"))
+    out.push((join2("X-Key=", "bfl0123456789abcdef"), "bfl0123456789abcdef"))
+    out.push((join3("{\"x-key\":\"", "bfl_json_99887766", "\"}"), "bfl_json_99887766"))
+    out.push((join2("Authorization: Key ", "fal_0123456789abcdef"), "fal_0123456789abcdef"))
+    out.push((join2("Authorization: Token ", "r8_0123456789abcdef"), "r8_0123456789abcdef"))
+    out.push((join3("{\"authorization\":\"Key ", "fal_json_11223344", "\"}"), "fal_json_11223344"))
+    out.push((join3("{\"authorization\":\"Token ", "r8_json_55667788", "\"}"), "r8_json_55667788"))
     out.push((join2("x-goog-api-key: ", "xgooval2233"), "xgooval2233"))
     out.push((join2("xi-api-key: ", "xielval3344"), "xielval3344"))
     out.push((join2("api-key: ", "apikval4455"), "apikval4455"))
@@ -193,6 +200,9 @@ priv fn build_boundary_secrets() -> Vec<(str, str)> {
     out.push((make_sample_url_cred("bnddbpw990011"), "bnddbpw990011"))
     out.push((make_sample_card(), "4111-1111"))
     out.push((join2("x-api-key: ", "bndhdrval0011"), "bndhdrval0011"))
+    out.push((join2("x-key: ", "bndbflval1122"), "bndbflval1122"))
+    out.push((join2("Authorization: Key ", "bndfalval2233"), "bndfalval2233"))
+    out.push((join2("Authorization: Token ", "bndrepval3344"), "bndrepval3344"))
     out
 }
 
@@ -247,8 +257,17 @@ priv fn build_fuzz_tokens() -> Vec<str> {
     out.push("eyJ012345.eyJ0123456789")
     out.push(join2("-----BEGIN ", "FAKE-----"))
     out.push("x-api-key: ab")
+    out.push("x-key: ab")
     out.push("api-key: [REDACTED]")
+    out.push("api_key = '[REDACTED:api-key]'")
+    out.push("x-key: [REDACTED:x-key]")
+    out.push("Authorization: Key [REDACTED]")
+    out.push("Authorization: Token [REDACTED:rep]")
+    out.push("Key value is 42")
+    out.push("Token count = 100")
+    out.push("Authorization: None")
     out.push("postgres://[REDACTED]@host:5432/db")
+    out.push("postgres://[REDACTED:url]@host:5432/db")
     out.push("Bearer [REDACTED]")
     out.push("1735344000000")
     out.push("41111111111111119999")
@@ -367,6 +386,20 @@ test "fuzz-1: LUT disjointness, overlapping prefixes, and multi-trigger bytes ma
         "postgres://[REDACTED]@db.internal:5432/app",
         "postgres://[REDACTED]:realpass99@db.internal:5432/app",
         "x-api-key: [REDACTED] ${akia}",
+        "api_key = '[REDACTED:api-key]'",
+        "api_key = '[REDACTED:api-key]' ${akia}",
+        "x-key: [REDACTED:x-key]",
+        "x-key: bfl_0123456789abcdef",
+        "X-Key=bfl0123456789abcdef",
+        "{\"x-key\":\"bfl_0123456789abcdef\"}",
+        "Authorization: Key fal_0123456789abcdef",
+        "Authorization: Token r8_0123456789abcdef",
+        "{\"authorization\":\"Key fal_0123456789abcdef\"}",
+        "{\"authorization\":\"Token r8_0123456789abcdef\"}",
+        "Authorization: Key [REDACTED]",
+        "Authorization: Key [REDACTED:fal]",
+        "Authorization: Token [REDACTED:rep]",
+        "Key value Token count Authorization: None",
         "${make_sample_card()}x-api-key: xhdrval1122",
         "${make_sample_card()}alice@example.com",
         "path@example.com..${make_sample_card()}",

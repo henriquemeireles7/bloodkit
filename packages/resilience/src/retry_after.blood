@@ -1,0 +1,222 @@
+namespace bloodkit.resilience
+
+priv const DEFAULT_RETRY_AFTER_MAX_MS: u64 = 86_400_000u64
+priv const DEFAULT_RETRY_AFTER_MAX_SECS: u64 = 86_400u64
+priv const U64_DIV10_SAFE: u64 = 1_844_674_407_370_955_160u64
+
+@inline
+@overflow(wrap)
+priv fn digit_u8(b: u8) -> u8 {
+    b - 0x30u8
+}
+
+@inline
+priv fn pack3(bs: [u8], off: u64) -> u32 {
+    (bs[off].to_u32() << 16u32) | (bs[off + 1u64].to_u32() << 8u32) | bs[off + 2u64].to_u32()
+}
+
+@inline
+priv fn parse_delta_short_ms(bs: [u8], start: u64, end: u64, cap_ms: u64, cap_secs: u64) -> u64 {
+    let secs: u64 = 0u64
+    let i = start
+    while i < end {
+        let d = digit_u8(bs[i])
+        if d > 9u8 { return 0u64 }
+        secs = secs * 10u64 + d.to_u64()
+        i += 1u64
+    }
+    if secs > cap_secs { return cap_ms }
+    let ms = secs * 1000u64
+    if ms > cap_ms { cap_ms } else { ms }
+}
+
+priv fn parse_delta_long_ms(bs: [u8], start: u64, end: u64, cap_ms: u64, cap_secs: u64) -> u64 {
+    let secs: u64 = 0u64
+    let saturated = false
+    let i = start
+    while i < end {
+        let d = digit_u8(bs[i])
+        if d > 9u8 { return 0u64 }
+        if !saturated {
+            let du = d.to_u64()
+            if secs > cap_secs || (secs == cap_secs && du > 0u64) || secs > U64_DIV10_SAFE {
+                saturated = true
+            } else {
+                secs = secs * 10u64 + du
+            }
+        }
+        i += 1u64
+    }
+    if saturated || secs > cap_secs { return cap_ms }
+    let ms = secs * 1000u64
+    if ms > cap_ms { cap_ms } else { ms }
+}
+
+@inline
+priv fn parse_2digits(bs: [u8], off: u64) -> i64 {
+    let a = digit_u8(bs[off])
+    let b = digit_u8(bs[off + 1u64])
+    if a > 9u8 || b > 9u8 { return -1i64 }
+    a.to_i64() * 10i64 + b.to_i64()
+}
+
+@inline
+priv fn parse_4digits(bs: [u8], off: u64) -> i64 {
+    let d0 = digit_u8(bs[off])
+    let d1 = digit_u8(bs[off + 1u64])
+    let d2 = digit_u8(bs[off + 2u64])
+    let d3 = digit_u8(bs[off + 3u64])
+    if d0 > 9u8 || d1 > 9u8 || d2 > 9u8 || d3 > 9u8 { return -1i64 }
+    d0.to_i64() * 1000i64 + d1.to_i64() * 100i64 + d2.to_i64() * 10i64 + d3.to_i64()
+}
+
+@inline
+priv fn is_valid_imf_weekday(tag: u32) -> bool {
+    match tag {
+        0x4D6F6Eu32 | 0x547565u32 | 0x576564u32 | 0x546875u32
+        | 0x467269u32 | 0x536174u32 | 0x53756Eu32 => true
+        _ => false
+    }
+}
+
+@inline
+priv fn parse_imf_month(tag: u32) -> i64 {
+    match tag {
+        0x4A616Eu32 => 1i64 // Jan
+        0x466562u32 => 2i64 // Feb
+        0x4D6172u32 => 3i64 // Mar
+        0x417072u32 => 4i64 // Apr
+        0x4D6179u32 => 5i64 // May
+        0x4A756Eu32 => 6i64 // Jun
+        0x4A756Cu32 => 7i64 // Jul
+        0x417567u32 => 8i64 // Aug
+        0x536570u32 => 9i64 // Sep
+        0x4F6374u32 => 10i64 // Oct
+        0x4E6F76u32 => 11i64 // Nov
+        0x446563u32 => 12i64 // Dec
+        _ => 0i64
+    }
+}
+
+@inline
+priv fn is_leap_year_gregorian(year: i64) -> bool {
+    ((year & 3i64) == 0i64 && year % 100i64 != 0i64) || (year % 400i64 == 0i64)
+}
+
+@inline
+priv fn days_in_month_gregorian(year: i64, month: i64) -> i64 {
+    match month {
+        1i64 | 3i64 | 5i64 | 7i64 | 8i64 | 10i64 | 12i64 => 31i64
+        4i64 | 6i64 | 9i64 | 11i64 => 30i64
+        2i64 => if is_leap_year_gregorian(year) { 29i64 } else { 28i64 }
+        _ => 0i64
+    }
+}
+
+@inline
+priv fn month_doy_offset(month: i64) -> i64 {
+    match month {
+        3i64 => 0i64
+        4i64 => 31i64
+        5i64 => 61i64
+        6i64 => 92i64
+        7i64 => 122i64
+        8i64 => 153i64
+        9i64 => 184i64
+        10i64 => 214i64
+        11i64 => 245i64
+        12i64 => 275i64
+        1i64 => 306i64
+        _ => 337i64
+    }
+}
+
+@inline
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let doy = month_doy_offset(month) + day - 1i64
+    let doe = yoe * 365i64 + (yoe >> 2i64) - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+@inline
+priv fn imf_separators_ok(bs: [u8], off: u64) -> bool {
+    let diff = (bs[off + 3u64] ^ 0x2Cu8)
+        | (bs[off + 4u64] ^ 0x20u8)
+        | (bs[off + 7u64] ^ 0x20u8)
+        | (bs[off + 11u64] ^ 0x20u8)
+        | (bs[off + 16u64] ^ 0x20u8)
+        | (bs[off + 19u64] ^ 0x3Au8)
+        | (bs[off + 22u64] ^ 0x3Au8)
+        | (bs[off + 25u64] ^ 0x20u8)
+    diff == 0u8 && pack3(bs, off + 26u64) == 0x474D54u32
+}
+
+@inline
+priv fn clamped_diff_u64(target_ms: i64, now_unix_ms: i64, cap_ms: u64) -> u64 {
+    if target_ms <= now_unix_ms { return 0u64 }
+    let diff = if now_unix_ms >= 0i64 || target_ms < 0i64 {
+        (target_ms - now_unix_ms).to_u64()
+    } else {
+        let neg_part = (0i64 - (now_unix_ms + 1i64)).to_u64()
+        target_ms.to_u64() + neg_part + 1u64
+    }
+    if diff > cap_ms { cap_ms } else { diff }
+}
+
+priv fn parse_imf_fixdate_ms(bs: [u8], off: u64, now_unix_ms: i64, cap_ms: u64) -> u64 {
+    if !imf_separators_ok(bs, off) || !is_valid_imf_weekday(pack3(bs, off)) { return 0u64 }
+    let day = parse_2digits(bs, off + 5u64)
+    let month = parse_imf_month(pack3(bs, off + 8u64))
+    let year = parse_4digits(bs, off + 12u64)
+    let hour = parse_2digits(bs, off + 17u64)
+    let minute = parse_2digits(bs, off + 20u64)
+    let second = parse_2digits(bs, off + 23u64)
+    if month <= 0i64 || year < 0i64 || day < 1i64 { return 0u64 }
+    if day > 28i64 && day > days_in_month_gregorian(year, month) { return 0u64 }
+    if hour < 0i64 || hour > 23i64 || minute < 0i64 || minute > 59i64 || second < 0i64 || second > 59i64 {
+        return 0u64
+    }
+    let days = days_from_civil(year, month, day)
+    let target_secs = days * 86_400i64 + hour * 3_600i64 + minute * 60i64 + second
+    let target_ms = target_secs * 1_000i64
+    clamped_diff_u64(target_ms, now_unix_ms, cap_ms)
+}
+
+/// Parses an RFC 9110 `Retry-After` header value (delta-seconds or IMF-fixdate) into milliseconds.
+/// Returns `0u64` on empty, invalid, non-printable ASCII, or past values; clamps positive delays to `max_ms`
+/// (defaulting `max_ms == 0u64` to 1 day = `86_400_000u64`).
+pub fn parse_retry_after_ms(raw: str, now_unix_ms: i64, max_ms: u64) -> u64 {
+    let bs: [u8] = raw
+    let end = bs.len
+    if end == 0u64 { return 0u64 }
+    let start: u64 = 0u64
+    if bs[0u64] == 0x20u8 {
+        while start < end && bs[start] == 0x20u8 { start += 1u64 }
+    }
+    if end > start && bs[end - 1u64] == 0x20u8 {
+        while end > start && bs[end - 1u64] == 0x20u8 { end -= 1u64 }
+    }
+    let trimmed_len = end - start
+    if trimmed_len == 0u64 { return 0u64 }
+    let cap_ms = if max_ms == 0u64 { DEFAULT_RETRY_AFTER_MAX_MS } else { max_ms }
+    if digit_u8(bs[start]) <= 9u8 {
+        let cap_secs = if max_ms == 0u64 { DEFAULT_RETRY_AFTER_MAX_SECS } else { cap_ms / 1000u64 }
+        if trimmed_len <= 10u64 {
+            return parse_delta_short_ms(bs, start, end, cap_ms, cap_secs)
+        }
+        return parse_delta_long_ms(bs, start, end, cap_ms, cap_secs)
+    }
+    if trimmed_len == 29u64 {
+        return parse_imf_fixdate_ms(bs, start, now_unix_ms, cap_ms)
+    }
+    0u64
+}
+
+/// Alias for `parse_retry_after_ms`.
+@inline
+pub fn retry_after_ms(raw: str, now_unix_ms: i64, max_ms: u64) -> u64 {
+    parse_retry_after_ms(raw, now_unix_ms, max_ms)
+}

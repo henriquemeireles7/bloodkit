@@ -1,0 +1,429 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// Closure Transaction Helpers (cl-5d94, cl-ab86) & Strict Nullable Ints (cl-7f30)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum TxDomainErr {
+    BudgetExceeded { limit_cents: i64 },
+}
+
+priv fn setup_tx_table(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(
+        "CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, balance_cents INTEGER)",
+    )?
+}
+
+test "cl-5d94: begin_immediate_retry public direct commit and rollback" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        setup_tx_table(mut db)?
+
+        let stats = BusyStats {}
+        begin_immediate_retry(mut db, mut stats, 5i64)?
+        assert db.is_in_transaction()
+        let _ = db.exec_params(
+            "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+            [sql_int(1i64), sql_text("alice"), sql_int(500i64)],
+        )?
+        let _ = db.exec("COMMIT")?
+        assert !db.is_in_transaction()
+
+        // Rollback path leaves prior committed row intact and discards uncommitted write
+        begin_immediate_retry(mut db, mut stats, 0i64)?
+        assert db.is_in_transaction()
+        let _ = db.exec_params(
+            "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+            [sql_int(2i64), sql_text("bob"), sql_int(999i64)],
+        )?
+        let _ = db.exec("ROLLBACK")?
+        assert !db.is_in_transaction()
+
+        let rs = db.query("SELECT COUNT(*), SUM(balance_cents) FROM accounts")?
+        assert row_opt_i64(rs.rows[0u64], 0u64) == Option.Some(1i64)
+        assert row_opt_i64(rs.rows[0u64], 1u64) == Option.Some(500i64)
+    }
+}
+
+test "cl-ab86: with_immediate_tx commits on success and rolls back on SQLite or domain error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-sqlite-withtx-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(dir.path(), "withtx.db"))?
+        defer bsqlite.Database.close(move db)
+        setup_tx_table(mut db)?
+
+        let stats = BusyStats {}
+
+        // 1. Happy path commit returning computed value
+        let new_id = with_immediate_tx(mut db, mut stats) { mut d =>
+            let _ = d.exec_params(
+                "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                [sql_int(10i64), sql_text("acct-a"), sql_int(1200i64)],
+            )?
+            d.last_insert_rowid()
+        }?
+        assert new_id == 10i64
+        assert stats.transactions == 1u64
+        assert stats.rollbacks == 0u64
+        assert !db.is_in_transaction()
+
+        // 2. SQLite constraint failure rolls back earlier write inside the same closure
+        let sql_fail_res = try with_immediate_tx(mut db, mut stats) { mut d =>
+            let _ = d.exec_params(
+                "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                [sql_int(11i64), sql_text("acct-temp"), sql_int(300i64)],
+            )?
+            // Duplicate UNIQUE name triggers constraint error
+            let _ = d.exec_params(
+                "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                [sql_int(12i64), sql_text("acct-a"), sql_int(400i64)],
+            )?
+            12i64
+        }
+        assert sql_fail_res is .Err(_)
+        assert stats.transactions == 1u64
+        assert stats.rollbacks == 1u64
+        assert !db.is_in_transaction()
+
+        let check1 = db.query("SELECT COUNT(*) FROM accounts WHERE id = 11")?
+        assert row_opt_i64(check1.rows[0u64], 0u64) == Option.Some(0i64)
+
+        // 3. Custom domain failure propagates exact error and rolls back partial write
+        let domain_caught: i64 = try {
+            let _ = with_immediate_tx_tries(mut db, mut stats, 10i64) { mut d =>
+                let _ = d.exec_params(
+                    "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                    [sql_int(13i64), sql_text("acct-over-cap"), sql_int(99_999i64)],
+                )?
+                fail TxDomainErr.BudgetExceeded { limit_cents: 5_000i64 }
+            }?
+            0i64
+        } catch {
+            TxDomainErr.BudgetExceeded { limit_cents } => limit_cents
+            _ => ?
+        }
+        assert domain_caught == 5_000i64
+        assert stats.transactions == 1u64
+        assert stats.rollbacks == 2u64
+        assert !db.is_in_transaction()
+
+        let check2 = db.query("SELECT COUNT(*) FROM accounts WHERE id = 13")?
+        assert row_opt_i64(check2.rows[0u64], 0u64) == Option.Some(0i64)
+
+        // 4. Result<T, str> rollback & commit paths via with_immediate_tx_result
+        let res_err: Result<i64, str> = with_immediate_tx_result(mut db, mut stats) { mut d =>
+            let _ = d.exec_params(
+                "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                [sql_int(14i64), sql_text("acct-res-err"), sql_int(100i64)],
+            )?
+            Result.Err("cap_exceeded")
+        }?
+        assert res_err == Result.Err("cap_exceeded")
+        assert stats.transactions == 1u64
+        assert stats.rollbacks == 3u64
+        assert !db.is_in_transaction()
+
+        let check3 = db.query("SELECT COUNT(*) FROM accounts WHERE id = 14")?
+        assert row_opt_i64(check3.rows[0u64], 0u64) == Option.Some(0i64)
+
+        let res_ok: Result<i64, str> = with_immediate_tx_result(mut db, mut stats) { mut d =>
+            let _ = d.exec_params(
+                "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                [sql_int(15i64), sql_text("acct-res-ok"), sql_int(800i64)],
+            )?
+            Result.Ok(800i64)
+        }?
+        assert res_ok == Result.Ok(800i64)
+        assert stats.transactions == 2u64
+        assert stats.rollbacks == 3u64
+        assert !db.is_in_transaction()
+
+        // 5. Calling with_immediate_tx while already in a tx fails without corrupting outer tx
+        begin_immediate_retry(mut db, mut stats, 3i64)?
+        let _ = db.exec_params(
+            "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+            [sql_int(16i64), sql_text("acct-outer"), sql_int(250i64)],
+        )?
+        let nested_res = try with_immediate_tx(mut db, mut stats) { mut _d => 1i64 }
+        assert nested_res is .Err(_)
+        assert db.is_in_transaction()
+        // Outer tx still commits cleanly and stats.rollbacks was not incremented by failed BEGIN
+        assert stats.rollbacks == 3u64
+        let _ = db.exec("COMMIT")?
+
+        let final_rs = db.query("SELECT COUNT(*), SUM(balance_cents) FROM accounts")?
+        assert row_opt_i64(final_rs.rows[0u64], 0u64) == Option.Some(3i64)
+        assert row_opt_i64(final_rs.rows[0u64], 1u64) == Option.Some(2250i64)
+    }
+}
+
+test "cl-7f30: row_opt_i64 and stmt_col_opt_i64 keep NULL and non-int distinct from zero" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let _ = db.exec(
+            "CREATE TABLE typed_vals (c_null INTEGER, c_zero INTEGER, c_neg INTEGER, c_pos INTEGER, c_txt TEXT, c_real REAL, c_blob BLOB)",
+        )?
+        let blob = bsqlite.OwnedVal.Blob([0x01u8, 0x02u8, 0x03u8])
+        let _ = db.exec_params(
+            "INSERT INTO typed_vals VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            [
+                sql_null(),
+                sql_int(0i64),
+                sql_int(-42_000i64),
+                sql_int(9_007_199_254_740_991i64),
+                sql_text("123"),
+                sql_real(1.5),
+                move blob,
+            ],
+        )?
+
+        // Verify OutRow accessor (row_opt_i64)
+        let rs = db.query("SELECT c_null, c_zero, c_neg, c_pos, c_txt, c_real, c_blob FROM typed_vals")?
+        assert rs.rows.len() == 1u64
+        let r = rs.rows[0u64]
+        assert row_opt_i64(r, 0u64).is_none()
+        assert row_opt_i64(r, 1u64) == Option.Some(0i64)
+        assert row_opt_i64(r, 2u64) == Option.Some(-42_000i64)
+        assert row_opt_i64(r, 3u64) == Option.Some(9_007_199_254_740_991i64)
+        assert row_opt_i64(r, 4u64).is_none()
+        assert row_opt_i64(r, 5u64).is_none()
+        assert row_opt_i64(r, 6u64).is_none()
+        assert row_opt_i64(r, 7u64).is_none()
+        assert row_opt_i64(r, 99u64).is_none()
+        // Contrast with coercing row_i64: NULL -> 0, "123" -> 123, 1.5 -> 1
+        assert row_i64(r, 0u64) == 0i64
+        assert row_i64(r, 4u64) == 123i64
+        assert row_i64(r, 5u64) == 1i64
+
+        // Verify direct zero-OutRow Statement accessor (stmt_col_opt_i64)
+        let st = db.prepare("SELECT c_null, c_zero, c_neg, c_pos, c_txt, c_real, c_blob FROM typed_vals")?
+        let check_res = try {
+            assert st.step(mut db)? is .Row
+            assert stmt_col_opt_i64(st, 0u32)?.is_none()
+            assert stmt_col_opt_i64(st, 1u32)? == Option.Some(0i64)
+            assert stmt_col_opt_i64(st, 2u32)? == Option.Some(-42_000i64)
+            assert stmt_col_opt_i64(st, 3u32)? == Option.Some(9_007_199_254_740_991i64)
+            assert stmt_col_opt_i64(st, 4u32)?.is_none()
+            assert stmt_col_opt_i64(st, 5u32)?.is_none()
+            assert stmt_col_opt_i64(st, 6u32)?.is_none()
+            assert stmt_col_opt_i64(st, 7u32)?.is_none()
+            assert stmt_col_opt_i64(st, 99u32)?.is_none()
+        }
+        finish_statement_quiet(move st, mut db)
+        let _ = check_res?
+    }
+}
+
+test "cl-ab86: PreparedTx commit, rollback and busy contention retry telemetry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bk-sqlite-ptx-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "ptx.db")
+
+        {
+            let db = open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db)
+            setup_tx_table(mut db)?
+
+            let ptx = PreparedTx.prepare(mut db)?
+            defer PreparedTx.finish(move ptx, mut db)
+            let stats = BusyStats {}
+
+            let id1 = ptx.with_immediate_tx(mut db, mut stats) { mut d =>
+                let _ = d.exec_params(
+                    "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                    [sql_int(1i64), sql_text("ptx-ok"), sql_int(700i64)],
+                )?
+                d.last_insert_rowid()
+            }?
+            assert id1 == 1i64
+            assert stats.transactions == 1u64
+            assert stats.rollbacks == 0u64
+
+            let rb_caught: i64 = try {
+                let _ = ptx.with_immediate_tx(mut db, mut stats) { mut d =>
+                    let _ = d.exec_params(
+                        "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                        [sql_int(2i64), sql_text("ptx-rb"), sql_int(100i64)],
+                    )?
+                    fail TxDomainErr.BudgetExceeded { limit_cents: 50i64 }
+                }?
+                0i64
+            } catch {
+                TxDomainErr.BudgetExceeded { limit_cents } => limit_cents
+                _ => ?
+            }
+            assert rb_caught == 50i64
+            assert stats.transactions == 1u64
+            assert stats.rollbacks == 1u64
+            assert !db.is_in_transaction()
+
+            let ptx_res_err: Result<i64, str> = ptx.with_immediate_tx_result(mut db, mut stats) { mut d =>
+                let _ = d.exec_params(
+                    "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                    [sql_int(3i64), sql_text("ptx-res-rb"), sql_int(100i64)],
+                )?
+                Result.Err("ptx_rejected")
+            }?
+            assert ptx_res_err == Result.Err("ptx_rejected")
+            assert stats.transactions == 1u64
+            assert stats.rollbacks == 2u64
+            assert !db.is_in_transaction()
+        }
+
+        // Contention test: with_immediate_tx retries on Busy and succeeds once holder commits
+        let lock_flag = std.path.join(dir.path(), "locked.flag")
+        let stats2 = BusyStats {}
+        scope {
+            let holder = fork {
+                let db1 = open_wal_db(db_path)?
+                defer bsqlite.Database.close(move db1)
+                let _ = db1.exec("BEGIN IMMEDIATE")?
+                let _ = db1.exec_params(
+                    "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                    [sql_int(20i64), sql_text("holder"), sql_int(100i64)],
+                )?
+                let _w = try std.sys.Fs.write(lock_flag, [1u8])
+                std.time.sleep(std.time.millis(60i64))
+                let _ = db1.exec("COMMIT")?
+            }
+            let waited = 0i64
+            while waited < 2_000i64 {
+                if (std.sys.Fs.exists(lock_flag) ?? false) { break }
+                std.time.sleep(std.time.millis(2i64))
+                waited += 2i64
+            }
+            let contender_res = try {
+                let db2 = open_wal_db(db_path)?
+                defer bsqlite.Database.close(move db2)
+                db2.set_busy_timeout(std.time.millis(1i64))
+                let _ = db2.exec("PRAGMA busy_timeout=1")?
+                with_immediate_tx(mut db2, mut stats2) { mut d =>
+                    let _ = d.exec_params(
+                        "INSERT INTO accounts (id, name, balance_cents) VALUES (?1, ?2, ?3)",
+                        [sql_int(21i64), sql_text("contender"), sql_int(200i64)],
+                    )?
+                    21i64
+                }?
+            }
+            let _ = std.tasks.Task.join(move holder)
+            assert contender_res? == 21i64
+        }
+        assert stats2.transactions == 1u64
+        assert stats2.retries >= 1u64
+        assert stats2.total_backoff_ms >= 1u64
+
+        let verify = open_wal_db(db_path)?
+        defer bsqlite.Database.close(move verify)
+        let rs = verify.query("SELECT COUNT(*), SUM(balance_cents) FROM accounts")?
+        assert row_opt_i64(rs.rows[0u64], 0u64) == Option.Some(3i64)
+        assert row_opt_i64(rs.rows[0u64], 1u64) == Option.Some(1_000i64)
+    }
+}
+
+test "bench: with_immediate_tx 1k txs and 50k nullable int decodes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-sqlite-bench-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db(std.path.join(dir.path(), "bench.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let _ = db.exec("CREATE TABLE bench_tx (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT)")?
+
+        // 1a. 1,000 closure transactions on WAL DB via with_immediate_tx (exec_params)
+        let stats = BusyStats {}
+        let t0 = std.sys.Clock.now()
+        let i = 0i64
+        while i < 1_000i64 {
+            let v = i
+            let _ = with_immediate_tx(mut db, mut stats) { mut d =>
+                let val_b = if v % 2i64 == 0i64 { sql_int(v * 10i64) } else { sql_null() }
+                let _ = d.exec_params(
+                    "INSERT INTO bench_tx (id, a, b, c) VALUES (?1, ?2, ?3, ?4)",
+                    [sql_int(v), sql_int(v), val_b, sql_text("123")],
+                )?
+            }?
+            i += 1i64
+        }
+        let tx_ns = std.sys.Clock.now() - t0
+        assert stats.transactions == 1_000u64
+
+        // 1b. 1,000 closure transactions on WAL DB via PreparedTx + prepared INSERT
+        let ptx = PreparedTx.prepare(mut db)?
+        defer PreparedTx.finish(move ptx, mut db)
+        let ins_st = db.prepare("INSERT INTO bench_tx (id, a, b, c) VALUES (?1, ?2, ?3, ?4)")?
+        let stats_p = BusyStats {}
+        let t0b = std.sys.Clock.now()
+        let ptx_res = try {
+            let j = 1_000i64
+            while j < 2_000i64 {
+                let v = j
+                let _ = ptx.with_immediate_tx(mut db, mut stats_p) { mut d =>
+                    let val_b = if v % 2i64 == 0i64 { sql_int(v * 10i64) } else { sql_null() }
+                    ins_st.reset(mut d)?
+                    ins_st.bind(1u32, sql_int(v))?
+                    ins_st.bind(2u32, sql_int(v))?
+                    ins_st.bind(3u32, val_b)?
+                    ins_st.bind(4u32, sql_text("123"))?
+                    while ins_st.step(mut d)? is .Row { () }
+                }?
+                j += 1i64
+            }
+        }
+        let ptx_ns = std.sys.Clock.now() - t0b
+        finish_statement_quiet(move ins_st, mut db)
+        let _ = ptx_res?
+        assert stats_p.transactions == 1_000u64
+
+        // 2. 150,000 nullable column decodes via row_opt_i64 (50 passes x 1,000 rows x 3 cols)
+        let rs = db.query("SELECT a, b, c FROM bench_tx WHERE id < 1000")?
+        assert rs.rows.len() == 1_000u64
+        let t1 = std.sys.Clock.now()
+        let sum_row: i64 = 0i64
+        let nulls_row: u64 = 0u64
+        let pass = 0i64
+        while pass < 50i64 {
+            for r in rs.rows {
+                if row_opt_i64(r, 0u64) is .Some(n) { sum_row += n }
+                if row_opt_i64(r, 1u64) is .Some(n) { sum_row += n } else { nulls_row += 1u64 }
+                if row_opt_i64(r, 2u64) is .Some(n) { sum_row += n } else { nulls_row += 1u64 }
+            }
+            pass += 1i64
+        }
+        let row_opt_ns = std.sys.Clock.now() - t1
+
+        // 3. 50,000 rows (150,000 nullable column decodes) via stmt_col_opt_i64
+        let st = db.prepare("SELECT a, b, c FROM bench_tx WHERE id < 1000")?
+        let t2 = std.sys.Clock.now()
+        let sum_stmt: i64 = 0i64
+        let nulls_stmt: u64 = 0u64
+        let st_res = try {
+            let p2 = 0i64
+            while p2 < 50i64 {
+                st.reset(mut db)?
+                while st.step(mut db)? is .Row {
+                    if stmt_col_opt_i64(st, 0u32)? is .Some(n) { sum_stmt += n }
+                    if stmt_col_opt_i64(st, 1u32)? is .Some(n) { sum_stmt += n } else { nulls_stmt += 1u64 }
+                    if stmt_col_opt_i64(st, 2u32)? is .Some(n) { sum_stmt += n } else { nulls_stmt += 1u64 }
+                }
+                p2 += 1i64
+            }
+        }
+        let stmt_opt_ns = std.sys.Clock.now() - t2
+        finish_statement_quiet(move st, mut db)
+        let _ = st_res?
+
+        assert sum_row == sum_stmt
+        assert nulls_row == nulls_stmt
+        assert nulls_row == 75_000u64
+
+        std.sys.Stdio.eprintln(
+            "BENCH_SQLITE tx_1k_us=${tx_ns / 1_000u64} ptx_1k_us=${ptx_ns / 1_000u64} row_opt_150k_us=${row_opt_ns / 1_000u64} stmt_opt_150k_us=${stmt_opt_ns / 1_000u64}",
+        )
+    }
+}

@@ -33,16 +33,25 @@ pub enum CircuitState {
     HalfOpen,
 }
 
+@derive(Copy, Eq, Show)
+pub struct ProbeDecision {
+    pub allowed: bool
+    pub is_probe: bool
+    pub retry_after_ms: i64
+}
+
 @derive(Eq, Show)
 pub struct CircuitBreaker {
     pub failure_threshold: u32
     pub recovery_ms: i64
     pub half_open_successes: u32
     pub half_open_max_probes: u32 = 1u32
+    pub half_open_probe_timeout_ms: i64 = 0i64
     priv current_state: CircuitState
     priv consecutive_failures: u32
     priv consecutive_half_open_ok: u32
     priv half_open_in_flight: u32 = 0u32
+    priv half_open_probe_started_ms: i64 = 0i64
     priv opened_at_ms: i64
 }
 
@@ -81,6 +90,23 @@ priv fn has_elapsed_i64(start_ms: i64, now_ms: i64, duration_ms: i64) -> bool {
     }
     let neg_part = 0i64 - (start_ms + 1i64)
     now_ms >= duration_ms || neg_part >= duration_ms - now_ms - 1i64
+}
+
+/// Computes exact remaining milliseconds until `start_ms + duration_ms` is reached from `now_ms`.
+/// Returns `0i64` if already elapsed; otherwise returns `>= 1i64` without intermediate i64 overflow.
+priv fn remaining_until_i64(start_ms: i64, now_ms: i64, duration_ms: i64) -> i64 {
+    if has_elapsed_i64(start_ms, now_ms, duration_ms) { return 0i64 }
+    if now_ms < start_ms {
+        let skew = sat_sub_i64(start_ms, now_ms)
+        let rem = sat_add_i64(duration_ms, skew)
+        return if rem > 0i64 { rem } else { 1i64 }
+    }
+    if start_ms >= 0i64 || now_ms < 0i64 {
+        let elapsed = now_ms - start_ms
+        return duration_ms - elapsed
+    }
+    let neg_part = 0i64 - (start_ms + 1i64)
+    duration_ms - now_ms - neg_part - 1i64
 }
 
 pub fn TokenBucket.new(capacity: f64, refill_per_sec: f64, now_ms: i64) -> TokenBucket {
@@ -185,10 +211,12 @@ pub fn CircuitBreaker.new(
         recovery_ms: rec,
         half_open_successes: ho,
         half_open_max_probes: 1u32,
+        half_open_probe_timeout_ms: 0i64,
         current_state: .Closed,
         consecutive_failures: 0u32,
         consecutive_half_open_ok: 0u32,
         half_open_in_flight: 0u32,
+        half_open_probe_started_ms: 0i64,
         opened_at_ms: 0i64,
     }
 }
@@ -199,27 +227,80 @@ pub fn CircuitBreaker.state(cb: CircuitBreaker) -> CircuitState {
 }
 
 @inline
-pub fn CircuitBreaker.allow_request(mut cb: CircuitBreaker, now_ms: i64) -> bool {
+priv fn cb_probe_timed_out(cb: CircuitBreaker, now_ms: i64) -> bool {
+    cb.half_open_in_flight > 0u32
+        && cb.half_open_probe_timeout_ms > 0i64
+        && has_elapsed_i64(cb.half_open_probe_started_ms, now_ms, cb.half_open_probe_timeout_ms)
+}
+
+/// Returns remaining ms until the breaker can admit a request (`0i64` when Closed or probe slot free,
+/// remaining recovery ms when Open, `1i64` when HalfOpen probe slots are saturated).
+@inline
+pub fn CircuitBreaker.retry_after_ms(cb: CircuitBreaker, now_ms: i64) -> i64 {
     let max_probes = if cb.half_open_max_probes > 0u32 { cb.half_open_max_probes } else { 1u32 }
     match cb.current_state {
-        .Closed => true
+        .Closed => 0i64
+        .Open => remaining_until_i64(cb.opened_at_ms, now_ms, cb.recovery_ms)
         .HalfOpen => {
+            if cb.half_open_in_flight < max_probes || cb_probe_timed_out(cb, now_ms) {
+                0i64
+            } else {
+                1i64
+            }
+        }
+    }
+}
+
+/// Checks whether a request is allowed, returning whether it holds a half-open probe slot
+/// and the exact `retry_after_ms` when denied. Reclaims timed-out half-open probes automatically.
+@inline
+pub fn CircuitBreaker.allow_with_info(mut cb: CircuitBreaker, now_ms: i64) -> ProbeDecision {
+    let max_probes = if cb.half_open_max_probes > 0u32 { cb.half_open_max_probes } else { 1u32 }
+    match cb.current_state {
+        .Closed => ProbeDecision { allowed: true, is_probe: false, retry_after_ms: 0i64 }
+        .HalfOpen => {
+            if cb_probe_timed_out(cb, now_ms) {
+                cb.half_open_in_flight = 0u32
+                cb.half_open_probe_started_ms = 0i64
+            }
             if cb.half_open_in_flight < max_probes {
                 cb.half_open_in_flight += 1u32
-                true
+                if cb.half_open_in_flight == 1u32 || now_ms > cb.half_open_probe_started_ms {
+                    cb.half_open_probe_started_ms = now_ms
+                }
+                ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
             } else {
-                false
+                ProbeDecision { allowed: false, is_probe: false, retry_after_ms: 1i64 }
             }
         }
         .Open => {
-            if has_elapsed_i64(cb.opened_at_ms, now_ms, cb.recovery_ms) {
+            let rem = remaining_until_i64(cb.opened_at_ms, now_ms, cb.recovery_ms)
+            if rem == 0i64 {
                 cb.current_state = .HalfOpen
                 cb.consecutive_half_open_ok = 0u32
                 cb.half_open_in_flight = 1u32
-                true
+                cb.half_open_probe_started_ms = now_ms
+                ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
             } else {
-                false
+                ProbeDecision { allowed: false, is_probe: false, retry_after_ms: rem }
             }
+        }
+    }
+}
+
+@inline
+pub fn CircuitBreaker.allow_request(mut cb: CircuitBreaker, now_ms: i64) -> bool {
+    cb.allow_with_info(now_ms).allowed
+}
+
+/// Releases an in-flight half-open probe slot when a probe is cancelled or abandoned,
+/// saturating at `0u32` so the breaker never wedges in `HalfOpen`.
+@inline
+pub fn CircuitBreaker.release_probe(mut cb: CircuitBreaker) {
+    if cb.current_state is .HalfOpen && cb.half_open_in_flight > 0u32 {
+        cb.half_open_in_flight -= 1u32
+        if cb.half_open_in_flight == 0u32 {
+            cb.half_open_probe_started_ms = 0i64
         }
     }
 }
@@ -232,12 +313,14 @@ pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker) {
         }
         .HalfOpen => {
             if cb.half_open_in_flight > 0u32 { cb.half_open_in_flight -= 1u32 }
+            if cb.half_open_in_flight == 0u32 { cb.half_open_probe_started_ms = 0i64 }
             if cb.consecutive_half_open_ok < U32_MAX { cb.consecutive_half_open_ok += 1u32 }
             if cb.consecutive_half_open_ok >= cb.half_open_successes {
                 cb.current_state = .Closed
                 cb.consecutive_failures = 0u32
                 cb.consecutive_half_open_ok = 0u32
                 cb.half_open_in_flight = 0u32
+                cb.half_open_probe_started_ms = 0i64
             }
         }
         .Open => ()
@@ -253,6 +336,7 @@ pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: i64) {
                 cb.current_state = .Open
                 cb.opened_at_ms = now_ms
                 cb.half_open_in_flight = 0u32
+                cb.half_open_probe_started_ms = 0i64
             }
         }
         .HalfOpen => {
@@ -260,6 +344,7 @@ pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: i64) {
             cb.opened_at_ms = now_ms
             cb.consecutive_half_open_ok = 0u32
             cb.half_open_in_flight = 0u32
+            cb.half_open_probe_started_ms = 0i64
         }
         .Open => {
             if now_ms > cb.opened_at_ms {

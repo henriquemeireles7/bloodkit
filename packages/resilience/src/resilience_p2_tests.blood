@@ -1,0 +1,325 @@
+namespace bloodkit.resilience
+
+test "CircuitBreaker release_probe, allow_with_info, retry_after_ms, and probe timeout" {
+    let cb = CircuitBreaker.new(2u32, 5000i64, 2u32)
+    // Closed: allowed, not a probe, retry_after_ms == 0
+    assert cb.retry_after_ms(1000i64) == 0i64
+    let d_closed = cb.allow_with_info(1000i64)
+    assert d_closed == ProbeDecision { allowed: true, is_probe: false, retry_after_ms: 0i64 }
+    // release_probe in Closed is a safe no-op
+    cb.release_probe()
+
+    // Trip Open at t=1200
+    cb.record_failure(1000i64)
+    cb.record_failure(1200i64)
+    assert cb.state() == .Open
+    // release_probe in Open is a safe no-op
+    cb.release_probe()
+
+    // Open: exact retry_after_ms countdown and backward skew handling
+    assert cb.retry_after_ms(1200i64) == 5000i64
+    assert cb.retry_after_ms(4000i64) == 2200i64
+    assert cb.retry_after_ms(6199i64) == 1i64
+    assert cb.retry_after_ms(6200i64) == 0i64
+    assert cb.retry_after_ms(200i64) == 6000i64
+    let d_open = cb.allow_with_info(4000i64)
+    assert d_open == ProbeDecision { allowed: false, is_probe: false, retry_after_ms: 2200i64 }
+
+    // Transition Open -> HalfOpen admits 1 probe; subsequent requests blocked with retry_after_ms == 1
+    let d_probe1 = cb.allow_with_info(6200i64)
+    assert d_probe1 == ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
+    assert cb.state() == .HalfOpen
+    assert cb.retry_after_ms(6201i64) == 1i64
+    let d_full = cb.allow_with_info(6201i64)
+    assert d_full == ProbeDecision { allowed: false, is_probe: false, retry_after_ms: 1i64 }
+
+    // Abandoned/cancelled probe released via release_probe() unblocks HalfOpen immediately
+    cb.release_probe()
+    // Extra release_probe() saturates safely at 0u32
+    cb.release_probe()
+    assert cb.state() == .HalfOpen
+    assert cb.retry_after_ms(6202i64) == 0i64
+    let d_probe2 = cb.allow_with_info(6202i64)
+    assert d_probe2 == ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
+    cb.record_success()
+    assert cb.state() == .HalfOpen
+    assert cb.allow_with_info(6203i64).is_probe
+    cb.record_success()
+    assert cb.state() == .Closed
+
+    // Optional half_open_probe_timeout_ms automatically reclaims stale probe slot
+    let cbt = CircuitBreaker.new(1u32, 1000i64, 1u32)
+    cbt.half_open_probe_timeout_ms = 2500i64
+    cbt.record_failure(1000i64)
+    assert cbt.allow_with_info(2000i64) == ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
+    // Before timeout (2000 + 2500 = 4500): blocked
+    assert cbt.retry_after_ms(4499i64) == 1i64
+    assert !cbt.allow_request(4499i64)
+    // At exact timeout 4500: retry_after_ms is 0 and stale slot is reclaimed automatically
+    assert cbt.retry_after_ms(4500i64) == 0i64
+    let d_reclaimed = cbt.allow_with_info(4500i64)
+    assert d_reclaimed == ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
+    // Fresh probe now holds the slot until 7000
+    assert !cbt.allow_request(4501i64)
+    cbt.record_success()
+    assert cbt.state() == .Closed
+
+    // Multi-probe timeout reclamation with half_open_max_probes = 2
+    let cbt2 = CircuitBreaker.new(1u32, 1000i64, 2u32)
+    cbt2.half_open_max_probes = 2u32
+    cbt2.half_open_probe_timeout_ms = 3000i64
+    cbt2.record_failure(100i64)
+    assert cbt2.allow_with_info(1100i64).is_probe
+    assert cbt2.allow_with_info(1200i64).is_probe
+    assert !cbt2.allow_request(4199i64)
+    assert cbt2.allow_with_info(4200i64).is_probe
+    assert cbt2.allow_with_info(4201i64).is_probe
+    assert !cbt2.allow_request(4202i64)
+
+    // Near i64::MAX Open retry_after_ms does not overflow
+    let cb_max = CircuitBreaker.new(1u32, 5000i64, 1u32)
+    cb_max.record_failure(9_223_372_036_854_775_000i64)
+    assert cb_max.retry_after_ms(9_223_372_036_854_775_807i64) == 4193i64
+    assert cb_max.allow_with_info(9_223_372_036_854_775_807i64) == ProbeDecision {
+        allowed: false,
+        is_probe: false,
+        retry_after_ms: 4193i64,
+    }
+}
+
+test "KeyedSlidingWindow per-key isolation, exact retry_after_ms, and LRU bounded max_keys" {
+    let kw = KeyedSlidingWindow.new(2u64, 1000i64, 3u64)
+    assert kw.key_count() == 0u64
+
+    // Per-key isolation + remaining countdown
+    let a1 = kw.allow("alice", 100i64)
+    assert a1 == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    let a2 = kw.allow("alice", 400i64)
+    assert a2 == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    let a3 = kw.allow("alice", 600i64)
+    // oldest is 100; 100 + 1000 - 600 = 500
+    assert a3 == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 500i64 }
+    let a4 = kw.allow("alice", 1099i64)
+    assert a4 == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 1i64 }
+
+    // Bob is completely unaffected by Alice
+    let b1 = kw.allow("bob", 600i64)
+    assert b1 == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 2u64
+
+    // At 1100ms, Alice's 100ms hit expires (1100 - 1000 = 100)
+    let a5 = kw.allow("alice", 1100i64)
+    assert a5 == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    // Next rejection for Alice uses new oldest=400 -> 400 + 1000 - 1150 = 250
+    let a6 = kw.allow("alice", 1150i64)
+    assert a6 == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 250i64 }
+
+    // Fill to max_keys = 3: LRU order is now carol (MRU) -> alice -> bob (LRU)
+    assert kw.allow("carol", 1200i64).ok
+    assert kw.key_count() == 3u64
+    // Touch bob so LRU order becomes bob -> carol -> alice (LRU)
+    assert kw.allow("bob", 1210i64).ok
+    // Add dave at 1220: none expired, so alice (LRU) must be evicted!
+    assert kw.allow("dave", 1220i64).ok
+    assert kw.key_count() == 3u64
+    // Bob is still tracked and already at 2/2 (600 and 1210 active at 1230) -> denied!
+    assert !kw.allow("bob", 1230i64).ok
+    // Carol is still tracked (1200 active) -> remaining 0 on 2nd hit
+    let c2 = kw.allow("carol", 1240i64)
+    assert c2 == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+
+    // Expired keys are pruned BEFORE evicting live LRU keys when at max_keys
+    let kw2 = KeyedSlidingWindow.new(1u64, 500i64, 2u64)
+    assert kw2.allow("old_key", 100i64).ok
+    assert kw2.allow("live_key", 900i64).ok
+    assert kw2.key_count() == 2u64
+    // At t=1000 (cutoff=500), old_key (100) is expired while live_key (900) is still active.
+    // Adding fresh_key must prune old_key and KEEP live_key!
+    assert kw2.allow("fresh_key", 1000i64).ok
+    assert kw2.key_count() == 2u64
+    let live_chk = kw2.allow("live_key", 1000i64)
+    assert live_chk == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 400i64 }
+
+    // Edge cases: limit == 0 fails closed with zero keys stored; invalid args normalize safely
+    let kw0 = KeyedSlidingWindow.new(0u64, -50i64, 0u64)
+    assert kw0.window_ms == 1i64 && kw0.max_keys == 1u64
+    assert kw0.allow("x", 100i64) == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 1i64 }
+    assert kw0.key_count() == 0u64
+
+    // Backward clock skew preserves sorted eviction and accurate retry_after_ms
+    let kw_skew = KeyedSlidingWindow.new(2u64, 1000i64, 4u64)
+    assert kw_skew.allow("k", 1000i64).ok
+    assert kw_skew.allow("k", 500i64).ok
+    let sk_deny = kw_skew.allow("k", 1200i64)
+    // oldest is 500 -> 500 + 1000 - 1200 = 300
+    assert sk_deny == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 300i64 }
+    assert kw_skew.allow("k", 1500i64).ok
+
+    // High-limit dynamic ring path (limit > 64 triggers ring growth + LRU eviction)
+    let kw_big = KeyedSlidingWindow.new(80u64, 1000i64, 2u64)
+    let h: i64 = 0i64
+    while h < 80i64 {
+        let dec = kw_big.allow("heavy", 1000i64 + h)
+        assert dec.ok && dec.remaining == (79i64 - h).to_u64()
+        h += 1i64
+    }
+    let big_deny = kw_big.allow("heavy", 1100i64)
+    // oldest=1000 -> 1000 + 1000 - 1100 = 900
+    assert big_deny == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 900i64 }
+    assert kw_big.allow("other", 1100i64).ok
+    assert kw_big.allow("third", 1101i64).ok
+    assert kw_big.key_count() == 2u64
+}
+
+test "parse_retry_after_ms and retry_after_ms: delta-seconds, IMF-fixdate, leap years, and malformed inputs" {
+    let base_now: i64 = 1_445_412_420_000i64 // 2015-10-21T07:27:00.000Z (60s before 07:28:00)
+
+    // Delta-seconds
+    assert parse_retry_after_ms("120", base_now, 0u64) == 120_000u64
+    assert retry_after_ms(" 5 ", base_now, 0u64) == 5_000u64
+    assert parse_retry_after_ms("0", base_now, 0u64) == 0u64
+    assert parse_retry_after_ms("007", base_now, 0u64) == 7_000u64
+    // Clamping to custom max_ms and default 1-day cap (86_400_000)
+    assert parse_retry_after_ms("120", base_now, 30_000u64) == 30_000u64
+    assert parse_retry_after_ms("100000", base_now, 0u64) == 86_400_000u64
+    // Overflow digit strings clamp safely without panic or wrap
+    assert parse_retry_after_ms("99999999999999999999999999999", base_now, 0u64) == 86_400_000u64
+    assert parse_retry_after_ms("18446744073709551616", base_now, 5_000u64) == 5_000u64
+    assert parse_retry_after_ms("1", base_now, 500u64) == 500u64
+
+    // HTTP IMF-fixdate (RFC 9110 canonical example: 2015-10-21T07:28:00Z = 1_445_412_480_000 ms)
+    assert parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT", base_now, 0u64) == 60_000u64
+    assert retry_after_ms("  Wed, 21 Oct 2015 07:28:00 GMT  ", base_now, 0u64) == 60_000u64
+    // Clamped to max_ms
+    assert parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT", base_now, 15_000u64) == 15_000u64
+    // Exact present and past return 0
+    assert parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT", 1_445_412_480_000i64, 0u64) == 0u64
+    assert parse_retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT", 1_445_412_480_001i64, 0u64) == 0u64
+    // Far future clamps to default 1-day cap and handles extreme negative now_unix_ms without i64 overflow
+    assert parse_retry_after_ms("Fri, 31 Dec 9999 23:59:59 GMT", -9_223_372_036_854_775_807i64 - 1i64, 0u64) == 86_400_000u64
+
+    // Leap years: 2024 (div 4) valid, 2000 (div 400) valid, 2100 (div 100) invalid, 2023 invalid
+    let feb29_2024_ms: i64 = 1_709_164_800_000i64 // 2024-02-29T00:00:00Z
+    assert parse_retry_after_ms("Thu, 29 Feb 2024 00:00:00 GMT", feb29_2024_ms - 10_000i64, 0u64) == 10_000u64
+    let feb29_2000_ms: i64 = 951_782_400_000i64 // 2000-02-29T00:00:00Z
+    assert parse_retry_after_ms("Tue, 29 Feb 2000 00:00:00 GMT", feb29_2000_ms - 5_000i64, 0u64) == 5_000u64
+    assert parse_retry_after_ms("Mon, 29 Feb 2100 00:00:00 GMT", 0i64, 0u64) == 0u64
+    assert parse_retry_after_ms("Wed, 29 Feb 2023 00:00:00 GMT", 0i64, 0u64) == 0u64
+
+    // Day-of-month and time-of-day bounds
+    assert parse_retry_after_ms("Wed, 31 Apr 2025 00:00:00 GMT", 0i64, 0u64) == 0u64
+    assert parse_retry_after_ms("Wed, 00 Jan 2025 00:00:00 GMT", 0i64, 0u64) == 0u64
+    assert parse_retry_after_ms("Wed, 21 Oct 2025 24:00:00 GMT", 0i64, 0u64) == 0u64
+    assert parse_retry_after_ms("Wed, 21 Oct 2025 23:60:00 GMT", 0i64, 0u64) == 0u64
+    assert parse_retry_after_ms("Wed, 21 Oct 2025 23:59:60 GMT", 0i64, 0u64) == 0u64
+
+    // Malformed, wrong timezone/case, non-printable ASCII, and control bytes all return 0
+    for bad in [
+        "",
+        "   ",
+        "-5",
+        "+5",
+        "1.5",
+        "12s",
+        "1 2",
+        "9999999999999999999999999x",
+        "\t5",
+        "5\r\n",
+        "5\x00",
+        "5\x1b",
+        "5\x7f",
+        "Wed, 21 Oct 2015 07:28:00 UTC",
+        "Wed, 21 Oct 2015 07:28:00 gmt",
+        "wed, 21 Oct 2015 07:28:00 GMT",
+        "Xyz, 21 Oct 2015 07:28:00 GMT",
+        "Wed, 21 Foo 2015 07:28:00 GMT",
+        "Wed, 21 Oct 2015 07:28:00 GMT\n",
+        "Wed, 21 Oct 2015 07:28:00 GMT!",
+    ] {
+        assert parse_retry_after_ms(bad, base_now, 0u64) == 0u64
+    }
+    let non_ascii_bytes: Vec<u8> = [0x35u8, 0xC2u8, 0xA0u8]
+    let non_ascii_str = std.text.from_utf8_lossy(non_ascii_bytes.view_of())
+    assert parse_retry_after_ms(non_ascii_str, base_now, 0u64) == 0u64
+}
+
+priv fn sort_u64_5(mut xs: Vec<u64>) -> u64 {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let v = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > v {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = v
+        i += 1u64
+    }
+    xs[xs.len() / 2u64]
+}
+
+test "bench KeyedSlidingWindow and retry_after_ms throughput" {
+    provide { std.sys.Host } {
+        let keys: Vec<str> = Vec.with_capacity(256u64)
+        let k: u64 = 0u64
+        while k < 256u64 {
+            keys.push("tenant-key-${k}")
+            k += 1u64
+        }
+        let deltas: Vec<str> = [" 120 ", "5", " 3600 ", "42"]
+        let dates: Vec<str> = [
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "Thu, 29 Feb 2024 12:30:45 GMT",
+            "Mon, 15 Jan 2024 00:05:10 GMT",
+            "Sun, 31 Dec 2023 23:59:59 GMT",
+        ]
+        let bases: Vec<i64> = [
+            1_445_412_420_000i64,
+            1_709_209_800_000i64,
+            1_705_277_000_000i64,
+            1_704_067_100_000i64,
+        ]
+
+        let kw_samples: Vec<u64> = Vec.with_capacity(5u64)
+        let ra_samples: Vec<u64> = Vec.with_capacity(5u64)
+        let run: u64 = 0u64
+        while run < 5u64 {
+            let kw = KeyedSlidingWindow.new(32u64, 1_000i64, 256u64)
+            let t0 = std.sys.Clock.now()
+            let allowed_count: u64 = 0u64
+            let i: u64 = 0u64
+            while i < 50_000u64 {
+                let key = keys[i & 255u64]
+                let dec = kw.allow(key, (i / 2u64).to_i64())
+                if dec.ok { allowed_count += 1u64 }
+                i += 1u64
+            }
+            let kw_ns = std.sys.Clock.now() - t0
+            assert allowed_count > 0u64 && kw.key_count() == 256u64
+            kw_samples.push(kw_ns)
+
+            let t1 = std.sys.Clock.now()
+            let sum_ms: u64 = 0u64
+            let j: u64 = 0u64
+            while j < 50_000u64 {
+                let slot = j & 3u64
+                let jitter = (j & 255u64).to_i64()
+                sum_ms += retry_after_ms(deltas[slot], bases[slot] + jitter, 0u64)
+                sum_ms += retry_after_ms(dates[slot], bases[slot] + jitter, 0u64)
+                j += 1u64
+            }
+            let ra_ns = std.sys.Clock.now() - t1
+            assert sum_ms > 0u64
+            ra_samples.push(ra_ns)
+            run += 1u64
+        }
+
+        let kw_med_ns = sort_u64_5(mut kw_samples)
+        let ra_med_ns = sort_u64_5(mut ra_samples)
+        let kw_us = kw_med_ns / 1_000u64
+        let kw_ns_op = kw_med_ns / 50_000u64
+        let ra_us = ra_med_ns / 1_000u64
+        let ra_ns_op = ra_med_ns / 100_000u64
+        let _ = try std.sys.Stdio.write_out("BENCH_MEDIAN kw_50k_us=${kw_us} kw_ns_per_op=${kw_ns_op} ra_100k_us=${ra_us} ra_ns_per_op=${ra_ns_op}\n")
+    }
+}

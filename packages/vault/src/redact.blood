@@ -34,22 +34,11 @@ const REDACT_TRIGGER_LUT: [u8; 256] = [
     0u8, 1u8, 4u8, 0u8, 0u8, 8u8, 0u8, 16u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8,
     // 112..127 (112='p'[16], 114='r'[16], 115='s'[16], 119='w'[16], 120='x'[1|16=17])
     16u8, 0u8, 16u8, 16u8, 0u8, 0u8, 0u8, 16u8, 17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 128..143
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 144..159
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 160..175
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 176..191
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 192..207
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 208..223
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 224..239
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 240..255
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 128..255 (non-ASCII UTF-8 bytes: never secret triggers)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 ]
 
 // 2nd-byte bitmask LUT sharing the exact same 6 trigger bits as REDACT_TRIGGER_LUT.
@@ -65,28 +54,17 @@ const REDACT_SECOND_LUT: [u8; 256] = [
     32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     // 64..79 (65='A'[4], 69='E'[1|4=5], 73='I'[1|16=17], 75='K'[16])
     0u8, 4u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 17u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8,
-    // 80..95 (80='P'[1], 83='S'[16])
-    1u8, 0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 80..95 (80='P'[1], 83='S'[16], 85='U'[1])
+    1u8, 0u8, 0u8, 16u8, 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
     // 96..111 (97='a'[4|16=20], 101='e'[1|4=5], 104='h'[16], 105='i'[1|16=17], 107='k'[16], 108='l'[16], 111='o'[16])
     0u8, 20u8, 0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 16u8, 17u8, 0u8, 16u8, 16u8, 0u8, 0u8, 16u8,
-    // 112..127 (112='p'[1], 121='y'[8])
-    1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 128..143
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 144..159
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 160..175
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 176..191
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 192..207
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 208..223
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 224..239
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
-    // 240..255
-    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 112..127 (112='p'[1], 117='u'[1], 121='y'[8])
+    1u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 128..255 (non-ASCII UTF-8 bytes)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 ]
 
 @inline
@@ -185,32 +163,79 @@ priv fn is_param_val_stop(b: u8) -> bool {
         || b == '&' || b == '#' || b == '}' || b == ']' || b == ')' || b == '<' || b == '>' || b == '\\'
 }
 
-priv fn match_header_name_len(bs: [u8], pos: u64, floor: u64) -> (u64, bool) {
+const HDR_NONE: u8 = 0u8
+const HDR_PLAIN: u8 = 1u8
+const HDR_EQ_ONLY: u8 = 2u8
+const HDR_AUTH_SCHEME: u8 = 3u8
+
+priv fn is_redacted_marker_at(bs: [u8], pos: u64) -> bool {
+    if !starts_with_ci(bs, pos, "[redacted") { return false }
+    let next = pos + 9u64
+    if next >= bs.len { return false }
+    let b = bs[next]
+    if b == ']' { return true }
+    if b != ':' && b != '_' { return false }
+    let k = next + 1u64
+    let limit = std.num.min(bs.len, next + 64u64)
+    while k < limit {
+        let c = bs[k]
+        if c == ']' { return k > next + 1u64 }
+        if is_param_val_stop(c) { return false }
+        k += 1u64
+    }
+    false
+}
+
+priv fn skip_auth_scheme(bs: [u8], pos: u64) -> Option<u64> {
+    let n = bs.len
+    let after = if starts_with_ci(bs, pos, "key") && pos + 3u64 < n && (bs[pos + 3u64] == ' ' || bs[pos + 3u64] == '\t') {
+        pos + 4u64
+    } else if starts_with_ci(bs, pos, "token") && pos + 5u64 < n && (bs[pos + 5u64] == ' ' || bs[pos + 5u64] == '\t') {
+        pos + 6u64
+    } else {
+        return .None
+    }
+    while after < n && (bs[after] == ' ' || bs[after] == '\t') {
+        after += 1u64
+    }
+    .Some(after)
+}
+
+priv fn match_x_header_name(bs: [u8], pos: u64) -> (u64, u8) {
+    if starts_with_ci(bs, pos, "x-goog-api-key") { return (14u64, HDR_PLAIN) }
+    if starts_with_ci(bs, pos, "xi-api-key") { return (10u64, HDR_PLAIN) }
+    if starts_with_ci(bs, pos, "x-api-key") { return (9u64, HDR_PLAIN) }
+    if starts_with_ci(bs, pos, "x-key") { return (5u64, HDR_PLAIN) }
+    (0u64, HDR_NONE)
+}
+
+priv fn match_a_header_name(bs: [u8], pos: u64) -> (u64, u8) {
+    if starts_with_ci(bs, pos, "authorization") { return (13u64, HDR_AUTH_SCHEME) }
+    if starts_with_ci(bs, pos, "api-key") || starts_with_ci(bs, pos, "api_key") { return (7u64, HDR_PLAIN) }
+    if starts_with_ci(bs, pos, "apikey") { return (6u64, HDR_PLAIN) }
+    (0u64, HDR_NONE)
+}
+
+priv fn match_header_name_len(bs: [u8], pos: u64, floor: u64) -> (u64, u8) {
     let b0 = to_lower_byte(bs[pos])
     if b0 == 'x' {
-        if !is_header_boundary_before(bs, pos, floor) { return (0u64, false) }
-        if starts_with_ci(bs, pos, "x-goog-api-key") { return (14u64, false) }
-        if starts_with_ci(bs, pos, "xi-api-key") { return (10u64, false) }
-        if starts_with_ci(bs, pos, "x-api-key") { return (9u64, false) }
-        return (0u64, false)
+        return if is_header_boundary_before(bs, pos, floor) { match_x_header_name(bs, pos) } else { (0u64, HDR_NONE) }
     }
     if b0 == 'a' {
-        if !is_header_boundary_before(bs, pos, floor) { return (0u64, false) }
-        if starts_with_ci(bs, pos, "api-key") || starts_with_ci(bs, pos, "api_key") { return (7u64, false) }
-        if starts_with_ci(bs, pos, "apikey") { return (6u64, false) }
-        return (0u64, false)
+        return if is_header_boundary_before(bs, pos, floor) { match_a_header_name(bs, pos) } else { (0u64, HDR_NONE) }
     }
     if b0 == 'k' && pos > floor && (bs[pos - 1u64] == '?' || bs[pos - 1u64] == '&') {
-        if starts_with_ci(bs, pos, "key=") { return (3u64, true) }
+        if starts_with_ci(bs, pos, "key=") { return (3u64, HDR_EQ_ONLY) }
     }
-    (0u64, false)
+    (0u64, HDR_NONE)
 }
 
 priv fn match_header_or_query_secret(bs: [u8], pos: u64, floor: u64) -> (u64, u64, str) {
-    let (nlen, eq_only) = match_header_name_len(bs, pos, floor)
-    if nlen == 0u64 { return (pos, pos, "") }
+    let (nlen, kind) = match_header_name_len(bs, pos, floor)
+    if kind == HDR_NONE { return (pos, pos, "") }
     let n = bs.len
     let i = pos + nlen
+    let eq_only = kind == HDR_EQ_ONLY
     if !eq_only && i < n && (bs[i] == '"' || bs[i] == '\'') {
         i += 1u64
     }
@@ -227,7 +252,11 @@ priv fn match_header_or_query_secret(bs: [u8], pos: u64, floor: u64) -> (u64, u6
     i += 1u64
     while i < n && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
     if i < n && (bs[i] == '"' || bs[i] == '\'') { i += 1u64 }
-    if starts_with_ci(bs, i, "[redacted]") { return (pos, pos, "") }
+    if kind == HDR_AUTH_SCHEME {
+        let .Some(after_scheme) = skip_auth_scheme(bs, i) else { return (pos, pos, "") }
+        i = after_scheme
+    }
+    if is_redacted_marker_at(bs, i) { return (pos, pos, "") }
     let val_start = i
     while i < n && !is_param_val_stop(bs[i]) { i += 1u64 }
     if i - val_start >= 4u64 { (val_start, i, REDACTED_MARKER) } else { (pos, pos, "") }
@@ -331,12 +360,40 @@ priv fn match_prefixed_key_end(bs: [u8], pos: u64, floor: u64, b0: u8) -> u64 {
     scan_prefixed_token(bs, pos, plen, min_tail)
 }
 
-// Forward-only failure memo that keeps every scan O(N): when an email or JWT probe
-// at `pos` scans a run up to `run_end` and fails, every later start inside that run
-// reaches the same `run_end` and fails identically, so it is skipped.
+// Forward-only failure memo + windowed '@' tracker that keeps every scan O(N):
+// - When an email or JWT probe fails at `pos`, every later start in `[pos, run_end)` is skipped.
+// - `at_pos` is the next '@' byte (via SIMD `find_byte`); `at_win_start` is the earliest offset
+//   whose contiguous `is_url_userinfo_char` (or `://` + userinfo) run reaches `at_pos`.
+//   Because `is_email_local_char` is a subset of `is_url_userinfo_char`, every offset outside
+//   `[at_win_start, at_pos)` is guaranteed to fail both `match_url_cred_end` and `match_email_end`.
 priv struct ScanMemo {
     email_skip: u64 = 0u64
     jwt_skip: u64 = 0u64
+    at_win_start: u64 = 0u64
+    at_pos: u64 = 0u64
+}
+
+priv fn advance_at_window(mut memo: ScanMemo, bs: [u8], from: u64) {
+    let n = bs.len
+    if from >= n {
+        memo.at_pos = n
+        memo.at_win_start = n
+        return
+    }
+    let at = std.bytes.find_byte(bs, from, n, '@')
+    memo.at_pos = at
+    if at >= n {
+        memo.at_win_start = n
+        return
+    }
+    let k = at
+    while k > from && is_url_userinfo_char(bs[k - 1u64]) {
+        k -= 1u64
+    }
+    if k >= 3u64 && bs[k - 3u64] == ':' && bs[k - 2u64] == '/' && bs[k - 1u64] == '/' {
+        k -= 3u64
+    }
+    memo.at_win_start = k
 }
 
 // Returns `(end, run_end)`: `end > pos` on a match, else `end == pos` and every start in
@@ -426,7 +483,12 @@ priv fn match_url_cred_end(bs: [u8], pos: u64) -> u64 {
         i += 1u64
     }
     if i == pos + 3u64 || i + 1u64 >= n || bs[i] != '@' { return pos }
-    if i - (pos + 3u64) == 10u64 && starts_with_exact(bs, pos + 3u64, REDACTED_MARKER) { return pos }
+    let ui_start = pos + 3u64
+    if bs[i - 1u64] == ']' && is_redacted_marker_at(bs, ui_start) {
+        let m_end = ui_start + 9u64
+        while m_end < i && bs[m_end] != ']' { m_end += 1u64 }
+        if m_end + 1u64 == i { return pos }
+    }
     let h = bs[i + 1u64]
     if !(is_ascii_alnum(h) || h == '[' || h == '-' || h == '_') { return pos }
     i + 1u64
@@ -530,6 +592,14 @@ priv fn match_card_end(bs: [u8], pos: u64, floor: u64) -> u64 {
     best_end
 }
 
+@inline
+priv fn match_card_guarded(bs: [u8], pos: u64, floor: u64) -> u64 {
+    if pos + 13u64 > bs.len { return pos }
+    if pos > floor && is_ascii_digit(bs[pos - 1u64]) { return pos }
+    if !is_ascii_digit(bs[pos + 1u64]) && !is_ascii_digit(bs[pos + 2u64]) { return pos }
+    match_card_end(bs, pos, floor)
+}
+
 priv fn match_flagged_secret(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, b: u8, flags: u8) -> (u64, u64, str) {
     if (flags & TRIG_HDR) != 0u8 {
         let (hs, he, hrepl) = match_header_or_query_secret(bs, pos, floor)
@@ -551,7 +621,7 @@ priv fn match_flagged_secret(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64,
         let k_end = match_prefixed_key_end(bs, pos, floor, b)
         if k_end > pos { return (pos, k_end, REDACTED_MARKER) }
     } else if (flags & TRIG_CARD) != 0u8 {
-        let c_end = match_card_end(bs, pos, floor)
+        let c_end = match_card_guarded(bs, pos, floor)
         if c_end > pos { return (pos, c_end, REDACTED_MARKER) }
     }
     (pos, pos, "")
@@ -564,13 +634,13 @@ priv fn trigger_flags_at(bs: [u8], pos: u64, b: u8) -> u8 {
     f0 & REDACT_SECOND_LUT[bs[pos + 1u64].to_u64()]
 }
 
-priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, has_at: bool, flags: u8) -> (u64, u64, str) {
+priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, in_at_win: bool, flags: u8) -> (u64, u64, str) {
     let b = bs[pos]
     if flags != 0u8 {
         let (s, e, repl) = match_flagged_secret(mut memo, bs, pos, floor, b, flags)
         if e > s { return (s, e, repl) }
     }
-    if has_at {
+    if in_at_win {
         if b == ':' {
             let u_end = match_url_cred_end(bs, pos)
             if u_end > pos { return (pos, u_end, "://[REDACTED]@") }
@@ -585,73 +655,144 @@ priv fn match_secret_at(mut memo: ScanMemo, bs: [u8], pos: u64, floor: u64, has_
 }
 
 // Exact cheap gate: `false` only where `match_secret_at` is a guaranteed non-match
-// (no 2-byte trigger hit, and no URL-cred ':' / unskipped email-local start when '@' exists).
+// (no 2-byte trigger hit, and outside the active '@' window or non-matching char inside it).
 @inline
-priv fn may_match_at(memo: ScanMemo, flags: u8, b: u8, pos: u64, has_at: bool) -> bool {
+priv fn may_match_at(memo: ScanMemo, flags: u8, b: u8, pos: u64, in_at_win: bool) -> bool {
     if flags != 0u8 { return true }
-    has_at && (b == ':' || (pos >= memo.email_skip && is_email_local_char(b)))
+    in_at_win && (b == ':' || (pos >= memo.email_skip && is_email_local_char(b)))
 }
 
-priv fn find_first_secret(mut memo: ScanMemo, bs: [u8], has_at: bool) -> (u64, u64, str) {
+priv fn find_first_secret(mut memo: ScanMemo, bs: [u8]) -> (u64, u64, str) {
     let n = bs.len
+    advance_at_window(mut memo, bs, 0u64)
     let i: u64 = 0u64
     while i < n {
-        let b = bs[i]
-        let flags = trigger_flags_at(bs, i, b)
-        if may_match_at(memo, flags, b, i, has_at) {
-            let (s, e, repl) = match_secret_at(mut memo, bs, i, 0u64, has_at, flags)
-            if e > s { return (s, e, repl) }
+        let fast_end = memo.at_win_start
+        while i < fast_end {
+            let b = bs[i]
+            let flags = trigger_flags_at(bs, i, b)
+            if flags != 0u8 {
+                let (s, e, repl) = match_flagged_secret(mut memo, bs, i, 0u64, b, flags)
+                if e > s { return (s, e, repl) }
+            }
+            i += 1u64
         }
-        i += 1u64
+        if i >= n { break }
+        let win_end = memo.at_pos
+        while i < win_end {
+            let b = bs[i]
+            let flags = trigger_flags_at(bs, i, b)
+            if may_match_at(memo, flags, b, i, true) {
+                let (s, e, repl) = match_secret_at(mut memo, bs, i, 0u64, true, flags)
+                if e > s { return (s, e, repl) }
+            }
+            i += 1u64
+        }
+        if i < n {
+            i += 1u64
+            advance_at_window(mut memo, bs, i)
+        }
     }
     (0u64, 0u64, "")
+}
+
+priv fn needs_redaction_bytes(bs: [u8]) -> bool {
+    if bs.len < 5u64 { return false }
+    let memo = ScanMemo {}
+    let (start, end, _) = find_first_secret(mut memo, bs)
+    end > start
 }
 
 /// Zero-allocation fast predicate returning `true` iff `redact_secrets(text)` would modify `text`.
 pub fn needs_redaction(text: str) -> bool {
     let bs: [u8] = text
-    if bs.len < 5u64 { return false }
-    let has_at = std.bytes.rfind_byte(bs, '@').is_some()
-    let memo = ScanMemo {}
-    let (start, end, _) = find_first_secret(mut memo, bs, has_at)
-    end > start
+    needs_redaction_bytes(bs)
 }
 
-/// Scrubs Bearer/Basic auth headers, API key headers/query params (`x-api-key`, `x-goog-api-key`,
-/// `api-key`, `key=`, `api_key=`, `apikey=`), prefixed API keys (OpenAI/OpenRouter/Anthropic/
-/// Stripe/GitHub/GitLab/Slack/AWS/Google), JWTs, PEM private keys, URL credentials, emails,
-/// and Luhn-valid payment cards while preserving 13-digit epoch ms timestamps.
+@inline
+priv fn emit_redacted_span(
+    mut out: std.bytes.Bytes,
+    bs: [u8],
+    mut copy_from: u64,
+    start: u64,
+    end: u64,
+    repl: str,
+) -> u64 {
+    if start > copy_from { out.push_bytes(bs[copy_from..start]) }
+    out.push_str(repl)
+    copy_from = end
+    end
+}
+
+priv fn redact_fast_chunk(
+    mut out: std.bytes.Bytes,
+    mut memo: ScanMemo,
+    bs: [u8],
+    mut i: u64,
+    mut copy_from: u64,
+    fast_end: u64,
+) {
+    while i < fast_end {
+        let b = bs[i]
+        let flags = trigger_flags_at(bs, i, b)
+        if flags != 0u8 {
+            let (start, end, repl) = match_flagged_secret(mut memo, bs, i, copy_from, b, flags)
+            if end > start {
+                i = emit_redacted_span(mut out, bs, mut copy_from, start, end, repl)
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn redact_at_chunk(
+    mut out: std.bytes.Bytes,
+    mut memo: ScanMemo,
+    bs: [u8],
+    mut i: u64,
+    mut copy_from: u64,
+    win_end: u64,
+) {
+    while i < win_end {
+        let b = bs[i]
+        let flags = trigger_flags_at(bs, i, b)
+        if may_match_at(memo, flags, b, i, true) {
+            let (start, end, repl) = match_secret_at(mut memo, bs, i, copy_from, true, flags)
+            if end > start {
+                i = emit_redacted_span(mut out, bs, mut copy_from, start, end, repl)
+                continue
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Scrubs Bearer/Basic auth headers, `Authorization: Key|Token` headers, API key headers/query
+/// params (`x-key`, `x-api-key`, `x-goog-api-key`, `xi-api-key`, `api-key`, `key=`, `api_key=`,
+/// `apikey=`), prefixed API keys (OpenAI/OpenRouter/Anthropic/Stripe/GitHub/GitLab/Slack/AWS/
+/// Google), JWTs, PEM private keys, URL credentials, emails, and Luhn-valid payment cards while
+/// preserving 13-digit epoch ms timestamps and existing `[REDACTED...]` markers.
 pub fn redact_secrets(text: str) -> str {
     let bs: [u8] = text
     let n = bs.len
     if n < 5u64 { return text.clone() }
-    let has_at = std.bytes.rfind_byte(bs, '@').is_some()
     let memo = ScanMemo {}
-    let (first_start, first_end, first_repl) = find_first_secret(mut memo, bs, has_at)
+    let (first_start, first_end, first_repl) = find_first_secret(mut memo, bs)
     if first_end == 0u64 {
         return text.clone()
     }
     let out = std.bytes.Bytes.with_capacity(n)
-    if first_start > 0u64 { out.push_bytes(bs[0u64..first_start]) }
-    out.push_str(first_repl)
-    let i = first_end
-    let copy_from = i
+    let copy_from: u64 = 0u64
+    let i = emit_redacted_span(mut out, bs, mut copy_from, first_start, first_end, first_repl)
+    advance_at_window(mut memo, bs, i)
     while i < n {
-        let b = bs[i]
-        let flags = trigger_flags_at(bs, i, b)
-        let (start, end, repl) = if may_match_at(memo, flags, b, i, has_at) {
-            match_secret_at(mut memo, bs, i, copy_from, has_at, flags)
-        } else {
-            (i, i, "")
-        }
-        if end > start {
-            if start > copy_from { out.push_bytes(bs[copy_from..start]) }
-            out.push_str(repl)
-            i = end
-            copy_from = i
-        } else {
-            i += 1u64
-        }
+        redact_fast_chunk(mut out, mut memo, bs, mut i, mut copy_from, memo.at_win_start)
+        if i >= n { break }
+        let win_end = memo.at_pos
+        redact_at_chunk(mut out, mut memo, bs, mut i, mut copy_from, win_end)
+        if i == win_end && i < n { i += 1u64 }
+        if i < n { advance_at_window(mut memo, bs, i) }
     }
     if copy_from < n { out.push_bytes(bs[copy_from..n]) }
     std.bytes.Bytes.into_str_lossy(move out)

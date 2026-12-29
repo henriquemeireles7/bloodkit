@@ -71,7 +71,7 @@
         "packages/mcp/"
       ],
       "timeout_s": 600,
-      "min_tests": 53
+      "min_tests": 63
     },
     {
       "id": "test-storage",
@@ -85,7 +85,7 @@
         "packages/queue/"
       ],
       "timeout_s": 600,
-      "min_tests": 35
+      "min_tests": 42
     },
     {
       "id": "test-web",
@@ -166,7 +166,7 @@
         "bandage",
         "clot-check"
       ],
-      "min_tests": 195
+      "min_tests": 212
     }
   ],
   "merge_queue": {

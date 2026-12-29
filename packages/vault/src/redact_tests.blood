@@ -1,0 +1,231 @@
+namespace bloodkit.vault
+
+test "cl-90c3: redact_secrets scrubs BFL x-key header (bare, equals, case-insensitive, JSON-quoted)" {
+    let bfl1 = "bfl_0123456789abcdef"
+    let bfl2 = "bfl0123456789abcdef"
+    assert redact_secrets("x-key: ${bfl1}") == "x-key: [REDACTED]"
+    assert redact_secrets("X-Key: ${bfl1}") == "X-Key: [REDACTED]"
+    assert redact_secrets("X-KEY=${bfl2}") == "X-KEY=[REDACTED]"
+    assert redact_secrets("X-Key=${bfl2}") == "X-Key=[REDACTED]"
+    assert redact_secrets("{\"x-key\":\"${bfl1}\"}") == "{\"x-key\":\"[REDACTED]\"}"
+    assert redact_secrets("{\"X-Key\": \"${bfl1}\"}") == "{\"X-Key\": \"[REDACTED]\"}"
+    assert needs_redaction("x-key: ${bfl1}")
+    assert needs_redaction("X-Key=${bfl2}")
+    assert needs_redaction("{\"x-key\":\"${bfl1}\"}")
+
+    // Idempotency and non-false-positive boundary checks
+    assert redact_secrets("x-key: [REDACTED]") == "x-key: [REDACTED]"
+    assert !needs_redaction("x-key: [REDACTED]")
+    assert redact_secrets("x-key: ab") == "x-key: ab"
+    assert redact_secrets("my-x-key: ${bfl1}") == "my-x-key: ${bfl1}"
+}
+
+test "cl-90c3: redact_secrets scrubs Authorization Key/Token headers (bare, JSON-quoted, fal id:secret) without false positives" {
+    let fal = "fal_0123456789abcdef"
+    let fal_pair = "12345678-abcd:deadbeefcafebabe"
+    let p_r8 = "r8_"
+    let rep = "${p_r8}0123456789abcdef"
+
+    assert redact_secrets("Authorization: Key ${fal}") == "Authorization: Key [REDACTED]"
+    assert redact_secrets("authorization: key ${fal}") == "authorization: key [REDACTED]"
+    assert redact_secrets("Authorization: Key\t${fal}") == "Authorization: Key\t[REDACTED]"
+    assert redact_secrets("Authorization: Key  ${fal_pair}") == "Authorization: Key  [REDACTED]"
+    assert redact_secrets("Authorization: Token ${rep}") == "Authorization: Token [REDACTED]"
+    assert redact_secrets("authorization: token ${rep}") == "authorization: token [REDACTED]"
+    assert redact_secrets("Authorization=Key ${fal}") == "Authorization=Key [REDACTED]"
+    assert redact_secrets("Authorization=Token ${rep}") == "Authorization=Token [REDACTED]"
+
+    assert redact_secrets("{\"authorization\":\"Key ${fal}\"}") == "{\"authorization\":\"Key [REDACTED]\"}"
+    assert redact_secrets("{\"authorization\":\"Token ${rep}\"}") == "{\"authorization\":\"Token [REDACTED]\"}"
+    assert redact_secrets("{\"Authorization\": \"Key ${fal_pair}\"}") == "{\"Authorization\": \"Key [REDACTED]\"}"
+    assert redact_secrets("{\"Authorization\": \"Token ${rep}\"}") == "{\"Authorization\": \"Token [REDACTED]\"}"
+
+    assert needs_redaction("Authorization: Key ${fal}")
+    assert needs_redaction("Authorization: Token ${rep}")
+    assert needs_redaction("{\"authorization\":\"Key ${fal}\"}")
+    assert needs_redaction("{\"authorization\":\"Token ${rep}\"}")
+
+    // Ordinary English words outside Authorization header MUST NOT false-positive
+    let english = "Key value is 42; Token count = 100; primary key rotation; token bucket ok"
+    assert !needs_redaction(english)
+    assert redact_secrets(english) == english
+
+    // Authorization with non-secret scheme or short value must not false-positive
+    assert !needs_redaction("Authorization: None")
+    assert redact_secrets("Authorization: None") == "Authorization: None"
+    assert !needs_redaction("Authorization: Key ab")
+
+    // Bearer and Basic continue working cleanly alongside Authorization Key/Token
+    let btok = "tok_bearer_99887766"
+    let bsc = "dXNlcjpwYXNzOTk4OA=="
+    assert redact_secrets("Authorization: Bearer ${btok}") == "Authorization: Bearer [REDACTED]"
+    assert redact_secrets("Authorization: Basic ${bsc}") == "Authorization: Basic [REDACTED]"
+    assert redact_secrets("{\"authorization\":\"Bearer ${btok}\"}") == "{\"authorization\":\"Bearer [REDACTED]\"}"
+}
+
+test "cl-d4fb: existing [REDACTED:kind] and [REDACTED_KIND] markers are preserved without stray brackets" {
+    let c1 = "api_key = '[REDACTED:api-key]'"
+    assert !needs_redaction(c1)
+    assert redact_secrets(c1) == c1
+
+    let c2 = "x-key: [REDACTED:x-key]"
+    assert !needs_redaction(c2)
+    assert redact_secrets(c2) == c2
+
+    let c3 = "Authorization: Key [REDACTED]"
+    assert !needs_redaction(c3)
+    assert redact_secrets(c3) == c3
+
+    let c4 = "Authorization: Key [REDACTED:fal]"
+    assert !needs_redaction(c4)
+    assert redact_secrets(c4) == c4
+
+    let c5 = "Authorization: Token [REDACTED:replicate]"
+    assert !needs_redaction(c5)
+    assert redact_secrets(c5) == c5
+
+    let c6 = "api_key=[REDACTED_API_KEY] x-api-key: [REDACTED:generic]"
+    assert !needs_redaction(c6)
+    assert redact_secrets(c6) == c6
+
+    let c7 = "postgres://[REDACTED:url]@db.internal:5432/app"
+    assert !needs_redaction(c7)
+    assert redact_secrets(c7) == c7
+
+    // Real secret after an existing [REDACTED:kind] marker is STILL redacted
+    let p_oa = "sk-proj-"
+    let real_key = "${p_oa}aftermarker998877"
+    let mixed = "api_key = '[REDACTED:api-key]' leak=${real_key}"
+    assert needs_redaction(mixed)
+    assert redact_secrets(mixed) == "api_key = '[REDACTED:api-key]' leak=[REDACTED]"
+
+    // Bypass attempts (unclosed marker or trailing password after [REDACTED]) are STILL redacted
+    let bypass_url = "postgres://[REDACTED]:realpass99@db.internal:5432/app"
+    assert redact_secrets(bypass_url) == "postgres://[REDACTED]@db.internal:5432/app"
+    let unclosed = "api_key=[REDACTED:unclosedsecret123"
+    assert needs_redaction(unclosed)
+    assert redact_secrets(unclosed) == "api_key=[REDACTED]"
+}
+
+test "cl-e49a: redact_log_lines drops PEM blocks, credential keywords, secret shapes, and strips ESC/control bytes" {
+    // Clean lines preserved (including UTF-8, tabs, clean URLs without creds, empty lines, trailing newline)
+    let clean_in = "2026-12-29T00:00:00Z\tINFO server listening on http://127.0.0.1:8080\n\n2026-12-29T00:00:01Z INFO café ready 🚀\n"
+    assert redact_log_lines(clean_in) == clean_in
+    assert redact_log_lines("") == ""
+    assert redact_log_lines("single line no newline") == "single line no newline"
+    assert redact_log_lines("line1\r\nline2\r\n") == "line1\nline2\n"
+
+    // Multi-line PEM private key block dropped completely (even unlabeled base64 body lines)
+    let pem_beg = "-----BEGIN RSA "
+    let pem_end = "-----END RSA "
+    let pem_log = "INFO boot\n${pem_beg}PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\nABCDEF9876543210\n${pem_end}PRIVATE KEY-----\nINFO ready\n"
+    let pem_out = redact_log_lines(pem_log)
+    assert pem_out == "INFO boot\nINFO ready\n"
+    assert !pem_out.contains("MIIEpAIBAAKCAQEA")
+    assert !pem_out.contains("ABCDEF9876543210")
+
+    // Truncated PEM block (missing END) fails closed and drops remaining lines
+    let trunc_pem = "INFO before\n${pem_beg}PRIVATE KEY-----\nBODY_SECRET_LINE\nTRAILING_LINE\n"
+    assert redact_log_lines(trunc_pem) == "INFO before\n"
+
+    // Single-line PEM block drops only that line and does not poison subsequent lines
+    let single_pem = "INFO a\n${pem_beg}PRIVATE KEY-----BODY${pem_end}PRIVATE KEY-----\nINFO b\n"
+    assert redact_log_lines(single_pem) == "INFO a\nINFO b\n"
+
+    // Case-insensitive credential keywords drop the whole line
+    let kw_log = "INFO ok1\nDEBUG Password=hunter2\nWARN PASSWD file\nINFO Secret loaded\nINFO Token refresh\nINFO Bearer header\nINFO Cookie: sid=1\nINFO Authorization failed\nINFO api_key missing\nINFO APIKEY=foo\nINFO api-key check\nINFO private_key path\nINFO loaded private key\nINFO ok2\n"
+    assert redact_log_lines(kw_log) == "INFO ok1\nINFO ok2\n"
+
+    // Secret shapes via needs_redaction (URL creds, x-key, sk-*, JWT, email, card) drop whole line
+    let p_oa = "sk-proj-"
+    let sk = "${p_oa}logline123456"
+    let shape_log = "INFO start\nconnecting postgres://admin:dbpw99@db:5432/app\nx-key: bfl_0123456789abcdef\nerr ${sk}\nuser alice@example.com\nINFO done\n"
+    assert redact_log_lines(shape_log) == "INFO start\nINFO done\n"
+
+    // ANSI CSI / OSC ESC sequences and ASCII control bytes stripped (preserving \t), AND ANSI-split smuggling caught!
+    let ansi_log = "\x1b[32mINFO\x1b[0m\tstarted\x00\x07\x1f\x7f\n\x1b]0;window-title\x07INFO clean\npass\x1b[0mword=smuggled\n\x1braw_esc_ok\n"
+    let ansi_out = redact_log_lines(ansi_log)
+    assert ansi_out == "INFO\tstarted\nINFO clean\nraw_esc_ok\n"
+    assert !ansi_out.contains("\x1b")
+    assert !ansi_out.contains("smuggled")
+
+    // All lines sensitive -> empty string (no stray newline)
+    assert redact_log_lines("password=abc\nsecret=xyz\n") == ""
+    assert redact_log_lines("INFO kept\npassword=abc") == "INFO kept"
+
+    // Verify LOG_SCAN_LUT0 exact invariant across all 128 ASCII values and 128..255 non-triggers
+    let idx: u64 = 0u64
+    while idx < 128u64 {
+        let b = idx.to_u8()
+        let exp: u8 = (if is_log_ctrl(b) { LOG_TAG_CTRL } else { 0u8 })
+            | (if b == '@' { LOG_TAG_AT } else { 0u8 })
+            | (if LOG_KW_LUT0[idx] != 0u8 { LOG_TAG_KW } else { 0u8 })
+            | (if REDACT_TRIGGER_LUT[idx] != 0u8 { LOG_TAG_SEC } else { 0u8 })
+        assert LOG_SCAN_LUT0[idx] == exp
+        idx += 1u64
+    }
+    while idx < 256u64 {
+        assert REDACT_TRIGGER_LUT[idx] == 0u8
+        assert !is_log_ctrl(idx.to_u8())
+        idx += 1u64
+    }
+}
+
+priv fn build_200kb_log_corpus() -> str {
+    let out = std.bytes.Bytes.with_capacity(210_000u64)
+    let p_sk = "sk-proj-"
+    let i: u64 = 0u64
+    while out.len() < 200_000u64 {
+        let m = i % 20u64
+        if m == 0u64 {
+            out.push_str("2026-12-29T00:00:01Z INFO req_id=req_0011223344 GET /api/v1/health status=200 duration_ms=1.8 ts=1766894400000\n")
+        } else if m == 7u64 {
+            out.push_str("2026-12-29T00:00:02Z WARN upstream auth header x-key: bfl_0123456789abcdef Authorization: Key fal_0123456789abcdef\n")
+        } else if m == 13u64 {
+            out.push_str("2026-12-29T00:00:03Z ERROR provider failed ${p_sk}bench9988776655 email=ops@example.com\n")
+        } else if m == 17u64 {
+            out.push_str("2026-12-29T00:00:04Z \x1b[33mWARN\x1b[0m retry=1 latency_ms=14.2 path=/v1/items\n")
+        } else {
+            out.push_str("2026-12-29T00:00:05Z INFO worker=4 processed batch=128 items=4096 status=ok host=node-01.internal duration_ms=4.3\n")
+        }
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "bench: 200KB log corpus redact_secrets and redact_log_lines throughput" {
+    provide { std.sys.Host } {
+        let corpus = build_200kb_log_corpus()
+        let bytes_len = corpus.len()
+        // Warmup
+        let w1 = redact_secrets(corpus)
+        let w2 = redact_log_lines(corpus)
+        assert !w1.contains("bfl_0123456789abcdef")
+        assert !w1.contains("fal_0123456789abcdef")
+        assert !w2.contains("bfl_0123456789abcdef")
+        assert !w2.contains("\x1b")
+
+        let iters: u64 = 30u64
+        let t0 = std.sys.Clock.now()
+        let k: u64 = 0u64
+        let acc1: u64 = 0u64
+        while k < iters {
+            let r = redact_secrets(corpus)
+            acc1 += r.len()
+            k += 1u64
+        }
+        let t1 = std.sys.Clock.now()
+        let j: u64 = 0u64
+        let acc2: u64 = 0u64
+        while j < iters {
+            let r = redact_log_lines(corpus)
+            acc2 += r.len()
+            j += 1u64
+        }
+        let t2 = std.sys.Clock.now()
+        let sec_us = (t1 - t0) / (iters * 1_000u64)
+        let log_us = (t2 - t1) / (iters * 1_000u64)
+        assert acc1 > 0u64 && acc2 > 0u64
+        std.sys.Stdio.eprintln("BENCH_200KB bytes=${bytes_len} redact_secrets_us=${sec_us} redact_log_lines_us=${log_us}")
+    }
+}

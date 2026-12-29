@@ -1,0 +1,263 @@
+namespace bloodkit.vault
+
+// 2-byte trigger LUTs for redact_log_lines credential keywords and PEM markers:
+//   bit 0 (1):  'p'/'P' + 'a'/'r' -> password, passwd, private_key, private key, private
+//   bit 1 (2):  's'/'S' + 'e'     -> secret
+//   bit 2 (4):  't'/'T' + 'o'     -> token
+//   bit 3 (8):  'b'/'B' + 'e'     -> bearer
+//   bit 4 (16): 'c'/'C' + 'o'     -> cookie
+//   bit 5 (32): 'a'/'A' + 'u'/'p' -> authorization, api_key, api-key, apikey
+//   bit 6 (64): '-'     + '-'     -> -----begin, -----end
+const LOG_KW_LUT0: [u8; 128] = [
+    // 0..63 (45='-')
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79 (65='A'[32], 66='B'[8], 67='C'[16])
+    0u8, 32u8, 8u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 80..95 (80='P'[1], 83='S'[2], 84='T'[4])
+    1u8, 0u8, 0u8, 2u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111 (97='a'[32], 98='b'[8], 99='c'[16])
+    0u8, 32u8, 8u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 112..127 (112='p'[1], 115='s'[2], 116='t'[4])
+    1u8, 0u8, 0u8, 2u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+const LOG_KW_LUT1: [u8; 128] = [
+    // 0..63 (45='-')
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79 (65='A'[1], 69='E'[2|8=10], 79='O'[4|16=20])
+    0u8, 1u8, 0u8, 0u8, 0u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 20u8,
+    // 80..95 (80='P'[32], 82='R'[1], 85='U'[32])
+    32u8, 0u8, 1u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111 (97='a'[1], 101='e'[10], 111='o'[20])
+    0u8, 1u8, 0u8, 0u8, 0u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 20u8,
+    // 112..127 (112='p'[32], 114='r'[1], 117='u'[32])
+    32u8, 0u8, 1u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+// Unified 1-load ASCII dispatch LUT for redact_log_lines:
+//   bit 0 (1): control byte (< 0x20 except '\t', or 0x7f)
+//   bit 1 (2): '@'
+//   bit 2 (4): LOG_KW_LUT0 != 0
+//   bit 3 (8): REDACT_TRIGGER_LUT != 0
+const LOG_TAG_CTRL: u8 = 1u8
+const LOG_TAG_AT: u8 = 2u8
+const LOG_TAG_KW: u8 = 4u8
+const LOG_TAG_SEC: u8 = 8u8
+
+const LOG_SCAN_LUT0: [u8; 128] = [
+    // 0..15 (9='\t' is 0)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 16..31
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 32..47 (45='-'[12])
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 12u8, 0u8, 0u8,
+    // 48..63 (51..54='3'..'6'[8])
+    0u8, 0u8, 0u8, 8u8, 8u8, 8u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79 (64='@'[2], 65='A'[12], 66='B'[12], 67='C'[4], 75='K'[8])
+    2u8, 12u8, 12u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8,
+    // 80..95 (80='P'[4], 83='S'[4], 84='T'[4], 88='X'[8])
+    4u8, 0u8, 0u8, 4u8, 4u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111 (97='a'[12], 98='b'[12], 99='c'[4], 101='e'[8], 103='g'[8], 107='k'[8])
+    0u8, 12u8, 12u8, 4u8, 0u8, 8u8, 0u8, 8u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8,
+    // 112..127 (112='p'[12], 114='r'[8], 115='s'[12], 116='t'[4], 119='w'[8], 120='x'[8], 127=DEL[1])
+    12u8, 0u8, 8u8, 12u8, 4u8, 0u8, 0u8, 8u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+]
+
+const LINE_KEEP_RAW: u8 = 0u8
+const LINE_DROP: u8 = 1u8
+const LINE_HAS_CTRL: u8 = 2u8
+
+priv struct LogLineState {
+    saw_kw: bool = false
+    saw_priv: bool = false
+    saw_begin: bool = false
+    saw_end: bool = false
+    saw_at: bool = false
+}
+
+@inline
+priv fn is_log_ctrl(b: u8) -> bool {
+    (b < 0x20u8 && b != '\t') || b == 0x7fu8
+}
+
+priv fn skip_esc_seq(bs: [u8], pos: u64, end: u64) -> u64 {
+    if pos + 1u64 >= end { return end }
+    let next = bs[pos + 1u64]
+    if next == '[' {
+        let k = pos + 2u64
+        while k < end && bs[k] >= 0x20u8 && bs[k] <= 0x3fu8 { k += 1u64 }
+        if k < end && bs[k] >= 0x40u8 && bs[k] <= 0x7eu8 { k += 1u64 }
+        return k
+    }
+    if next == ']' {
+        let k = pos + 2u64
+        while k < end {
+            if bs[k] == 0x07u8 { return k + 1u64 }
+            if bs[k] == 0x1bu8 && k + 1u64 < end && bs[k + 1u64] == '\\' { return k + 2u64 }
+            k += 1u64
+        }
+        return end
+    }
+    pos + 1u64
+}
+
+priv fn strip_log_controls(bs: [u8], start: u64, end: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = bs[i]
+        if b == 0x1bu8 {
+            i = skip_esc_seq(bs, i, end)
+        } else if is_log_ctrl(b) {
+            i += 1u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn check_kw_flag(bs: [u8], i: u64, fl: u8, mut st: LogLineState) -> bool {
+    if fl == 1u8 {
+        if starts_with_ci(bs, i, "password") || starts_with_ci(bs, i, "passwd") { return true }
+        if starts_with_ci(bs, i, "private") {
+            st.saw_priv = true
+            return starts_with_ci(bs, i, "private_key") || starts_with_ci(bs, i, "private key")
+        }
+        return false
+    }
+    if fl == 2u8 { return starts_with_ci(bs, i, "secret") }
+    if fl == 4u8 { return starts_with_ci(bs, i, "token") }
+    if fl == 8u8 { return starts_with_ci(bs, i, "bearer") }
+    if fl == 16u8 { return starts_with_ci(bs, i, "cookie") }
+    if fl == 32u8 {
+        return starts_with_ci(bs, i, "authorization")
+            || starts_with_ci(bs, i, "api_key")
+            || starts_with_ci(bs, i, "api-key")
+            || starts_with_ci(bs, i, "apikey")
+    }
+    if fl == 64u8 {
+        if starts_with_ci(bs, i, "-----begin") { st.saw_begin = true }
+        else if starts_with_ci(bs, i, "-----end") { st.saw_end = true }
+    }
+    false
+}
+
+priv fn has_at_secret(bs: [u8]) -> bool {
+    let n = bs.len
+    let memo = ScanMemo {}
+    advance_at_window(mut memo, bs, 0u64)
+    while memo.at_pos < n {
+        let win_end = memo.at_pos
+        let i = memo.at_win_start
+        while i < win_end {
+            let b = bs[i]
+            if b == ':' && match_url_cred_end(bs, i) > i { return true }
+            if i >= memo.email_skip && is_email_local_char(b) {
+                let (e_end, e_run) = match_email_end(bs, i, 0u64)
+                if e_end > i { return true }
+                memo.email_skip = e_run
+            }
+            i += 1u64
+        }
+        advance_at_window(mut memo, bs, win_end + 1u64)
+    }
+    false
+}
+
+@inline
+priv fn check_log_pair_tag(bs: [u8], i: u64, b: u8, tag: u8, mut st: LogLineState, mut memo: ScanMemo) {
+    let b1 = bs[i + 1u64]
+    if b1 >= 128u8 { return }
+    if (tag & LOG_TAG_KW) != 0u8 {
+        let fl = LOG_KW_LUT0[b.to_u64()] & LOG_KW_LUT1[b1.to_u64()]
+        if fl != 0u8 && check_kw_flag(bs, i, fl, mut st) {
+            st.saw_kw = true
+        }
+    }
+    if !st.saw_kw && (tag & LOG_TAG_SEC) != 0u8 {
+        let sfl = REDACT_TRIGGER_LUT[b.to_u64()] & REDACT_SECOND_LUT[b1.to_u64()]
+        if sfl != 0u8 {
+            let (s, e, _) = match_flagged_secret(mut memo, bs, i, 0u64, b, sfl)
+            if e > s { st.saw_kw = true }
+        }
+    }
+}
+
+priv fn finalize_log_line(bs: [u8], st: LogLineState, mut in_pem: bool) -> u8 {
+    if in_pem {
+        if st.saw_end { in_pem = false }
+        return LINE_DROP
+    }
+    if st.saw_begin && st.saw_priv {
+        in_pem = !st.saw_end
+        return LINE_DROP
+    }
+    if st.saw_kw { return LINE_DROP }
+    if st.saw_at && has_at_secret(bs) { return LINE_DROP }
+    LINE_KEEP_RAW
+}
+
+priv fn scan_log_line_fused(bs: [u8], mut in_pem: bool, check_ctrl: bool) -> u8 {
+    let n = bs.len
+    if n == 0u64 { return if in_pem { LINE_DROP } else { LINE_KEEP_RAW } }
+    let st = LogLineState {}
+    let memo = ScanMemo {}
+    let i: u64 = 0u64
+    let last = n - 1u64
+    while i < n {
+        let b = bs[i]
+        let tag = if b < 128u8 { LOG_SCAN_LUT0[b.to_u64()] } else { 0u8 }
+        if tag == 0u8 {
+            i += 1u64
+            continue
+        }
+        if check_ctrl && (tag & LOG_TAG_CTRL) != 0u8 { return LINE_HAS_CTRL }
+        if (tag & LOG_TAG_AT) != 0u8 { st.saw_at = true }
+        if i < last { check_log_pair_tag(bs, i, b, tag, mut st, mut memo) }
+        i += 1u64
+    }
+    finalize_log_line(bs, st, mut in_pem)
+}
+
+/// Line-mode, fail-closed log scrubber for logs streamed to browsers or MCP clients.
+/// Strips ANSI escape sequences and ASCII control bytes (`< 0x20` except `\t`, and `0x7f`),
+/// tracks multi-line `-----BEGIN ... PRIVATE ...-----` .. `-----END ...-----` PEM blocks,
+/// and drops any line inside a PEM block, containing credential keywords, or matching
+/// `needs_redaction`. Clean lines and newline framing are preserved.
+pub fn redact_log_lines(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len
+    if n == 0u64 { return "" }
+    let has_trailing_nl = bs[n - 1u64] == '\n'
+    let out = std.bytes.Bytes.with_capacity(n)
+    let in_pem = false
+    let kept_any = false
+    let start: u64 = 0u64
+    while start < n {
+        let end = std.bytes.find_byte(bs, start, n, '\n')
+        let line_bs = bs[start..end]
+        let verdict = scan_log_line_fused(line_bs, mut in_pem, true)
+        if verdict == LINE_KEEP_RAW {
+            if kept_any { out.push_byte('\n') }
+            out.push_bytes(line_bs)
+            kept_any = true
+        } else if verdict == LINE_HAS_CTRL {
+            let clean_buf = strip_log_controls(bs, start, end)
+            let clean_bs = clean_buf.view_of()
+            if scan_log_line_fused(clean_bs, mut in_pem, false) == LINE_KEEP_RAW {
+                if kept_any { out.push_byte('\n') }
+                out.push_bytes(clean_bs)
+                kept_any = true
+            }
+        }
+        start = end + 1u64
+    }
+    if kept_any && has_trailing_nl {
+        out.push_byte('\n')
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
