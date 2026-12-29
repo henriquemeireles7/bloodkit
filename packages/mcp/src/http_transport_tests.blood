@@ -1,0 +1,534 @@
+namespace bloodkit.mcp
+
+// ---------------------------------------------------------------------------
+// Streamable HTTP Transport Tests & Speed Benchmarks
+// ---------------------------------------------------------------------------
+
+priv fn find_header(headers: [(str, str)], name: str) -> Option<str> {
+    for (k, v) in headers {
+        if k == name { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn http_test_server() -> McpServer {
+    let tools: Vec<McpTool> = [
+        McpTool { name: "crm_read", description: "Read CRM contacts" },
+        McpTool { name: "crm_write", description: "Update CRM contacts" },
+        McpTool {
+            name: "billing_refund",
+            description: "Issue a customer refund",
+            money_gated: true,
+            auto_heal_allowed: true,
+        },
+        McpTool { name: "admin_drop", description: "Internal admin operation" },
+    ]
+    new_mcp_server(
+        McpServerInfo {
+            name: "http-test-mcp",
+            version: "1.2.3",
+            protocol_version: MCP_HTTP_LATEST_PROTOCOL_VERSION,
+        },
+        tools,
+    )
+}
+
+priv fn http_test_handler(tool_name: str, args_json: str) -> McpResponse {
+    if tool_name == "crm_read" { return mcp_ok("read:${args_json}") }
+    if tool_name == "crm_write" { return mcp_ok("write:${args_json}") }
+    if tool_name == "billing_refund" { return mcp_tool_err("needs founder approval") }
+    mcp_tool_err("unexpected:${tool_name}")
+}
+
+priv fn allow_all_tools(_name: str) -> bool { true }
+priv fn deny_all_tools(_name: str) -> bool { false }
+priv fn allow_crm_read_only(name: str) -> bool { name == "crm_read" }
+priv fn allow_crm_and_billing(name: str) -> bool { name == "crm_read" || name == "billing_refund" }
+
+test "http_transport: parse_bearer_token handles valid, case-insensitive, whitespace, and hostile inputs" {
+    assert parse_bearer_token("Bearer tok_123") is .Some(t) && t == "tok_123"
+    assert parse_bearer_token("bearer fwm_abcdef0123456789") is .Some(t) && t == "fwm_abcdef0123456789"
+    assert parse_bearer_token("BEARER   eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig  ") is .Some(t) && t == "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig"
+    assert parse_bearer_token("  BeArEr abc-._~+/=  ") is .Some(t) && t == "abc-._~+/="
+
+    for bad in [
+        "",
+        "   ",
+        "Bearer",
+        "Bearer ",
+        "Bearer    ",
+        "Bearertok",
+        "Basic dXNlcjpwYXNz",
+        "Bearer tok1 tok2",
+        "Bearer tok\r\nX-Evil: 1",
+        "Bearer tok\n",
+        "Bearer tok\t",
+        "Bearer tok\x00abc",
+        "Bearer tok\x7f",
+        "Bearer tok\u{00e9}",
+    ] {
+        assert parse_bearer_token(bad) is .None
+    }
+
+    // Oversized bearer token (> 8192 bytes) rejected
+    let big = std.bytes.Bytes.with_capacity(8210u64)
+    big.push_str("Bearer ")
+    let i: u64 = 0u64
+    while i < 8193u64 { big.push_byte('a'); i += 1u64 }
+    assert parse_bearer_token(std.bytes.Bytes.into_str_lossy(move big)) is .None
+}
+
+test "http_transport: is_allowed_mcp_origin enforces strict allowlist and empty CLI bypass" {
+    let empty: Vec<str> = []
+    assert is_allowed_mcp_origin("", empty.view_of())
+    assert is_allowed_mcp_origin("   ", empty.view_of())
+    assert !is_allowed_mcp_origin("https://evil.example", empty.view_of())
+
+    let allowed: Vec<str> = ["https://app.getzeny.com", "http://localhost:3000"]
+    assert is_allowed_mcp_origin("", allowed.view_of())
+    assert is_allowed_mcp_origin("https://app.getzeny.com", allowed.view_of())
+    assert is_allowed_mcp_origin("HTTPS://APP.GETZENY.COM", allowed.view_of())
+    assert is_allowed_mcp_origin("  http://localhost:3000  ", allowed.view_of())
+
+    for bad in [
+        "https://app.getzeny.com/",
+        "https://app.getzeny.com.evil.com",
+        "http://localhost:3001",
+        "http://evil.localhost:3000",
+        "null",
+        "*",
+        "https://app.getzeny.com extra",
+        "https://app.getzeny.com\r\nX-Evil: 1",
+        "https://app.getzeny.com\x00",
+    ] {
+        assert !is_allowed_mcp_origin(bad, allowed.view_of())
+    }
+}
+
+test "http_transport: validate_mcp_protocol_version and is_json_content_type" {
+    assert validate_mcp_protocol_version("")
+    assert validate_mcp_protocol_version("   ")
+    assert validate_mcp_protocol_version("2025-06-18")
+    assert validate_mcp_protocol_version("2025-03-26")
+    assert validate_mcp_protocol_version("2024-11-05")
+    assert validate_mcp_protocol_version(" 2025-03-26 ")
+
+    for bad_ver in [
+        "2023-01-01",
+        "2025-06-18-rc1",
+        "2025-06-18\r\n",
+        "2025-06-18\x00",
+        "1.0",
+    ] {
+        assert !validate_mcp_protocol_version(bad_ver)
+    }
+
+    assert is_json_content_type("application/json")
+    assert is_json_content_type("application/json; charset=utf-8")
+    assert is_json_content_type("  Application/JSON ; charset=UTF-8 ")
+    assert !is_json_content_type("")
+    assert !is_json_content_type("text/plain")
+    assert !is_json_content_type("application/json-patch+json")
+    assert !is_json_content_type("application/json\r\nX-Inject: 1")
+}
+
+test "http_transport: auth decisions enforced FIRST with required HTTP statuses and headers" {
+    let srv = http_test_server()
+    let bad_body = "{not even valid json"
+
+    // Unauthorized -> 401 + WWW-Authenticate + MCP-Protocol-Version + Cache-Control: no-store
+    let (s401, b401, h401) = handle_http_rpc(srv, bad_body, .Unauthorized("token expired"), allow_all_tools, http_test_handler)
+    assert s401 == 401u16
+    assert b401.contains("\"code\":-32001") && b401.contains("token expired")
+    assert find_header(h401.view_of(), "WWW-Authenticate") is .Some(v) && v == "Bearer realm=\"mcp\""
+    assert find_header(h401.view_of(), "MCP-Protocol-Version") is .Some(v) && v == "2025-06-18"
+    assert find_header(h401.view_of(), "Cache-Control") is .Some(v) && v == "no-store"
+    assert find_header(h401.view_of(), "Content-Type") is .Some(v) && v == "application/json"
+
+    // Forbidden -> 403
+    let (s403, b403, h403) = handle_http_rpc(srv, bad_body, .Forbidden("scope denied"), allow_all_tools, http_test_handler)
+    assert s403 == 403u16
+    assert b403.contains("-32003") && b403.contains("scope denied")
+    assert find_header(h403.view_of(), "Cache-Control") is .Some(v) && v == "no-store"
+
+    // RateLimited -> 429 + Retry-After (and clamps <= 0 to 1)
+    let (s429, b429, h429) = handle_http_rpc(srv, bad_body, .RateLimited(42i64), allow_all_tools, http_test_handler)
+    assert s429 == 429u16
+    assert b429.contains("-32029")
+    assert find_header(h429.view_of(), "Retry-After") is .Some(v) && v == "42"
+    let (s429_clamp, _, h429_clamp) = handle_http_rpc(srv, bad_body, .RateLimited(0i64), allow_all_tools, http_test_handler)
+    assert s429_clamp == 429u16
+    assert find_header(h429_clamp.view_of(), "Retry-After") is .Some(v) && v == "1"
+
+    // Unavailable -> 503
+    let (s503, b503, _) = handle_http_rpc(srv, bad_body, .Unavailable("token store down"), allow_all_tools, http_test_handler)
+    assert s503 == 503u16 && b503.contains("token store down")
+}
+
+test "http_transport: initialize, ping, notifications (202 Accepted), and pretty-printed JSON" {
+    let srv = http_test_server()
+
+    let (si, bi, hi) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", .Allow, allow_all_tools, http_test_handler)
+    assert si == 200u16
+    assert bi.contains("\"protocolVersion\":\"2025-06-18\"") && bi.contains("\"name\":\"http-test-mcp\"")
+    assert find_header(hi.view_of(), "MCP-Protocol-Version") is .Some(v) && v == "2025-06-18"
+    assert find_header(hi.view_of(), "Cache-Control") is .Some(v) && v == "no-store"
+
+    let (sp, bp, _) = handle_http_rpc(srv, "{\n  \"jsonrpc\": \"2.0\",\n  \"id\": \"p-1\",\n  \"method\": \"ping\"\n}", .Allow, allow_all_tools, http_test_handler)
+    assert sp == 200u16 && bp == "{\"jsonrpc\":\"2.0\",\"id\":\"p-1\",\"result\":{}}"
+
+    // notifications/initialized -> 202 Accepted with empty body
+    let (sn1, bn1, hn1) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", .Allow, allow_all_tools, http_test_handler)
+    assert sn1 == 202u16 && bn1.is_empty()
+    assert find_header(hn1.view_of(), "MCP-Protocol-Version") is .Some(v) && v == "2025-06-18"
+    assert find_header(hn1.view_of(), "Cache-Control") is .Some(v) && v == "no-store"
+
+    // Notification without id -> 202 Accepted
+    let (sn2, bn2, _) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}", .Allow, allow_all_tools, http_test_handler)
+    assert sn2 == 202u16 && bn2.is_empty()
+
+    // Notification with invalid params -> 202 Accepted (JSON-RPC 2.0 silent)
+    let (sn3, bn3, _) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":123}}", .Allow, allow_all_tools, http_test_handler)
+    assert sn3 == 202u16 && bn3.is_empty()
+}
+
+test "http_transport: tools/list filtering never leaks hidden tools" {
+    let srv = http_test_server()
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/list\"}"
+
+    // Restricted filter: only crm_read
+    let (s1, b1, _) = handle_http_rpc(srv, req, .Allow, allow_crm_read_only, http_test_handler)
+    assert s1 == 200u16
+    assert b1.contains("\"id\":10")
+    assert b1.contains("\"name\":\"crm_read\"")
+    assert !b1.contains("crm_write")
+    assert !b1.contains("billing_refund")
+    assert !b1.contains("admin_drop")
+
+    // Empty filter: zero tools
+    let (s2, b2, _) = handle_http_rpc(srv, req, .Allow, deny_all_tools, http_test_handler)
+    assert s2 == 200u16
+    assert b2 == "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"tools\":[]}}"
+
+    // Full filter: all 4 tools including money_gated annotation
+    let (s3, b3, _) = handle_http_rpc(srv, req, .Allow, allow_all_tools, http_test_handler)
+    assert s3 == 200u16
+    assert b3.contains("crm_read") && b3.contains("crm_write") && b3.contains("billing_refund") && b3.contains("admin_drop")
+    assert b3.contains("\"money_gated\":true") && b3.contains("\"auto_heal_allowed\":false")
+}
+
+priv fn panic_if_called(_name: str, _args: str) -> McpResponse {
+    assert false
+    mcp_ok("unreachable")
+}
+
+test "http_transport: tools/call enforces tool_filter BEFORE handler and preserves request id and money gate" {
+    let srv = http_test_server()
+
+    // Allowed tool invokes handler
+    let (s_ok, b_ok, _) = handle_http_rpc(
+        srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"crm_read\",\"arguments\":{\"id\":9}}}",
+        .Allow,
+        allow_crm_read_only,
+        http_test_handler,
+    )
+    assert s_ok == 200u16 && b_ok.contains("\"id\":21") && b_ok.contains("read:{\\\"id\\\":9}") && b_ok.contains("\"isError\":false")
+
+    // Denied registered tool: handler NEVER invoked (panic_if_called proves it!) and id echoed
+    let (s_deny1, b_deny1, _) = handle_http_rpc(
+        srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"admin_drop\",\"arguments\":{}}}",
+        .Allow,
+        allow_crm_read_only,
+        panic_if_called,
+    )
+    assert s_deny1 == 200u16 && b_deny1.contains("\"id\":22") && b_deny1.contains("-32003") && b_deny1.contains("Forbidden")
+
+    // Denied tool with string id preserves string id; nonexistent tool also returns -32003 (prevents enumeration)
+    let (s_deny2, b_deny2, _) = handle_http_rpc(
+        srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":\"req-xyz\",\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\",\"arguments\":{}}}",
+        .Allow,
+        allow_crm_read_only,
+        panic_if_called,
+    )
+    assert s_deny2 == 200u16 && b_deny2.contains("\"id\":\"req-xyz\"") && b_deny2.contains("-32003")
+
+    // Allowed money-gated tool preserves Four-Stops metadata
+    let (s_mg, b_mg, _) = handle_http_rpc(
+        srv,
+        "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"billing_refund\",\"arguments\":{}}}",
+        .Allow,
+        allow_crm_and_billing,
+        http_test_handler,
+    )
+    assert s_mg == 200u16 && b_mg.contains("\"money_gated\":true") && b_mg.contains("\"auto_heal_allowed\":false")
+}
+
+test "http_transport: malformed JSON, -32602 id echo, unknown method, empty, oversized, and header-injection safety" {
+    let srv = http_test_server()
+
+    // Malformed JSON -> 400 + -32700 + id:null
+    let (s_bad, b_bad, _) = handle_http_rpc(srv, "{bad json", .Allow, allow_all_tools, http_test_handler)
+    assert s_bad == 400u16 && b_bad.contains("-32700") && b_bad.contains("\"id\":null")
+
+    // Empty & whitespace body -> 400 + -32600
+    let (s_emp, b_emp, _) = handle_http_rpc(srv, "   ", .Allow, allow_all_tools, http_test_handler)
+    assert s_emp == 400u16 && b_emp.contains("-32600")
+
+    // Batch array -> 400 + -32600
+    let (s_arr, b_arr, _) = handle_http_rpc(srv, "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]", .Allow, allow_all_tools, http_test_handler)
+    assert s_arr == 400u16 && b_arr.contains("-32600")
+
+    // Invalid params -> -32602 with request id echoed (numeric, string, and id-after-params)
+    let (s_p1, b_p1, _) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"crm_read\",\"arguments\":[1]}}", .Allow, allow_all_tools, http_test_handler)
+    assert s_p1 == 200u16 && b_p1.contains("-32602") && b_p1.contains("\"id\":41")
+
+    let (s_p2, b_p2, _) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":\"bad\",\"id\":\"str-42\"}", .Allow, allow_all_tools, http_test_handler)
+    assert s_p2 == 200u16 && b_p2.contains("-32602") && b_p2.contains("\"id\":\"str-42\"")
+
+    // Missing params.name -> -32602 with id echoed
+    let (s_mn, b_mn, _) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{}}", .Allow, allow_all_tools, http_test_handler)
+    assert s_mn == 200u16 && b_mn.contains("-32602") && b_mn.contains("\"id\":43")
+
+    // Unknown tool when filter allows -> -32602 with id echoed
+    let (s_ut, b_ut, _) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"ghost\"}}", .Allow, allow_all_tools, http_test_handler)
+    assert s_ut == 200u16 && b_ut.contains("-32602") && b_ut.contains("\"id\":44")
+
+    // Unknown method -> -32601 with id echoed
+    let (s_um, b_um, _) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"id\":45,\"method\":\"admin/eval\"}", .Allow, allow_all_tools, http_test_handler)
+    assert s_um == 200u16 && b_um.contains("-32601") && b_um.contains("\"id\":45")
+
+    // Control char in tool name -> -32602 with id echoed
+    let (s_ctl, b_ctl, _) = handle_http_rpc(srv, "{\"jsonrpc\":\"2.0\",\"id\":46,\"method\":\"tools/call\",\"params\":{\"name\":\"crm\\u0000read\"}}", .Allow, allow_all_tools, http_test_handler)
+    assert s_ctl == 200u16 && b_ctl.contains("-32602") && b_ctl.contains("\"id\":46")
+
+    // Oversized body (> MCP_HTTP_MAX_BODY_BYTES) -> 413
+    let huge = std.bytes.Bytes.with_capacity(MCP_HTTP_MAX_BODY_BYTES + 8u64)
+    let i: u64 = 0u64
+    while i < MCP_HTTP_MAX_BODY_BYTES + 1u64 { huge.push_byte(' '); i += 1u64 }
+    let (s_big, b_big, _) = handle_http_rpc(srv, std.bytes.Bytes.into_str_lossy(move huge), .Allow, allow_all_tools, http_test_handler)
+    assert s_big == 413u16 && b_big.contains("-32600")
+
+    // Hostile server protocol_version with CRLF falls back to safe default (zero header injection)
+    let hostile_srv = new_mcp_server(McpServerInfo { protocol_version: "2025-06-18\r\nSet-Cookie: evil=1" }, [])
+    let (_, _, h_safe) = handle_http_rpc(hostile_srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", .Allow, allow_all_tools, http_test_handler)
+    assert find_header(h_safe.view_of(), "MCP-Protocol-Version") is .Some(v) && v == MCP_PROTOCOL_VERSION
+}
+
+priv fn demo_auth_hook(tok: Option<str>) -> McpAuthDecision {
+    match tok {
+        .None => .Unauthorized("missing bearer token")
+        .Some(t) => {
+            if t == "secret-good-token" { return .Allow }
+            if t == "rate-limited-token" { return .RateLimited(15i64) }
+            .Unauthorized("invalid token")
+        }
+    }
+}
+
+test "http_transport: handle_http_request enforces method, Origin, Bearer auth hook, Content-Type, and MCP-Protocol-Version" {
+    let srv = http_test_server()
+    let allowed: Vec<str> = ["https://app.getzeny.com"]
+    let ping_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+
+    // Wrong HTTP method -> 405 + Allow: POST
+    let (s405, _, h405) = handle_http_request(srv, McpHttpRequest { method: "GET", body: ping_body.clone() }, allowed.view_of(), demo_auth_hook, allow_all_tools, http_test_handler)
+    assert s405 == 405u16 && find_header(h405.view_of(), "Allow") is .Some(v) && v == "POST"
+
+    // Untrusted Origin -> 403
+    let (s403, _, _) = handle_http_request(srv, McpHttpRequest { origin: "https://evil.com", authorization: "Bearer secret-good-token", body: ping_body.clone() }, allowed.view_of(), demo_auth_hook, allow_all_tools, http_test_handler)
+    assert s403 == 403u16
+
+    // Missing Bearer -> 401 + WWW-Authenticate
+    let (s401, _, h401) = handle_http_request(srv, McpHttpRequest { origin: "https://app.getzeny.com", body: ping_body.clone() }, allowed.view_of(), demo_auth_hook, allow_all_tools, http_test_handler)
+    assert s401 == 401u16 && find_header(h401.view_of(), "WWW-Authenticate") is .Some(v) && v == "Bearer realm=\"mcp\""
+
+    // Rate-limited token -> 429 + Retry-After
+    let (s429, _, h429) = handle_http_request(srv, McpHttpRequest { authorization: "Bearer rate-limited-token", body: ping_body.clone() }, allowed.view_of(), demo_auth_hook, allow_all_tools, http_test_handler)
+    assert s429 == 429u16 && find_header(h429.view_of(), "Retry-After") is .Some(v) && v == "15"
+
+    // Wrong Content-Type -> 415
+    let (s415, _, _) = handle_http_request(srv, McpHttpRequest { authorization: "Bearer secret-good-token", content_type: "text/plain", body: ping_body.clone() }, allowed.view_of(), demo_auth_hook, allow_all_tools, http_test_handler)
+    assert s415 == 415u16
+
+    // Unsupported MCP-Protocol-Version -> 400
+    let (s400, _, _) = handle_http_request(srv, McpHttpRequest { authorization: "Bearer secret-good-token", mcp_protocol_version: "1999-01-01", body: ping_body.clone() }, allowed.view_of(), demo_auth_hook, allow_all_tools, http_test_handler)
+    assert s400 == 400u16
+
+    // Full happy path with Origin, Bearer, Content-Type with charset, and MCP-Protocol-Version
+    let (s200, b200, h200) = handle_http_request(
+        srv,
+        McpHttpRequest {
+            origin: "HTTPS://APP.GETZENY.COM",
+            authorization: "bearer secret-good-token",
+            content_type: "application/json; charset=utf-8",
+            mcp_protocol_version: "2025-06-18",
+            body: "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"crm_read\",\"arguments\":{}}}",
+        },
+        allowed.view_of(),
+        demo_auth_hook,
+        allow_crm_read_only,
+        http_test_handler,
+    )
+    assert s200 == 200u16 && b200.contains("\"id\":7") && b200.contains("read:{}")
+    assert find_header(h200.view_of(), "MCP-Protocol-Version") is .Some(v) && v == "2025-06-18"
+}
+
+priv fn allow_every_tenth_tool(name: str) -> bool {
+    name == "bulk_0" || name == "bulk_35" || name == "bulk_69"
+}
+
+priv fn escaped_text_handler(_name: str, _args: str) -> McpResponse {
+    mcp_ok("line1\n\"quoted\"\\path\t\x01")
+}
+
+test "http_transport: large (>64) filtered tools/list and JSON-escaped tool output parity" {
+    let tools: Vec<McpTool> = []
+    let i: u64 = 0u64
+    while i < 70u64 {
+        tools.push(McpTool { name: "bulk_${i}", description: "Tool ${i}" })
+        i += 1u64
+    }
+    let big_srv = new_mcp_server(McpServerInfo { name: "bulk", version: "1.0.0", protocol_version: "2025-03-26" }, tools)
+
+    // Partial filter on >64 tools exercises encode_filtered_tools_list_large
+    let (s_part, b_part, h_part) = handle_http_rpc(big_srv, "{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"tools/list\"}", .Allow, allow_every_tenth_tool, escaped_text_handler)
+    assert s_part == 200u16
+    assert b_part.contains("\"id\":99")
+    assert b_part.contains("\"name\":\"bulk_0\"") && b_part.contains("\"name\":\"bulk_35\"") && b_part.contains("\"name\":\"bulk_69\"")
+    assert !b_part.contains("\"name\":\"bulk_1\"") && !b_part.contains("\"name\":\"bulk_68\"")
+    assert find_header(h_part.view_of(), "MCP-Protocol-Version") is .Some(v) && v == "2025-03-26"
+
+    // Full and empty filters on >64 tools
+    let (s_all, b_all, _) = handle_http_rpc(big_srv, "{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"tools/list\"}", .Allow, allow_all_tools, escaped_text_handler)
+    assert s_all == 200u16 && b_all.contains("\"name\":\"bulk_0\"") && b_all.contains("\"name\":\"bulk_69\"")
+    let (s_none, b_none, _) = handle_http_rpc(big_srv, "{\"jsonrpc\":\"2.0\",\"id\":101,\"method\":\"tools/list\"}", .Allow, deny_all_tools, escaped_text_handler)
+    assert s_none == 200u16 && b_none == "{\"jsonrpc\":\"2.0\",\"id\":101,\"result\":{\"tools\":[]}}"
+
+    // Tool returning text with quotes, backslash, newline, tab, and control byte uses Writer fallback and stays valid JSON
+    let (s_esc, b_esc, _) = handle_http_rpc(big_srv, "{\"jsonrpc\":\"2.0\",\"id\":102,\"method\":\"tools/call\",\"params\":{\"name\":\"bulk_0\",\"arguments\":{}}}", .Allow, allow_every_tenth_tool, escaped_text_handler)
+    assert s_esc == 200u16 && b_esc.contains("\\n\\\"quoted\\\"\\\\path\\t")
+    let parsed_ok = try {
+        let cur = std.json.Cursor.new(b_esc)
+        let _ = cur.raw()?
+        true
+    } catch { std.json.Bad { .. } => false }
+    assert parsed_ok
+}
+
+// ---------------------------------------------------------------------------
+// Measured Speed Benchmark (5-run median, --release)
+// ---------------------------------------------------------------------------
+
+priv fn bench_tool_server() -> McpServer {
+    let tools: Vec<McpTool> = []
+    let i: u64 = 0u64
+    while i < 16u64 {
+        tools.push(McpTool {
+            name: "tool_${i}",
+            description: "Benchmark tool number ${i} for filtered Streamable HTTP dispatch",
+            input_schema_json: "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        })
+        i += 1u64
+    }
+    new_mcp_server(McpServerInfo { name: "bench-mcp", version: "1.0.0", protocol_version: "2025-06-18" }, tools)
+}
+
+priv fn bench_filter_half(name: str) -> bool {
+    name == "tool_0" || name == "tool_2" || name == "tool_4" || name == "tool_6"
+        || name == "tool_8" || name == "tool_10" || name == "tool_12" || name == "tool_14"
+}
+
+priv fn bench_call_handler(_name: str, _args: str) -> McpResponse {
+    mcp_ok("ok")
+}
+
+priv fn run_http_transport_bench_once() -> (u64, u64, u64) needs { std.sys.Clock } {
+    let srv = bench_tool_server()
+    let list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    let call_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"tool_4\",\"arguments\":{}}}"
+    let auth_hdr = "Bearer fwm_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+    let list_iters: u64 = 10_000u64
+    let call_iters: u64 = 20_000u64
+    let tok_iters: u64 = 100_000u64
+
+    let ok1: u64 = 0u64
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < list_iters {
+        let (st, body, _) = handle_http_rpc(srv, list_req, .Allow, bench_filter_half, bench_call_handler)
+        if st == 200u16 && body.len() > 20u64 { ok1 += 1u64 }
+        i += 1u64
+    }
+    let w1_ns = std.sys.Clock.now() - t0
+    assert ok1 == list_iters
+
+    let ok2: u64 = 0u64
+    let t1 = std.sys.Clock.now()
+    i = 0u64
+    while i < call_iters {
+        let (st, body, _) = handle_http_rpc(srv, call_req, .Allow, bench_filter_half, bench_call_handler)
+        if st == 200u16 && body.len() > 20u64 { ok2 += 1u64 }
+        i += 1u64
+    }
+    let w2_ns = std.sys.Clock.now() - t1
+    assert ok2 == call_iters
+
+    let ok3: u64 = 0u64
+    let t2 = std.sys.Clock.now()
+    i = 0u64
+    while i < tok_iters {
+        if parse_bearer_token(auth_hdr) is .Some(t) && t.len() == 68u64 { ok3 += 1u64 }
+        i += 1u64
+    }
+    let w3_ns = std.sys.Clock.now() - t2
+    assert ok3 == tok_iters
+
+    (w1_ns, w2_ns, w3_ns)
+}
+
+priv fn sort5_u64(mut arr: [u64; 5]) {
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let j = i + 1u64
+        while j < 5u64 {
+            if arr[j] < arr[i] {
+                let tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn bench_http_transport_5x() -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let w1: [u64; 5] = [0u64; 5]
+    let w2: [u64; 5] = [0u64; 5]
+    let w3: [u64; 5] = [0u64; 5]
+    let r: u64 = 0u64
+    while r < 5u64 {
+        let (a, b, c) = run_http_transport_bench_once()
+        w1[r] = a
+        w2[r] = b
+        w3[r] = c
+        r += 1u64
+    }
+    sort5_u64(mut w1)
+    sort5_u64(mut w2)
+    sort5_u64(mut w3)
+    std.sys.Stdio.eprintln(
+        "BENCH http_transport median5: W1_tools_list_filtered=${w1[2u64] / 10_000u64}ns/op (10k=${w1[2u64] / 1000u64}us) W2_tools_call=${w2[2u64] / 20_000u64}ns/op (20k=${w2[2u64] / 1000u64}us) W3_parse_bearer=${w3[2u64] / 100_000u64}ns/op (100k=${w3[2u64] / 1000u64}us)",
+    )
+    w1[2u64] > 0u64 && w2[2u64] > 0u64 && w3[2u64] > 0u64
+}
+
+test "bench: http_transport 5-run median" {
+    provide { std.sys.Host } {
+        assert bench_http_transport_5x()
+    }
+}

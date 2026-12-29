@@ -57,6 +57,8 @@ pub struct McpServer {
     pub tools: Vec<McpTool>
     priv cached_init_result: str
     priv cached_tools_list_result: str
+    priv cached_tool_items: Vec<str>
+    priv cached_http_protocol_idx: u8
 }
 
 pub fn package_name() -> str {
@@ -120,17 +122,27 @@ priv fn push_tool_json(mut w: std.json.Writer, tool: McpTool) {
     w.end_object()
 }
 
-priv fn build_tools_list_result(tools: [McpTool]) -> str {
-    let w = std.json.Writer.with_capacity(tools.len * 192u64 + 64u64)
-    w.begin_object()
-    w.key("tools")
-    w.begin_array()
-    for t in tools {
-        push_tool_json(mut w, t)
-    }
-    w.end_array()
-    w.end_object()
+priv fn build_tool_item_json(tool: McpTool) -> str {
+    let w = std.json.Writer.with_capacity(tool.name.len() + tool.description.len() + tool.input_schema_json.len() + 128u64)
+    push_tool_json(mut w, tool)
     w.finish()
+}
+
+priv fn join_tool_items_result(items: [str]) -> str {
+    let total: u64 = 16u64
+    for item in items {
+        total += item.len() + 1u64
+    }
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_str("{\"tools\":[")
+    let i: u64 = 0u64
+    while i < items.len {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str(items[i])
+        i += 1u64
+    }
+    out.push_str("]}")
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Builds an `McpServer` with pre-serialized `initialize` and `tools/list` payloads
@@ -138,21 +150,26 @@ priv fn build_tools_list_result(tools: [McpTool]) -> str {
 /// (`money_gated: true` => `auto_heal_allowed: false`) on every registered tool.
 pub fn new_mcp_server(info: McpServerInfo, tools: Vec<McpTool>) -> McpServer {
     let normalized = Vec.with_capacity<McpTool>(tools.len())
+    let cached_items = Vec.with_capacity<str>(tools.len())
     for t in tools {
         let copy = t.clone()
         if copy.money_gated || is_four_stops_text(copy.name, copy.description) {
             copy.money_gated = true
             copy.auto_heal_allowed = false
         }
+        cached_items.push(build_tool_item_json(copy))
         normalized.push(move copy)
     }
     let init_json = build_init_result(info.clone())
-    let list_json = build_tools_list_result(normalized.view_of())
+    let list_json = join_tool_items_result(cached_items.view_of())
+    let http_proto_idx = resolve_http_protocol_idx(info.protocol_version)
     McpServer {
         info: info.clone(),
         tools: move normalized,
         cached_init_result: init_json,
         cached_tools_list_result: list_json,
+        cached_tool_items: move cached_items,
+        cached_http_protocol_idx: http_proto_idx,
     }
 }
 
@@ -182,15 +199,12 @@ priv fn is_valid_jsonrpc_id_str(id_raw: str) -> bool {
     ok
 }
 
-priv fn safe_jsonrpc_id(id_raw: str) -> str {
-    if is_valid_jsonrpc_id_str(id_raw) { id_raw.clone() } else { "null" }
-}
-
 pub fn encode_jsonrpc_result(id_raw: str, result_raw: str) -> str {
-    let id_part = safe_jsonrpc_id(id_raw)
-    let out = std.bytes.Bytes.with_capacity(id_part.len() + result_raw.len() + 34u64)
+    let valid_id = is_valid_jsonrpc_id_str(id_raw)
+    let id_len = if valid_id { id_raw.len() } else { 4u64 }
+    let out = std.bytes.Bytes.with_capacity(id_len + result_raw.len() + 34u64)
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_str(id_part)
+    if valid_id { out.push_str(id_raw) } else { out.push_str("null") }
     out.push_str(",\"result\":")
     out.push_str(result_raw)
     out.push_byte('}')
@@ -198,16 +212,17 @@ pub fn encode_jsonrpc_result(id_raw: str, result_raw: str) -> str {
 }
 
 pub fn encode_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
-    let id_part = safe_jsonrpc_id(id_raw)
+    let valid_id = is_valid_jsonrpc_id_str(id_raw)
+    let id_len = if valid_id { id_raw.len() } else { 4u64 }
     let w = std.json.Writer.with_capacity(message.len() + 64u64)
     w.begin_object()
     w.field_i64("code", code)
     w.field_str("message", message)
     w.end_object()
     let err_json = w.finish()
-    let out = std.bytes.Bytes.with_capacity(id_part.len() + err_json.len() + 34u64)
+    let out = std.bytes.Bytes.with_capacity(id_len + err_json.len() + 34u64)
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
-    out.push_str(id_part)
+    if valid_id { out.push_str(id_raw) } else { out.push_str("null") }
     out.push_str(",\"error\":")
     out.push_str(err_json)
     out.push_byte('}')
@@ -215,7 +230,11 @@ pub fn encode_jsonrpc_error(id_raw: str, code: i64, message: str) -> str {
 }
 
 priv fn encode_tool_call_envelope(id_raw: str, res: McpResponse) -> str {
-    let id_part = safe_jsonrpc_id(id_raw)
+    let valid_id = is_valid_jsonrpc_id_str(id_raw)
+    if is_plain_json_text(res.text) {
+        return encode_tool_call_envelope_fast(id_raw, valid_id, res)
+    }
+    let id_part = if valid_id { id_raw.clone() } else { "null" }
     let w = std.json.Writer.with_capacity(res.text.len() + id_part.len() + 140u64)
     w.begin_object()
     w.field_str("jsonrpc", "2.0")
@@ -454,7 +473,7 @@ priv fn parse_rpc_fast(line: str, bs: [u8], s: u64, e: u64) -> Option<McpRequest
     }
     if !st.seen_jsonrpc || !st.ver_ok || !st.seen_method || st.meth_e <= st.meth_s { return .None }
     let method = intern_rpc_method(line, bs, st.meth_s, st.meth_e)
-    if method.trim().is_empty() { return .None }
+    if is_blank_str(method) { return .None }
     let id_raw = if st.has_id { line[st.id_s..st.id_e].clone() } else { "null" }
     let (tool_name, args_json) = if method == "tools/call" { (move st.tool_name, move st.args_json) } else { ("", "{}") }
     .Some(McpRequest {
@@ -654,6 +673,40 @@ priv fn find_tool_index(tools: [McpTool], name: str) -> Option<u64> {
     .None
 }
 
+priv fn is_blank_str(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        if bs[i] > 32u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn dispatch_tool_call_inner(
+    server: McpServer,
+    id_raw: str,
+    tool_name: str,
+    args_json: str,
+    handler: (str, str) -> McpResponse,
+) -> str {
+    if is_blank_str(tool_name) {
+        return encode_jsonrpc_error(id_raw, -32602i64, "tools/call requires params.name")
+    }
+    let .Some(tidx) = find_tool_index(server.tools.view_of(), tool_name) else {
+        return encode_jsonrpc_error(id_raw, -32602i64, "Unknown tool: ${tool_name}")
+    }
+    let res = handler(tool_name, args_json)
+    if server.tools[tidx].money_gated || res.money_gated {
+        res.money_gated = true
+        res.auto_heal_allowed = false
+    }
+    if res.error_code != 0i64 {
+        return encode_jsonrpc_error(id_raw, res.error_code, res.error_message)
+    }
+    encode_tool_call_envelope(id_raw, res)
+}
+
 /// Dispatches one JSON-RPC 2.0 MCP line. Uses zero-arg cached fast paths for
 /// `initialize`, `ping`, and `tools/list`; returns `.None` for notifications.
 pub fn dispatch_rpc_line(
@@ -673,21 +726,7 @@ pub fn dispatch_rpc_line(
         return .Some(encode_jsonrpc_result(req.id_raw, server.cached_tools_list_result))
     }
     if req.method == "tools/call" {
-        if req.tool_name.trim().is_empty() {
-            return .Some(encode_jsonrpc_error(req.id_raw, -32602i64, "tools/call requires params.name"))
-        }
-        let .Some(tidx) = find_tool_index(server.tools.view_of(), req.tool_name) else {
-            return .Some(encode_jsonrpc_error(req.id_raw, -32602i64, "Unknown tool: ${req.tool_name}"))
-        }
-        let res = handler(req.tool_name, req.args_json)
-        if server.tools[tidx].money_gated || res.money_gated {
-            res.money_gated = true
-            res.auto_heal_allowed = false
-        }
-        if res.error_code != 0i64 {
-            return .Some(encode_jsonrpc_error(req.id_raw, res.error_code, res.error_message))
-        }
-        return .Some(encode_tool_call_envelope(req.id_raw, res))
+        return .Some(dispatch_tool_call_inner(server, req.id_raw, req.tool_name, req.args_json, handler))
     }
     if req.method == "initialize" {
         return .Some(encode_jsonrpc_result(req.id_raw, server.cached_init_result))

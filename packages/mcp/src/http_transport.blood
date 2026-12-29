@@ -1,0 +1,436 @@
+namespace bloodkit.mcp
+
+// ---------------------------------------------------------------------------
+// Streamable HTTP Transport (POST /mcp) with Bearer-Auth Hook & Tool Filter
+// ---------------------------------------------------------------------------
+
+pub const MCP_HTTP_LATEST_PROTOCOL_VERSION: str = "2025-06-18"
+pub const MCP_FORBIDDEN_ERROR_CODE: i64 = -32003i64
+pub const MCP_HTTP_MAX_BODY_BYTES: u64 = 1_048_576u64
+const MAX_BEARER_TOKEN_BYTES: u64 = 8_192u64
+
+/// Result of authenticating/authorizing an incoming Streamable HTTP MCP request.
+/// Token storage, hashing, revocation, and rate-limit state remain in the app.
+@derive(Eq, Show)
+pub enum McpAuthDecision {
+    /// Request is authorized to proceed to JSON-RPC dispatch.
+    Allow
+    /// Missing, invalid, expired, or revoked bearer token -> HTTP 401 + WWW-Authenticate.
+    Unauthorized(str)
+    /// Authenticated or origin-checked caller is denied -> HTTP 403.
+    Forbidden(str)
+    /// Per-token rate limit exceeded; payload is Retry-After seconds (>= 1) -> HTTP 429 + Retry-After.
+    RateLimited(i64)
+    /// Auth backend (e.g. token store) temporarily unavailable -> HTTP 503.
+    Unavailable(str)
+}
+
+/// Transport-agnostic metadata for an incoming Streamable HTTP `POST /mcp` request.
+/// Keeps `bloodkit.mcp` zero-dep on `bloodkit.http` so any HTTP server can adapt it.
+@derive(Eq, Show)
+pub struct McpHttpRequest {
+    pub method: str = "POST"
+    pub origin: str = ""
+    pub authorization: str = ""
+    pub content_type: str = "application/json"
+    pub mcp_protocol_version: str = ""
+    pub body: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Header & Security Helpers
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn trim_spaces_and_check_ctl(bs: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { return .None }
+        i += 1u64
+    }
+    let s: u64 = 0u64
+    let e = bs.len
+    while s < e && bs[s] == ' ' { s += 1u64 }
+    while e > s && bs[e - 1u64] == ' ' { e -= 1u64 }
+    .Some((s, e))
+}
+
+priv fn eq_ascii_icase_slice(a: [u8], a_s: u64, a_e: u64, b: [u8], b_s: u64, b_e: u64) -> bool {
+    let len = a_e - a_s
+    if len != b_e - b_s { return false }
+    let i: u64 = 0u64
+    while i < len {
+        if ascii_lower_byte(a[a_s + i]) != ascii_lower_byte(b[b_s + i]) { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Extracts a Bearer token from an `Authorization` header value.
+/// Matches `Bearer ` case-insensitively, trims surrounding spaces, and rejects
+/// empty tokens, control characters, non-ASCII bytes, embedded spaces, and oversized tokens.
+pub fn parse_bearer_token(auth_header: str) -> Option<str> {
+    let bs: [u8] = auth_header
+    let s: u64 = 0u64
+    let e = bs.len
+    while s < e && bs[s] == ' ' { s += 1u64 }
+    while e > s && bs[e - 1u64] == ' ' { e -= 1u64 }
+    if e - s < 8u64 { return .None }
+    if (bs[s] | 32u8) != 'b'
+        || (bs[s + 1u64] | 32u8) != 'e'
+        || (bs[s + 2u64] | 32u8) != 'a'
+        || (bs[s + 3u64] | 32u8) != 'r'
+        || (bs[s + 4u64] | 32u8) != 'e'
+        || (bs[s + 5u64] | 32u8) != 'r'
+        || bs[s + 6u64] != ' ' {
+        return .None
+    }
+    let tok_s = s + 7u64
+    while tok_s < e && bs[tok_s] == ' ' { tok_s += 1u64 }
+    if tok_s >= e { return .None }
+    if e - tok_s > MAX_BEARER_TOKEN_BYTES { return .None }
+    let i = tok_s
+    while i < e {
+        let b = bs[i]
+        if b < 33u8 || b > 126u8 { return .None }
+        i += 1u64
+    }
+    .Some(auth_header[tok_s..e].clone())
+}
+
+/// Validates an HTTP `Origin` header against an explicit allowlist.
+/// Empty origin is allowed for non-browser CLI/MCP clients; any non-empty origin
+/// must strictly match a non-empty allowlist entry (ASCII case-insensitive),
+/// preventing DNS-rebinding and cross-site CSRF.
+pub fn is_allowed_mcp_origin(origin: str, allowed_origins: [str]) -> bool {
+    let obs: [u8] = origin
+    let .Some((os, oe)) = trim_spaces_and_check_ctl(obs) else { return false }
+    if os >= oe { return true }
+    let i = os
+    while i < oe {
+        if obs[i] == ' ' { return false }
+        i += 1u64
+    }
+    for entry in allowed_origins {
+        let ebs: [u8] = entry
+        let .Some((es, ee)) = trim_spaces_and_check_ctl(ebs) else { continue }
+        if es >= ee { continue }
+        if eq_ascii_icase_slice(obs, os, oe, ebs, es, ee) { return true }
+    }
+    false
+}
+
+/// Validates the `MCP-Protocol-Version` HTTP header.
+/// Accepts empty (omitted) or supported MCP protocol versions
+/// (`2025-06-18`, `2025-03-26`, `2024-11-05`).
+pub fn validate_mcp_protocol_version(header_val: str) -> bool {
+    let bs: [u8] = header_val
+    let .Some((s, e)) = trim_spaces_and_check_ctl(bs) else { return false }
+    if s >= e { return true }
+    if e - s != 10u64 { return false }
+    let slice = bs[s..e]
+    std.bytes.eq(slice, "2025-06-18")
+        || std.bytes.eq(slice, "2025-03-26")
+        || std.bytes.eq(slice, "2024-11-05")
+}
+
+/// Validates that `Content-Type` is `application/json` (optional `; ...` params allowed).
+pub fn is_json_content_type(header_val: str) -> bool {
+    let bs: [u8] = header_val
+    let .Some((s, e)) = trim_spaces_and_check_ctl(bs) else { return false }
+    if s >= e { return false }
+    let semi = s
+    while semi < e && bs[semi] != ';' { semi += 1u64 }
+    let me = semi
+    while me > s && bs[me - 1u64] == ' ' { me -= 1u64 }
+    let want: [u8] = "application/json"
+    eq_ascii_icase_slice(bs, s, me, want, 0u64, want.len)
+}
+
+// ---------------------------------------------------------------------------
+// Response Header & Filtered Tool List Helpers
+// ---------------------------------------------------------------------------
+
+priv fn resolve_http_protocol_idx(v: str) -> u8 {
+    let bs: [u8] = v
+    let s: u64 = 0u64
+    let e = bs.len
+    while s < e && bs[s] == ' ' { s += 1u64 }
+    while e > s && bs[e - 1u64] == ' ' { e -= 1u64 }
+    if e - s == 10u64 {
+        let slice = bs[s..e]
+        if std.bytes.eq(slice, "2025-06-18") { return 2u8 }
+        if std.bytes.eq(slice, "2025-03-26") { return 1u8 }
+        if std.bytes.eq(slice, "2024-11-05") { return 0u8 }
+    }
+    0u8
+}
+
+@inline
+priv fn protocol_version_from_idx(idx: u8) -> str {
+    if idx == 2u8 { return "2025-06-18" }
+    if idx == 1u8 { return "2025-03-26" }
+    MCP_PROTOCOL_VERSION
+}
+
+priv fn is_plain_json_text(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b < 32u8 || b == '"' || b == '\\' || b == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn encode_tool_call_envelope_fast(id_raw: str, valid_id: bool, res: McpResponse) -> str {
+    let id_len = if valid_id { id_raw.len() } else { 4u64 }
+    let out = std.bytes.Bytes.with_capacity(res.text.len() + id_len + 150u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    if valid_id { out.push_str(id_raw) } else { out.push_str("null") }
+    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"")
+    out.push_str(res.text)
+    out.push_str("\"}],\"isError\":")
+    if res.is_error || !res.ok { out.push_str("true") } else { out.push_str("false") }
+    if res.money_gated {
+        out.push_str(",\"_meta\":{\"money_gated\":true,\"auto_heal_allowed\":false}")
+    }
+    out.push_str("}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn mcp_json_headers(proto_idx: u8) -> Vec<(str, str)> {
+    let h = Vec.with_capacity<(str, str)>(3u64)
+    h.push(("Content-Type", "application/json"))
+    h.push(("MCP-Protocol-Version", protocol_version_from_idx(proto_idx)))
+    h.push(("Cache-Control", "no-store"))
+    h
+}
+
+priv fn mcp_accepted_headers(proto_idx: u8) -> Vec<(str, str)> {
+    let h = Vec.with_capacity<(str, str)>(2u64)
+    h.push(("MCP-Protocol-Version", protocol_version_from_idx(proto_idx)))
+    h.push(("Cache-Control", "no-store"))
+    h
+}
+
+priv fn auth_error_response(
+    auth: McpAuthDecision,
+    proto_idx: u8,
+) -> Option<(u16, str, Vec<(str, str)>)> {
+    match auth {
+        .Allow => .None
+        .Unauthorized(msg) => {
+            let reason = if msg.trim().is_empty() { "Unauthorized" } else { msg }
+            let h = mcp_json_headers(proto_idx)
+            h.push(("WWW-Authenticate", "Bearer realm=\"mcp\""))
+            .Some((401u16, encode_jsonrpc_error("null", -32001i64, reason), move h))
+        }
+        .Forbidden(msg) => {
+            let reason = if msg.trim().is_empty() { "Forbidden" } else { msg }
+            .Some((403u16, encode_jsonrpc_error("null", MCP_FORBIDDEN_ERROR_CODE, reason), mcp_json_headers(proto_idx)))
+        }
+        .RateLimited(retry_s) => {
+            let secs = if retry_s < 1i64 { 1i64 } else { retry_s }
+            let h = mcp_json_headers(proto_idx)
+            h.push(("Retry-After", "${secs}"))
+            .Some((429u16, encode_jsonrpc_error("null", -32029i64, "Rate limit exceeded"), move h))
+        }
+        .Unavailable(msg) => {
+            let reason = if msg.trim().is_empty() { "Service unavailable" } else { msg }
+            .Some((503u16, encode_jsonrpc_error("null", -32000i64, reason), mcp_json_headers(proto_idx)))
+        }
+    }
+}
+
+priv fn start_tools_list_envelope(id_raw: str, items_bytes: u64) -> std.bytes.Bytes {
+    let valid_id = is_valid_jsonrpc_id_str(id_raw)
+    let id_len = if valid_id { id_raw.len() } else { 4u64 }
+    let out = std.bytes.Bytes.with_capacity(id_len + items_bytes + 46u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    if valid_id { out.push_str(id_raw) } else { out.push_str("null") }
+    out.push_str(",\"result\":{\"tools\":[")
+    out
+}
+
+priv fn encode_filtered_tools_list_small(
+    server: McpServer,
+    id_raw: str,
+    tool_filter: (str) -> bool,
+) -> str {
+    let n = server.tools.len()
+    let mask: u64 = 0u64
+    let matched: u64 = 0u64
+    let items_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if tool_filter(server.tools[i].name) {
+            mask = mask | (1u64 << i)
+            matched += 1u64
+            items_bytes += server.cached_tool_items[i].len() + 1u64
+        }
+        i += 1u64
+    }
+    if matched == 0u64 {
+        return encode_jsonrpc_result(id_raw, "{\"tools\":[]}")
+    }
+    if matched == n {
+        return encode_jsonrpc_result(id_raw, server.cached_tools_list_result)
+    }
+    let out = start_tools_list_envelope(id_raw, items_bytes)
+    let wrote = false
+    i = 0u64
+    while i < n {
+        if (mask & (1u64 << i)) != 0u64 {
+            if wrote { out.push_byte(',') }
+            out.push_str(server.cached_tool_items[i])
+            wrote = true
+        }
+        i += 1u64
+    }
+    out.push_str("]}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn encode_filtered_tools_list_large(
+    server: McpServer,
+    id_raw: str,
+    tool_filter: (str) -> bool,
+) -> str {
+    let n = server.tools.len()
+    let indices = Vec.with_capacity<u64>(n)
+    let items_bytes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if tool_filter(server.tools[i].name) {
+            indices.push(i)
+            items_bytes += server.cached_tool_items[i].len() + 1u64
+        }
+        i += 1u64
+    }
+    if indices.is_empty() {
+        return encode_jsonrpc_result(id_raw, "{\"tools\":[]}")
+    }
+    if indices.len() == n {
+        return encode_jsonrpc_result(id_raw, server.cached_tools_list_result)
+    }
+    let out = start_tools_list_envelope(id_raw, items_bytes)
+    let k: u64 = 0u64
+    while k < indices.len() {
+        if k > 0u64 { out.push_byte(',') }
+        out.push_str(server.cached_tool_items[indices[k]])
+        k += 1u64
+    }
+    out.push_str("]}}")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn encode_filtered_tools_list_response(
+    server: McpServer,
+    id_raw: str,
+    tool_filter: (str) -> bool,
+) -> str {
+    if server.tools.len() <= 64u64 {
+        return encode_filtered_tools_list_small(server, id_raw, tool_filter)
+    }
+    encode_filtered_tools_list_large(server, id_raw, tool_filter)
+}
+
+// ---------------------------------------------------------------------------
+// Streamable HTTP Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Handles one Streamable HTTP `POST /mcp` JSON-RPC request.
+/// - Enforces `auth` FIRST (401 + `WWW-Authenticate`, 403, 429 + `Retry-After`, 503).
+/// - Returns `202 Accepted` with empty body for JSON-RPC notifications.
+/// - Filters `tools/list` via `tool_filter(tool.name)` so unpermitted tools are never revealed.
+/// - Enforces `tool_filter(tool_name)` on `tools/call` BEFORE invoking `handler`, echoing request `id`.
+/// - Sets `MCP-Protocol-Version` and `Cache-Control: no-store` on every response.
+pub fn handle_http_rpc(
+    server: McpServer,
+    req_body: str,
+    auth: McpAuthDecision,
+    tool_filter: (str) -> bool,
+    handler: (str, str) -> McpResponse,
+) -> (u16, str, Vec<(str, str)>) {
+    let proto_idx = server.cached_http_protocol_idx
+    if auth_error_response(auth, proto_idx) is .Some(err_resp) {
+        return err_resp
+    }
+    if req_body.len() > MCP_HTTP_MAX_BODY_BYTES {
+        return (413u16, encode_jsonrpc_error("null", -32600i64, "Request body exceeds maximum size"), mcp_json_headers(proto_idx))
+    }
+    let req = match parse_rpc_line_detailed(req_body) {
+        .Ok(r) => r
+        .Err(f) => {
+            if f.is_notification {
+                return (202u16, "", mcp_accepted_headers(proto_idx))
+            }
+            let status = if f.error.error_code == -32602i64 { 200u16 } else { 400u16 }
+            return (status, encode_jsonrpc_error(f.id_raw, f.error.error_code, f.error.error_message), mcp_json_headers(proto_idx))
+        }
+    }
+    if req.method.starts_with("notifications/") || !req.has_id {
+        return (202u16, "", mcp_accepted_headers(proto_idx))
+    }
+    if req.method == "tools/list" {
+        let body = encode_filtered_tools_list_response(server, req.id_raw, tool_filter)
+        return (200u16, move body, mcp_json_headers(proto_idx))
+    }
+    if req.method == "tools/call" {
+        if is_blank_str(req.tool_name) {
+            return (200u16, encode_jsonrpc_error(req.id_raw, -32602i64, "tools/call requires params.name"), mcp_json_headers(proto_idx))
+        }
+        if !tool_filter(req.tool_name) {
+            return (200u16, encode_jsonrpc_error(req.id_raw, MCP_FORBIDDEN_ERROR_CODE, "Forbidden: tool not permitted"), mcp_json_headers(proto_idx))
+        }
+        let body = dispatch_tool_call_inner(server, req.id_raw, req.tool_name, req.args_json, handler)
+        return (200u16, move body, mcp_json_headers(proto_idx))
+    }
+    if req.method == "initialize" {
+        return (200u16, encode_jsonrpc_result(req.id_raw, server.cached_init_result), mcp_json_headers(proto_idx))
+    }
+    if req.method == "ping" {
+        return (200u16, encode_jsonrpc_result(req.id_raw, "{}"), mcp_json_headers(proto_idx))
+    }
+    (200u16, encode_jsonrpc_error(req.id_raw, -32601i64, "Method not found: ${req.method}"), mcp_json_headers(proto_idx))
+}
+
+/// Full Streamable HTTP `POST /mcp` request handler validating HTTP method (`POST`),
+/// `Origin` allowlist, `Authorization` bearer token via `auth_hook`, `Content-Type`,
+/// and `MCP-Protocol-Version`, then delegating to `handle_http_rpc`.
+pub fn handle_http_request(
+    server: McpServer,
+    req: McpHttpRequest,
+    allowed_origins: [str],
+    auth_hook: (Option<str>) -> McpAuthDecision,
+    tool_filter: (str) -> bool,
+    handler: (str, str) -> McpResponse,
+) -> (u16, str, Vec<(str, str)>) {
+    let proto_idx = server.cached_http_protocol_idx
+    if req.method != "POST" {
+        let h = mcp_json_headers(proto_idx)
+        h.push(("Allow", "POST"))
+        return (405u16, encode_jsonrpc_error("null", -32600i64, "Method Not Allowed: use POST"), move h)
+    }
+    if !is_allowed_mcp_origin(req.origin, allowed_origins) {
+        return (403u16, encode_jsonrpc_error("null", MCP_FORBIDDEN_ERROR_CODE, "Forbidden: untrusted Origin"), mcp_json_headers(proto_idx))
+    }
+    let decision = auth_hook(parse_bearer_token(req.authorization))
+    if auth_error_response(decision, proto_idx) is .Some(err_resp) {
+        return err_resp
+    }
+    if !is_json_content_type(req.content_type) {
+        return (415u16, encode_jsonrpc_error("null", -32600i64, "Content-Type must be application/json"), mcp_json_headers(proto_idx))
+    }
+    if !validate_mcp_protocol_version(req.mcp_protocol_version) {
+        return (400u16, encode_jsonrpc_error("null", -32600i64, "Unsupported MCP-Protocol-Version"), mcp_json_headers(proto_idx))
+    }
+    handle_http_rpc(server, req.body, .Allow, tool_filter, handler)
+}
