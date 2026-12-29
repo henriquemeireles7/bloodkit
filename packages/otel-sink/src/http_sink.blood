@@ -1,0 +1,232 @@
+namespace bloodkit.otel_sink
+
+// ---------------------------------------------------------------------------
+// SSRF-Fenced HTTP Push Sink for Canonical `freewill.otel.v1` NDJSON Batches
+// ---------------------------------------------------------------------------
+
+/// Configuration for the SSRF-fenced HTTP NDJSON push sink.
+/// Defaults to `dry_run: true` and `policy: .PublicOnly` for fail-closed safety.
+pub struct HttpSinkConfig {
+    pub endpoint: str
+    pub bearer_token: str = ""
+    pub dry_run: bool = true
+    pub policy: bloodkit.http.NetworkPolicy = .PublicOnly
+    pub timeout_ms: i64 = 5_000i64
+    pub max_batch_bytes: u64 = 1_048_576u64
+}
+
+/// Receipt returned by `emit_http_batch`. Never contains raw `bearer_token` values.
+@derive(std.Json, Eq, Show)
+pub struct HttpSinkReceipt {
+    pub ok: bool
+    pub dry_run: bool
+    pub status: u16 = 0u16
+    pub records_sent: u64 = 0u64
+    pub bytes_sent: u64 = 0u64
+    pub target: str = ""
+    pub payload_preview: str = ""
+    pub error: str = ""
+}
+
+priv fn has_ws_or_ctl_bytes(s: str) -> bool {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 0x20u8 || b >= 0x7fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn redact_target_url(endpoint: str, bearer_token: str) -> str {
+    let bs: [u8] = endpoint
+    let end = bs.len
+    let q: u64 = 0u64
+    while q < end && bs[q] != '?' && bs[q] != '#' {
+        q += 1u64
+    }
+    let base = endpoint[0u64..q].clone()
+    let clean = scrub(base)
+    if clean.contains("@") || (!bearer_token.is_empty() && clean.contains(bearer_token)) {
+        return "[REDACTED_ENDPOINT]"
+    }
+    clean
+}
+
+priv fn sanitize_http_error(msg: str, bearer_token: str) -> str {
+    let clean = scrub(msg)
+    if !bearer_token.is_empty() && clean.contains(bearer_token) {
+        return "http_error: request failed (redacted)"
+    }
+    clean
+}
+
+/// Fail-closed validator for `HttpSinkConfig`.
+/// - Rejects control/whitespace bytes in `endpoint` or `bearer_token`.
+/// - Requires `https://` under `.PublicOnly` (`http://` permitted only for `.Loopback` / `.PrivateLan`).
+/// - Rejects URL credentials (`user:pass@`), `max_batch_bytes == 0`, non-positive `timeout_ms`,
+///   and any endpoint failing `bloodkit.http` SSRF policy checks.
+pub fn validate_http_sink_config(cfg: HttpSinkConfig) -> Result<(), OtelSinkError> {
+    if cfg.max_batch_bytes == 0u64 {
+        return .Err(sink_err("invalid_config", "max_batch_bytes must be greater than 0"))
+    }
+    if cfg.timeout_ms <= 0i64 {
+        return .Err(sink_err("invalid_config", "timeout_ms must be positive"))
+    }
+    if cfg.endpoint.is_empty() || cfg.endpoint.len() > 2048u64 || has_ws_or_ctl_bytes(cfg.endpoint) {
+        return .Err(sink_err("invalid_endpoint", "endpoint must be non-empty without whitespace or control bytes"))
+    }
+    if !cfg.bearer_token.is_empty() && has_ws_or_ctl_bytes(cfg.bearer_token) {
+        return .Err(sink_err("invalid_bearer_token", "bearer_token must not contain whitespace or control bytes"))
+    }
+    let parsed = match bloodkit.http.parse_client_url_parts_with_policy(cfg.endpoint, cfg.policy) {
+        .Ok(p) => p
+        .Err(reason) => return .Err(sink_err("ssrf_or_url_rejected", reason))
+    }
+    if cfg.policy == .PublicOnly && parsed.scheme != "https" {
+        return .Err(sink_err("insecure_scheme", "PublicOnly HTTP sink requires https:// endpoint"))
+    }
+    .Ok(())
+}
+
+priv fn push_redacted_ndjson_line(mut out: std.bytes.Bytes, line: str) {
+    let clean = scrub(line)
+    let bs: [u8] = clean
+    let needs_ctl = false
+    let k: u64 = 0u64
+    while k < bs.len {
+        if is_bad_jsonl_byte(bs[k]) {
+            needs_ctl = true
+            break
+        }
+        k += 1u64
+    }
+    if !needs_ctl {
+        out.push_bytes(bs)
+        return
+    }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        out.push_byte(if is_bad_jsonl_byte(b) { ' ' } else { b })
+        i += 1u64
+    }
+}
+
+priv fn build_ndjson_batch(lines: Vec<str>, max_batch_bytes: u64) -> Result<str, OtelSinkError> {
+    if lines.is_empty() {
+        return .Ok("")
+    }
+    let hint = std.num.min(max_batch_bytes, lines.len() * 192u64 + 64u64)
+    let out = std.bytes.Bytes.with_capacity(hint)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        push_redacted_ndjson_line(mut out, lines[i])
+        if out.len() > max_batch_bytes {
+            return .Err(sink_err("batch_too_large", "NDJSON batch exceeds max_batch_bytes"))
+        }
+        i += 1u64
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+priv fn make_sink_headers(bearer_token: str) -> Vec<bloodkit.http.HttpHeader> {
+    let headers: Vec<bloodkit.http.HttpHeader> = [
+        bloodkit.http.HttpHeader { name: "Content-Type", value: "application/x-ndjson" },
+        bloodkit.http.HttpHeader { name: "Accept", value: "application/json" },
+    ]
+    if !bearer_token.is_empty() {
+        headers.push(bloodkit.http.HttpHeader {
+            name: "Authorization",
+            value: "Bearer ${bearer_token}",
+        })
+    }
+    headers
+}
+
+/// Validates config fail-closed, redacts & sanitizes every line into an NDJSON batch,
+/// and either returns a safe `dry_run` preview receipt (default) or POSTs via
+/// `bloodkit.http.http_request_safe` enforcing `cfg.policy` (SSRF-fenced `.PublicOnly` by default).
+pub fn emit_http_batch(
+    cfg: HttpSinkConfig,
+    lines: Vec<str>,
+) -> HttpSinkReceipt needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let target = redact_target_url(cfg.endpoint, cfg.bearer_token)
+    if validate_http_sink_config(cfg) is .Err(e) {
+        return HttpSinkReceipt {
+            ok: false,
+            dry_run: cfg.dry_run,
+            target: target,
+            error: "${e.code}: ${e.message}",
+        }
+    }
+    let record_count = lines.len()
+    let body = match build_ndjson_batch(lines, cfg.max_batch_bytes) {
+        .Ok(b) => b
+        .Err(e) => return HttpSinkReceipt {
+            ok: false,
+            dry_run: cfg.dry_run,
+            target: target,
+            error: "${e.code}: ${e.message}",
+        }
+    }
+    if cfg.dry_run {
+        return HttpSinkReceipt {
+            ok: true,
+            dry_run: true,
+            status: 0u16,
+            records_sent: record_count,
+            bytes_sent: body.len(),
+            target: target,
+            payload_preview: body,
+        }
+    }
+    if record_count == 0u64 {
+        return HttpSinkReceipt {
+            ok: true,
+            dry_run: false,
+            status: 0u16,
+            records_sent: 0u64,
+            bytes_sent: 0u64,
+            target: target,
+        }
+    }
+    let opts = bloodkit.http.ClientOptions {
+        allow_loopback: cfg.policy == .Loopback || cfg.policy == .PrivateLan,
+        network_policy: cfg.policy,
+        timeout_ms: cfg.timeout_ms,
+        max_response_bytes: 65_536u64,
+        follow_redirects: false,
+        headers: make_sink_headers(cfg.bearer_token),
+    }
+    let sent_bytes = body.len()
+    match bloodkit.http.http_request_safe("POST", cfg.endpoint, body, opts) {
+        .Ok(resp) => {
+            let ok = resp.status >= 200u16 && resp.status < 300u16
+            HttpSinkReceipt {
+                ok: ok,
+                dry_run: false,
+                status: resp.status,
+                records_sent: if ok { record_count } else { 0u64 },
+                bytes_sent: sent_bytes,
+                target: target,
+                error: if ok { "" } else { "http_error: endpoint returned HTTP ${resp.status}" },
+            }
+        }
+        .Err(msg) => HttpSinkReceipt {
+            ok: false,
+            dry_run: false,
+            status: 0u16,
+            records_sent: 0u64,
+            bytes_sent: 0u64,
+            target: target,
+            error: sanitize_http_error(msg, cfg.bearer_token),
+        }
+    }
+}

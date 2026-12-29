@@ -48,6 +48,8 @@ pub struct OtelError {
     pub message: str
     pub fingerprint: str = ""
     pub ts_ms: i64 = 0i64
+    pub trace_id: str = ""
+    pub stack: str = ""
 }
 
 pub linear struct RotatingSink {
@@ -93,59 +95,144 @@ priv fn scrub(s: str) -> str {
 }
 
 @inline
-priv fn write_scrubbed_field(mut w: std.json.Writer, key: str, val: str) {
-    if bloodkit.vault.needs_redaction(val) {
-        w.field_str(key, bloodkit.vault.redact_secrets(val))
+priv fn safe_f64(v: f64) -> f64 {
+    if std.f64.is_finite(v) {
+        if v == 0.0 { 0.0 } else { v }
     } else {
-        w.field_str(key, val)
+        0.0
+    }
+}
+
+priv fn push_json_escaped_bytes(mut out: std.bytes.Bytes, bs: [u8]) {
+    let hex: [u8] = "0123456789abcdef"
+    let n = bs.len
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b >= 0x20u8 && b != '"' && b != '\\' {
+            i += 1u64
+            continue
+        }
+        if i > seg_start {
+            out.push_bytes(bs[seg_start..i])
+        }
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 0x08u8 {
+            out.push_str("\\b")
+        } else if b == 0x0cu8 {
+            out.push_str("\\f")
+        } else {
+            out.push_str("\\u00")
+            out.push_byte(hex[(b >> 4u8).to_u64()])
+            out.push_byte(hex[(b & 0x0fu8).to_u64()])
+        }
+        i += 1u64
+        seg_start = i
+    }
+    if seg_start < n {
+        out.push_bytes(bs[seg_start..n])
     }
 }
 
 @inline
-priv fn safe_f64(v: f64) -> f64 {
-    if std.f64.is_finite(v) { v } else { 0.0 }
+priv fn push_json_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    push_json_escaped_bytes(mut out, bs)
+}
+
+@inline
+priv fn push_scrubbed_json_str(mut out: std.bytes.Bytes, val: str) {
+    if bloodkit.vault.needs_redaction(val) {
+        push_json_escaped_str(mut out, bloodkit.vault.redact_secrets(val))
+    } else {
+        push_json_escaped_str(mut out, val)
+    }
+}
+
+@inline
+priv fn push_i64_decimal(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte('-')
+        let mag = (0u64 - v.to_u64())
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+@inline
+priv fn push_f64_json(mut out: std.bytes.Bytes, v: f64) {
+    let sv = safe_f64(v)
+    if sv == 0.0 {
+        out.push_byte('0')
+        return
+    }
+    out.push_str(std.text.show(sv))
 }
 
 /// Formats an `OtelSpan` as a single `freewill.otel.v1` JSONL line with secrets redacted.
 pub fn format_span_jsonl(span: OtelSpan) -> str {
     let cap = span.id.len() + span.project_id.len() + span.trace_id.len()
-        + span.service.len() + span.name.len() + span.attrs_json.len() + 200u64
-    let w = std.json.Writer.with_capacity(cap)
-    w.begin_object()
-    w.field_str("schema", OTEL_SCHEMA_VERSION)
-    w.field_str("kind", "span")
-    write_scrubbed_field(mut w, "id", span.id)
-    write_scrubbed_field(mut w, "project_id", span.project_id)
-    write_scrubbed_field(mut w, "trace_id", span.trace_id)
-    write_scrubbed_field(mut w, "parent_span_id", span.parent_span_id)
-    write_scrubbed_field(mut w, "service", span.service)
-    write_scrubbed_field(mut w, "name", span.name)
-    write_scrubbed_field(mut w, "status", span.status)
-    w.field_f64("duration_ms", safe_f64(span.duration_ms))
-    write_scrubbed_field(mut w, "attrs_json", span.attrs_json)
-    w.field_i64("ts_ms", span.ts_ms)
-    w.end_object()
-    w.finish()
+        + span.parent_span_id.len() + span.service.len() + span.name.len()
+        + span.status.len() + span.attrs_json.len() + 192u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"id\":\"")
+    push_scrubbed_json_str(mut out, span.id)
+    out.push_str("\",\"project_id\":\"")
+    push_scrubbed_json_str(mut out, span.project_id)
+    out.push_str("\",\"trace_id\":\"")
+    push_scrubbed_json_str(mut out, span.trace_id)
+    out.push_str("\",\"parent_span_id\":\"")
+    push_scrubbed_json_str(mut out, span.parent_span_id)
+    out.push_str("\",\"service\":\"")
+    push_scrubbed_json_str(mut out, span.service)
+    out.push_str("\",\"name\":\"")
+    push_scrubbed_json_str(mut out, span.name)
+    out.push_str("\",\"status\":\"")
+    push_scrubbed_json_str(mut out, span.status)
+    out.push_str("\",\"duration_ms\":")
+    push_f64_json(mut out, span.duration_ms)
+    out.push_str(",\"attrs_json\":\"")
+    push_scrubbed_json_str(mut out, span.attrs_json)
+    out.push_str("\",\"ts_ms\":")
+    push_i64_decimal(mut out, span.ts_ms)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Formats an `OtelMetric` as a single `freewill.otel.v1` JSONL line with secrets redacted.
 pub fn format_metric_jsonl(metric: OtelMetric) -> str {
     let cap = metric.id.len() + metric.project_id.len() + metric.service.len()
-        + metric.name.len() + metric.labels_json.len() + 180u64
-    let w = std.json.Writer.with_capacity(cap)
-    w.begin_object()
-    w.field_str("schema", OTEL_SCHEMA_VERSION)
-    w.field_str("kind", "metric")
-    write_scrubbed_field(mut w, "id", metric.id)
-    write_scrubbed_field(mut w, "project_id", metric.project_id)
-    write_scrubbed_field(mut w, "service", metric.service)
-    write_scrubbed_field(mut w, "name", metric.name)
-    w.field_f64("value", safe_f64(metric.value))
-    write_scrubbed_field(mut w, "unit", metric.unit)
-    write_scrubbed_field(mut w, "labels_json", metric.labels_json)
-    w.field_i64("ts_ms", metric.ts_ms)
-    w.end_object()
-    w.finish()
+        + metric.name.len() + metric.unit.len() + metric.labels_json.len() + 176u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"schema\":\"freewill.otel.v1\",\"kind\":\"metric\",\"id\":\"")
+    push_scrubbed_json_str(mut out, metric.id)
+    out.push_str("\",\"project_id\":\"")
+    push_scrubbed_json_str(mut out, metric.project_id)
+    out.push_str("\",\"service\":\"")
+    push_scrubbed_json_str(mut out, metric.service)
+    out.push_str("\",\"name\":\"")
+    push_scrubbed_json_str(mut out, metric.name)
+    out.push_str("\",\"value\":")
+    push_f64_json(mut out, metric.value)
+    out.push_str(",\"unit\":\"")
+    push_scrubbed_json_str(mut out, metric.unit)
+    out.push_str("\",\"labels_json\":\"")
+    push_scrubbed_json_str(mut out, metric.labels_json)
+    out.push_str("\",\"ts_ms\":")
+    push_i64_decimal(mut out, metric.ts_ms)
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Formats an `OtelError` as a single `freewill.otel.v1` JSONL line with secrets redacted.
@@ -154,57 +241,40 @@ pub fn format_error_jsonl(err: OtelError) -> str {
     let clean_svc = scrub(err.service)
     let clean_type = scrub(err.error_type)
     let clean_proj = scrub(err.project_id)
+    let clean_trace = if err.trace_id.is_empty() { "" } else { scrub(err.trace_id) }
+    let clean_stack = if err.stack.is_empty() { "" } else { scrub(err.stack) }
     let fp = if err.fingerprint.trim().is_empty() {
         compute_error_fingerprint(clean_proj, clean_svc, clean_type, clean_msg)
     } else {
         scrub(err.fingerprint)
     }
-    let cap = clean_msg.len() + clean_svc.len() + clean_type.len() + clean_proj.len() + fp.len() + 180u64
-    let w = std.json.Writer.with_capacity(cap)
-    w.begin_object()
-    w.field_str("schema", OTEL_SCHEMA_VERSION)
-    w.field_str("kind", "error")
-    w.field_str("project_id", clean_proj)
-    w.field_str("service", clean_svc)
-    w.field_str("error_type", clean_type)
-    w.field_str("message", clean_msg)
-    w.field_str("fingerprint", fp)
-    w.field_i64("ts_ms", err.ts_ms)
-    w.end_object()
-    w.finish()
-}
-
-pub fn parse_span_jsonl(line: str) -> OtelSpan fails { OtelSinkError } {
-    let r = try std.json.decode<OtelSpan>(line)
-    let .Ok(s) = r else {
-        fail sink_err("bad_json", "failed to decode OtelSpan JSONL")
+    let cap = clean_msg.len() + clean_svc.len() + clean_type.len() + clean_proj.len()
+        + fp.len() + clean_trace.len() + clean_stack.len() + 192u64
+    let out = std.bytes.Bytes.with_capacity(cap)
+    out.push_str("{\"schema\":\"freewill.otel.v1\",\"kind\":\"error\",\"project_id\":\"")
+    push_json_escaped_str(mut out, clean_proj)
+    out.push_str("\",\"service\":\"")
+    push_json_escaped_str(mut out, clean_svc)
+    out.push_str("\",\"error_type\":\"")
+    push_json_escaped_str(mut out, clean_type)
+    out.push_str("\",\"message\":\"")
+    push_json_escaped_str(mut out, clean_msg)
+    out.push_str("\",\"fingerprint\":\"")
+    push_json_escaped_str(mut out, fp)
+    out.push_str("\",\"ts_ms\":")
+    push_i64_decimal(mut out, err.ts_ms)
+    if !clean_trace.is_empty() {
+        out.push_str(",\"trace_id\":\"")
+        push_json_escaped_str(mut out, clean_trace)
+        out.push_byte('"')
     }
-    if s.kind != "span" {
-        fail sink_err("wrong_kind", "JSONL record kind is not span")
+    if !clean_stack.is_empty() {
+        out.push_str(",\"stack\":\"")
+        push_json_escaped_str(mut out, clean_stack)
+        out.push_byte('"')
     }
-    s
-}
-
-pub fn parse_metric_jsonl(line: str) -> OtelMetric fails { OtelSinkError } {
-    let r = try std.json.decode<OtelMetric>(line)
-    let .Ok(m) = r else {
-        fail sink_err("bad_json", "failed to decode OtelMetric JSONL")
-    }
-    if m.kind != "metric" {
-        fail sink_err("wrong_kind", "JSONL record kind is not metric")
-    }
-    m
-}
-
-pub fn parse_error_jsonl(line: str) -> OtelError fails { OtelSinkError } {
-    let r = try std.json.decode<OtelError>(line)
-    let .Ok(e) = r else {
-        fail sink_err("bad_json", "failed to decode OtelError JSONL")
-    }
-    if e.kind != "error" {
-        fail sink_err("wrong_kind", "JSONL record kind is not error")
-    }
-    e
+    out.push_byte('}')
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 priv fn validate_sink_path(path: str) needs { std.sys.Fs } fails { OtelSinkError } {

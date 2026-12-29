@@ -1,0 +1,402 @@
+namespace bloodkit.otel_sink
+
+// ---------------------------------------------------------------------------
+// Tests: Canonical Schema & Legacy Migration, W3C traceparent, HTTP Push Sink
+// ---------------------------------------------------------------------------
+
+test "canonical schema parses legacy bloodspine spans metrics and errors and migrates with redaction" {
+    let p_sk = "sk_"
+    // 1. Legacy bloodspine span (span_id, start_ms, attrs, integer duration_ms, service_name, operation, type)
+    let legacy_span = "{\"schema\":\"freewill.otel.v1\",\"type\":\"span\",\"trace_id\":\"trc-eddy-1\",\"span_id\":\"spn-1\",\"project_id\":\"eddy\",\"service_name\":\"renderer\",\"operation\":\"render.clip\",\"start_ms\":1700000000000,\"duration_ms\":42,\"status\":\"ok\",\"attrs\":\"clip=c1&tok=Bearer secret_tok_abc123\"}"
+    let rec_s = parse_otel_jsonl(legacy_span)?
+    assert rec_s is .Span(sp)
+        && sp.id == "spn-1"
+        && sp.project_id == "eddy"
+        && sp.service == "renderer"
+        && sp.name == "render.clip"
+        && sp.ts_ms == 1700000000000i64
+        && sp.duration_ms == 42.0
+        && sp.attrs_json.contains("clip=c1")
+    let sp2 = parse_span_jsonl(legacy_span)?
+    assert sp2.id == "spn-1"
+    let migrated_span = migrate_legacy_jsonl_line(legacy_span)?
+    assert migrated_span.contains("\"schema\":\"freewill.otel.v1\"")
+    assert migrated_span.contains("\"kind\":\"span\"")
+    assert migrated_span.contains("\"attrs_json\"")
+    assert !migrated_span.contains("secret_tok_abc123")
+    let rt_span = parse_span_jsonl(migrated_span)?
+    assert rt_span.id == "spn-1" && rt_span.ts_ms == 1700000000000i64
+
+    // 2. Legacy bloodspine metric (timestamp_ms, tags, service_name, omitted schema defaults to v1)
+    let legacy_metric = "{\"kind\":\"metric\",\"project_id\":\"stucky\",\"service_name\":\"api\",\"name\":\"habit.check_ms\",\"value\":12.5,\"unit\":\"ms\",\"timestamp_ms\":1700000000001,\"tags\":\"owner=alice@example.com\"}"
+    let rec_m = parse_otel_jsonl(legacy_metric)?
+    assert rec_m is .Metric(met)
+        && met.project_id == "stucky"
+        && met.service == "api"
+        && met.name == "habit.check_ms"
+        && met.value == 12.5
+        && met.ts_ms == 1700000000001i64
+        && met.labels_json == "owner=alice@example.com"
+    let migrated_metric = migrate_legacy_jsonl_line(legacy_metric)?
+    assert migrated_metric.contains("\"labels_json\"")
+    assert !migrated_metric.contains("alice@example.com")
+    let rt_met = parse_metric_jsonl(migrated_metric)?
+    assert rt_met.ts_ms == 1700000000001i64 && rt_met.value == 12.5
+
+    // 3. Legacy bloodspine error (error_kind, trace_id, stack, timestamp_ms) round-trips losslessly & redacted
+    let legacy_error = "{\"schema\":\"freewill.otel.v1\",\"kind\":\"error\",\"trace_id\":\"trc-scaly-1\",\"project_id\":\"scaly\",\"error_kind\":\"TimeoutError\",\"message\":\"upstream failed key=${p_sk}live_9988776655\",\"stack\":\"at worker:12 token=Bearer leaked_stack_tok\",\"timestamp_ms\":1700000000002}"
+    let rec_e = parse_otel_jsonl(legacy_error)?
+    assert rec_e is .Error(err)
+        && err.project_id == "scaly"
+        && err.service == ""
+        && err.error_type == "TimeoutError"
+        && err.trace_id == "trc-scaly-1"
+        && err.stack.contains("at worker:12")
+        && err.ts_ms == 1700000000002i64
+    let migrated_err = migrate_legacy_jsonl_line(legacy_error)?
+    assert migrated_err.contains("\"error_type\":\"TimeoutError\"")
+    assert migrated_err.contains("\"trace_id\":\"trc-scaly-1\"")
+    assert migrated_err.contains("\"stack\":")
+    assert !migrated_err.contains("9988776655")
+    assert !migrated_err.contains("leaked_stack_tok")
+    let rt_err = parse_error_jsonl(migrated_err)?
+    assert rt_err.trace_id == "trc-scaly-1"
+    assert rt_err.stack.contains("at worker:12")
+    assert rt_err.fingerprint.starts_with("err_")
+
+    // 4. Nested JSON object attrs fallback + unicode escaped key/value work cleanly
+    let obj_attrs_span = "{\"\\u006b\\u0069\\u006e\\u0064\":\"span\",\"id\":\"s9\",\"project_id\":\"eddy\",\"trace_id\":\"t9\",\"service\":\"web\",\"name\":\"GET \\u002f\",\"attrs\":{\"code\":200},\"ts_ms\":100}"
+    let sp_obj = parse_span_jsonl(obj_attrs_span)?
+    assert sp_obj.attrs_json == "{\"code\":200}"
+    assert sp_obj.name == "GET /"
+
+    // 5. Trailing garbage, trailing comma, leading-zero numbers rejected fail-closed
+    assert (try parse_otel_jsonl("{\"kind\":\"span\"} trailing")).is_err()
+    assert (try parse_otel_jsonl("{\"kind\":\"span\",}")).is_err()
+    assert (try parse_otel_jsonl("{\"kind\":\"span\",\"ts_ms\":01}")).is_err()
+}
+
+test "canonical schema rejects unsupported future schema versions and invalid records" {
+    let future_line = "{\"schema\":\"freewill.otel.v2\",\"kind\":\"span\",\"id\":\"s1\",\"project_id\":\"eddy\",\"trace_id\":\"t1\",\"service\":\"api\",\"name\":\"op\",\"ts_ms\":1}"
+    assert (try parse_otel_jsonl(future_line)) is .Err(e) && e.code == "unsupported_schema"
+    assert (try migrate_legacy_jsonl_line(future_line)) is .Err(e2) && e2.code == "unsupported_schema"
+    assert (try parse_span_jsonl(future_line)) is .Err(e3) && e3.code == "unsupported_schema"
+
+    let unknown_kind = "{\"schema\":\"freewill.otel.v1\",\"kind\":\"log\",\"project_id\":\"eddy\"}"
+    assert (try parse_otel_jsonl(unknown_kind)) is .Err(ek) && ek.code == "unknown_kind"
+
+    assert (try parse_otel_jsonl("not json")).is_err()
+    assert (try parse_otel_jsonl("[1,2,3]")).is_err()
+}
+
+test "W3C traceparent parser and formatter enforce strict Level 1 and Level 2 rules" {
+    // Valid v00 sampled
+    let h_ok = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    let ctx = parse_traceparent(h_ok)?
+    assert ctx.version == 0u8
+    assert ctx.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert ctx.parent_id == "00f067aa0ba902b7"
+    assert ctx.trace_flags == 1u8
+    assert ctx.is_sampled()
+    assert format_traceparent(ctx)? == h_ok
+
+    // Leading/trailing ASCII spaces and tabs trimmed; unsampled flags 00 / 02
+    let ctx_ws = parse_traceparent(" \t 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02\t ")?
+    assert !ctx_ws.is_sampled()
+    assert ctx_ws.trace_flags == 2u8
+    assert format_traceparent(ctx_ws)? == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02"
+
+    // Future version 01 with trailing extension accepted per W3C spec
+    let ctx_v1 = parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra-field")?
+    assert ctx_v1.version == 1u8 && ctx_v1.is_sampled()
+    assert format_traceparent(ctx_v1)? == "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+    // Future version without trailing extension + boundary single-bit IDs accepted
+    let ctx_fe = parse_traceparent("fe-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00")?
+    assert ctx_fe.version == 0xfeu8 && !ctx_fe.is_sampled()
+    let ctx_edge = parse_traceparent("00-00000000000000000000000000000001-0000000000000001-ff")?
+    assert ctx_edge.is_sampled() && ctx_edge.trace_flags == 0xffu8
+    assert is_valid_traceparent(h_ok)
+    assert !is_valid_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+    assert !is_valid_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-ext\x00bad")
+
+    // Strict rejections
+    let bad_headers: Vec<str> = [
+        // Version ff forbidden
+        "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        // All-zero trace_id
+        "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
+        // All-zero parent_id
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
+        // Uppercase hex rejected per W3C spec
+        "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067AA0BA902B7-01",
+        "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F",
+        // v00 trailing chars rejected
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
+        // Future version malformed trailer (no '-' or bare '-')
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01extra",
+        "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-",
+        // Wrong lengths / delimiters / CRLF
+        "00-4bf92f3577b34da6a3ce929d0e0e473-00f067aa0ba902b7-01",
+        "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n",
+        "",
+    ]
+    for bh in bad_headers {
+        assert (try parse_traceparent(bh)).is_err()
+    }
+
+    // format_traceparent validates inputs fail-closed
+    assert (try format_traceparent(TraceContext { version: 0xffu8, trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", parent_id: "00f067aa0ba902b7", trace_flags: 1u8 })).is_err()
+    assert (try format_traceparent(TraceContext { version: 0u8, trace_id: "00000000000000000000000000000000", parent_id: "00f067aa0ba902b7", trace_flags: 1u8 })).is_err()
+    assert (try format_traceparent(TraceContext { version: 0u8, trace_id: "4BF92F3577B34DA6A3CE929D0E0E4736", parent_id: "00f067aa0ba902b7", trace_flags: 1u8 })).is_err()
+}
+
+test "http push sink dry_run redacts secrets and blocks SSRF and invalid configs fail-closed" {
+    provide { std.sys.Host } {
+        let p_sk = "sk_"
+        let secret_tok = "otel_tok_987654321"
+        let line = "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"id\":\"s1\",\"project_id\":\"eddy\",\"trace_id\":\"t1\",\"service\":\"api\",\"name\":\"op\",\"attrs_json\":\"key=${p_sk}live_1122334455\",\"ts_ms\":1735344000000}"
+
+        // Default dry_run: true never connects and returns redacted NDJSON preview
+        let cfg = HttpSinkConfig {
+            endpoint: "https://ingest.example.com/v1/otel",
+            bearer_token: secret_tok.clone(),
+        }
+        assert cfg.dry_run
+        assert cfg.policy == .PublicOnly
+        let rc = emit_http_batch(cfg, [line.clone()])
+        assert rc.ok && rc.dry_run && rc.records_sent == 1u64 && rc.bytes_sent > 0u64
+        assert !rc.payload_preview.contains("1122334455")
+        assert !rc.payload_preview.contains(secret_tok)
+        assert !rc.target.contains(secret_tok)
+
+        // SSRF & fail-closed rejections under .PublicOnly
+        let bad_cfgs: Vec<HttpSinkConfig> = [
+            // Cloud metadata IP rejected even with Loopback
+            HttpSinkConfig { endpoint: "http://169.254.169.254/latest/meta-data/", dry_run: false, policy: .PublicOnly },
+            HttpSinkConfig { endpoint: "http://169.254.169.254/latest/meta-data/", dry_run: false, policy: .Loopback },
+            // Loopback rejected under PublicOnly (both http and https)
+            HttpSinkConfig { endpoint: "https://127.0.0.1/v1/otel", dry_run: false, policy: .PublicOnly },
+            HttpSinkConfig { endpoint: "http://127.0.0.1:8080/v1/otel", dry_run: false, policy: .PublicOnly },
+            // Plain http:// rejected under PublicOnly
+            HttpSinkConfig { endpoint: "http://ingest.example.com/v1/otel", dry_run: true, policy: .PublicOnly },
+            // URL credentials rejected
+            HttpSinkConfig { endpoint: "https://user:pass@ingest.example.com/v1/otel", dry_run: true, policy: .PublicOnly },
+            // CRLF in bearer token or endpoint rejected
+            HttpSinkConfig { endpoint: "https://ingest.example.com/v1/otel", bearer_token: "tok\r\nX-Evil: 1", dry_run: true },
+            HttpSinkConfig { endpoint: "https://ingest.example.com/v1\r\n", dry_run: true },
+            // max_batch_bytes == 0 rejected
+            HttpSinkConfig { endpoint: "https://ingest.example.com/v1/otel", max_batch_bytes: 0u64, dry_run: true },
+        ]
+        for bc in bad_cfgs {
+            assert validate_http_sink_config(bc) is .Err(_)
+            let r = emit_http_batch(bc, [line.clone()])
+            assert !r.ok && !r.error.is_empty()
+            assert !r.error.contains("X-Evil")
+        }
+
+        // PrivateLan permits RFC1918 http:// in dry_run while STILL blocking cloud metadata IPv4 & IPv6
+        let lan_cfg = HttpSinkConfig {
+            endpoint: "http://10.0.0.5:9000/v1/otel?token=secret_query_tok",
+            policy: .PrivateLan,
+            dry_run: true,
+        }
+        let r_lan = emit_http_batch(lan_cfg, [line.clone()])
+        assert r_lan.ok && r_lan.dry_run && r_lan.target == "http://10.0.0.5:9000/v1/otel"
+        assert !r_lan.target.contains("secret_query_tok")
+        assert validate_http_sink_config(HttpSinkConfig { endpoint: "http://169.254.169.254/latest", policy: .PrivateLan, dry_run: true }) is .Err(_)
+        assert validate_http_sink_config(HttpSinkConfig { endpoint: "http://[fd00:ec2::254]/latest", policy: .PrivateLan, dry_run: true }) is .Err(_)
+
+        // Batch byte cap enforced fail-closed
+        let tiny_cfg = HttpSinkConfig {
+            endpoint: "https://ingest.example.com/v1/otel",
+            max_batch_bytes: 16u64,
+            dry_run: true,
+        }
+        let r_big = emit_http_batch(tiny_cfg, [line])
+        assert !r_big.ok && r_big.error.contains("batch_too_large")
+    }
+}
+
+priv fn otel_test_ingest_handler(req: bloodkit.http.HttpRequest) -> bloodkit.http.HttpResponse {
+    if req.path == "/fail500" {
+        return bloodkit.http.error_response(500u16, "backend down auth=${req.auth_header}")
+    }
+    if req.method != "POST" || req.path != "/v1/otel" {
+        return bloodkit.http.error_response(404u16, "not found")
+    }
+    let ct = bloodkit.http.get_header(req, "content-type")
+    let auth = bloodkit.http.get_header(req, "authorization")
+    if ct != "application/x-ndjson" {
+        return bloodkit.http.error_response(415u16, "bad content-type: ${ct}")
+    }
+    if auth != "Bearer otel_live_secret_xyz999" {
+        return bloodkit.http.error_response(401u16, "bad auth")
+    }
+    // Verify body was redacted before transmission
+    if req.body.contains("7766554433") || req.body.contains("bob@example.com") {
+        return bloodkit.http.error_response(422u16, "unredacted secret in body")
+    }
+    if !req.body.contains("\"kind\":\"span\"") || !req.body.contains("\n") {
+        return bloodkit.http.error_response(400u16, "expected multi-line ndjson")
+    }
+    bloodkit.http.json_response(202u16, "{\"accepted\":2}")
+}
+
+test "http push sink live loopback POST sends ndjson, bearer auth, redacted body, and never leaks token on 500" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bloodkit.http.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let srv_cfg = bloodkit.http.ServerConfig { bind_host: "127.0.0.1", port: port }
+        let p_sk = "sk_"
+        let token = "otel_live_secret_xyz999"
+        let batch: Vec<str> = [
+            "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"id\":\"s1\",\"project_id\":\"eddy\",\"trace_id\":\"t1\",\"service\":\"api\",\"name\":\"GET /\",\"attrs_json\":\"${p_sk}live_7766554433\",\"ts_ms\":1735344000000}",
+            "{\"schema\":\"freewill.otel.v1\",\"kind\":\"metric\",\"id\":\"m1\",\"project_id\":\"eddy\",\"service\":\"api\",\"name\":\"qps\",\"value\":5.0,\"labels_json\":\"bob@example.com\",\"ts_ms\":1735344000001}",
+        ]
+
+        scope {
+            let srv = fork {
+                let _ = provide { std.sys.Poll.Live } {
+                    bloodkit.http.serve_loop(listener, srv_cfg, 2u64, otel_test_ingest_handler)
+                }
+            }
+
+            // 1. Live 202 Accepted POST with Bearer token and redacted NDJSON batch
+            let ok_cfg = HttpSinkConfig {
+                endpoint: "http://127.0.0.1:${port}/v1/otel",
+                bearer_token: token.clone(),
+                dry_run: false,
+                policy: .Loopback,
+                timeout_ms: 5_000i64,
+            }
+            let r_ok = emit_http_batch(ok_cfg, batch.clone())
+            assert r_ok.ok
+            assert !r_ok.dry_run
+            assert r_ok.status == 202u16
+            assert r_ok.records_sent == 2u64
+            assert r_ok.bytes_sent > 0u64
+            assert r_ok.payload_preview.is_empty()
+            assert r_ok.error.is_empty()
+            assert !r_ok.target.contains(token)
+
+            // 2. Live 500 failure returns !ok with status 500 and NEVER leaks bearer token even if server echoed it
+            let fail_cfg = HttpSinkConfig {
+                endpoint: "http://127.0.0.1:${port}/fail500",
+                bearer_token: token.clone(),
+                dry_run: false,
+                policy: .Loopback,
+                timeout_ms: 5_000i64,
+            }
+            let r_fail = emit_http_batch(fail_cfg, batch)
+            assert !r_fail.ok
+            assert !r_fail.dry_run
+            assert r_fail.status == 500u16
+            assert r_fail.records_sent == 0u64
+            assert r_fail.error.contains("500")
+            assert !r_fail.error.contains(token)
+            assert !r_fail.target.contains(token)
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+priv fn sort5_u64(mut arr: [u64; 5]) {
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let j = i + 1u64
+        while j < 5u64 {
+            if arr[j] < arr[i] {
+                let tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+test "bench: parse_traceparent, parse_otel_jsonl, and format_span_jsonl" {
+    provide { std.sys.Host } {
+        let tp_hdr = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let span_obj = OtelSpan {
+            id: "spn_bench_1",
+            project_id: "eddy",
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736",
+            parent_span_id: "00f067aa0ba902b7",
+            service: "api",
+            name: "POST /v1/render",
+            status: "ok",
+            duration_ms: 42.5,
+            attrs_json: "{\"region\":\"us-east\",\"clip\":\"c123\"}",
+            ts_ms: 1735344000123i64,
+        }
+        let canon_line = format_span_jsonl(span_obj.clone())
+        let legacy_line = "{\"schema\":\"freewill.otel.v1\",\"kind\":\"span\",\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"span_id\":\"spn_bench_1\",\"project_id\":\"eddy\",\"name\":\"POST /v1/render\",\"start_ms\":1735344000123,\"duration_ms\":42,\"status\":\"ok\",\"attrs\":\"clip=c123\"}"
+
+        let tp_iters: u64 = 20_000u64
+        let json_iters: u64 = 2_000u64
+        let w_tp: [u64; 5] = [0u64; 5]
+        let w_parse: [u64; 5] = [0u64; 5]
+        let w_legacy: [u64; 5] = [0u64; 5]
+        let w_fmt: [u64; 5] = [0u64; 5]
+        let r: u64 = 0u64
+        while r < 5u64 {
+            let t0 = std.sys.Clock.now()
+            let acc1: u64 = 0u64
+            let i: u64 = 0u64
+            while i < tp_iters {
+                let c = parse_traceparent(tp_hdr)?
+                if c.is_sampled() { acc1 += 1u64 }
+                i += 1u64
+            }
+            w_tp[r] = std.sys.Clock.now() - t0
+            assert acc1 == tp_iters
+
+            let t1 = std.sys.Clock.now()
+            let acc2: u64 = 0u64
+            i = 0u64
+            while i < json_iters {
+                if parse_otel_jsonl(canon_line)? is .Span(s) { acc2 += s.id.len() }
+                i += 1u64
+            }
+            w_parse[r] = std.sys.Clock.now() - t1
+            assert acc2 == json_iters * 11u64
+
+            let t2 = std.sys.Clock.now()
+            let acc3: u64 = 0u64
+            i = 0u64
+            while i < json_iters {
+                if parse_otel_jsonl(legacy_line)? is .Span(s) { acc3 += s.id.len() }
+                i += 1u64
+            }
+            w_legacy[r] = std.sys.Clock.now() - t2
+            assert acc3 == json_iters * 11u64
+
+            let t3 = std.sys.Clock.now()
+            let acc4: u64 = 0u64
+            i = 0u64
+            while i < json_iters {
+                let out = format_span_jsonl(span_obj.clone())
+                acc4 += out.len()
+                i += 1u64
+            }
+            w_fmt[r] = std.sys.Clock.now() - t3
+            assert acc4 > 0u64
+
+            r += 1u64
+        }
+        sort5_u64(mut w_tp)
+        sort5_u64(mut w_parse)
+        sort5_u64(mut w_legacy)
+        sort5_u64(mut w_fmt)
+        let _ = try std.sys.Stdio.write_out(
+            "BENCH otel_sink: parse_traceparent=${w_tp[2u64] / tp_iters}ns/op parse_otel_canon=${w_parse[2u64] / json_iters}ns/op parse_otel_legacy=${w_legacy[2u64] / json_iters}ns/op format_span=${w_fmt[2u64] / json_iters}ns/op\n",
+        )
+    }
+}

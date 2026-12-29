@@ -1,9 +1,10 @@
 Package {
     name: "bloodkit.otel_sink"
     version: "0.1.1"
-    caps: [.Fs, .Clock, .Random]
-    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    caps: [.Fs, .Clock, .Random, .Net, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random, .Net, .Scheduler]
     deps: [
         Dep { name: "bloodkit.vault", caps: [.Fs, .Random] }
+        Dep { name: "bloodkit.http", caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
     ]
 }

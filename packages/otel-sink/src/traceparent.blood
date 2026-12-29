@@ -1,0 +1,168 @@
+namespace bloodkit.otel_sink
+
+// ---------------------------------------------------------------------------
+// W3C Trace Context Level 1/2 `traceparent` Zero-Alloc Parser & Formatter
+// ---------------------------------------------------------------------------
+
+/// Parsed W3C Trace Context `traceparent` header (`vv-trace_id-parent_id-flags`).
+@derive(Eq, Show)
+pub struct TraceContext {
+    pub version: u8 = 0u8
+    pub trace_id: str
+    pub parent_id: str
+    pub trace_flags: u8 = 0u8
+}
+
+/// Returns true when the W3C `sampled` bit (`0x01`) is set in `trace_flags`.
+pub fn TraceContext.is_sampled(ctx: TraceContext) -> bool {
+    (ctx.trace_flags & 1u8) != 0u8
+}
+
+@inline
+priv fn lower_hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10u8 }
+    0xffu8
+}
+
+@inline
+priv fn parse_lower_hex_u8(bs: [u8], pos: u64) -> Option<u8> {
+    let hi = lower_hex_nibble(bs[pos])
+    let lo = lower_hex_nibble(bs[pos + 1u64])
+    if hi == 0xffu8 || lo == 0xffu8 {
+        return .None
+    }
+    .Some((hi << 4u8) | lo)
+}
+
+@inline
+priv fn validate_trace_id_32_simd(bs: [u8], off: u64) -> bool {
+    let v = std.simd.u8x32.load_slice(bs, off)
+    let is_dig = (v >= std.simd.u8x32.splat('0')) & (v <= std.simd.u8x32.splat('9'))
+    let is_hex = (v >= std.simd.u8x32.splat('a')) & (v <= std.simd.u8x32.splat('f'))
+    if std.simd.boolx32.bitmask(is_dig | is_hex) != 0xFFFF_FFFFu32 {
+        return false
+    }
+    std.simd.boolx32.bitmask(v == std.simd.u8x32.splat('0')) != 0xFFFF_FFFFu32
+}
+
+@inline
+priv fn validate_parent_id_16_simd(bs: [u8], off: u64) -> bool {
+    let v = std.simd.u8x16.load_slice(bs, off)
+    let is_dig = (v >= std.simd.u8x16.splat('0')) & (v <= std.simd.u8x16.splat('9'))
+    let is_hex = (v >= std.simd.u8x16.splat('a')) & (v <= std.simd.u8x16.splat('f'))
+    if std.simd.boolx16.bitmask(is_dig | is_hex) != 0xFFFFu16 {
+        return false
+    }
+    std.simd.boolx16.bitmask(v == std.simd.u8x16.splat('0')) != 0xFFFFu16
+}
+
+priv fn validate_future_extension(bs: [u8], s: u64, e: u64) -> bool {
+    // Future versions (> 0x00 and < 0xff) allow optional '-' followed by >= 1 non-control byte.
+    let len = e - s
+    if len == 55u64 { return true }
+    if len < 57u64 || bs[s + 55u64] != '-' { return false }
+    let i = s + 56u64
+    while i < e {
+        let b = bs[i]
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+@inline
+priv fn validate_traceparent_bytes(bs: [u8]) -> Result<(u64, u8, u8), OtelSinkError> {
+    let s: u64 = 0u64
+    let e = bs.len
+    if e != 55u64 || bs[0u64] == ' ' || bs[0u64] == '\t' || bs[54u64] == ' ' || bs[54u64] == '\t' {
+        while s < e && (bs[s] == ' ' || bs[s] == '\t') { s += 1u64 }
+        while e > s && (bs[e - 1u64] == ' ' || bs[e - 1u64] == '\t') { e -= 1u64 }
+    }
+    let len = e - s
+    if len < 55u64 {
+        return .Err(sink_err("invalid_traceparent", "traceparent header is shorter than 55 bytes"))
+    }
+    if bs[s + 2u64] != '-' || bs[s + 35u64] != '-' || bs[s + 52u64] != '-' {
+        return .Err(sink_err("invalid_traceparent", "traceparent delimiters must be '-'"))
+    }
+    let .Some(version) = parse_lower_hex_u8(bs, s) else {
+        return .Err(sink_err("invalid_traceparent", "traceparent version must be 2 lowercase hex digits"))
+    }
+    if version == 0xffu8 {
+        return .Err(sink_err("invalid_traceparent", "traceparent version ff is forbidden"))
+    }
+    if version == 0u8 {
+        if len != 55u64 {
+            return .Err(sink_err("invalid_traceparent", "traceparent v00 must be exactly 55 bytes"))
+        }
+    } else if !validate_future_extension(bs, s, e) {
+        return .Err(sink_err("invalid_traceparent", "traceparent future version extension is malformed"))
+    }
+    let .Some(flags) = parse_lower_hex_u8(bs, s + 53u64) else {
+        return .Err(sink_err("invalid_traceparent", "traceparent flags must be 2 lowercase hex digits"))
+    }
+    if !validate_trace_id_32_simd(bs, s + 3u64) {
+        return .Err(sink_err("invalid_traceparent", "traceparent trace_id must be 32 non-zero lowercase hex digits"))
+    }
+    if !validate_parent_id_16_simd(bs, s + 36u64) {
+        return .Err(sink_err("invalid_traceparent", "traceparent parent_id must be 16 non-zero lowercase hex digits"))
+    }
+    .Ok((s, version, flags))
+}
+
+/// Zero-allocation predicate validating a W3C Trace Context `traceparent` header.
+pub fn is_valid_traceparent(header: str) -> bool {
+    let bs: [u8] = header
+    validate_traceparent_bytes(bs) is .Ok(_)
+}
+
+/// Strictly parses a W3C Trace Context `traceparent` header using a zero-alloc SIMD validation path.
+/// - Trims optional leading/trailing ASCII spaces (`' '`) and tabs (`'\t'`).
+/// - Requires lowercase hex `[0-9a-f]` only; rejects uppercase hex.
+/// - Rejects version `ff`, all-zero `trace_id`, all-zero `parent_id`, wrong lengths, and invalid separators.
+/// - For version `00`, requires exact 55-byte payload; for future versions `01..fe`, permits optional `'-'` + trailing fields.
+pub fn parse_traceparent(header: str) -> TraceContext fails { OtelSinkError } {
+    let bs: [u8] = header
+    let (s, version, flags) = match validate_traceparent_bytes(bs) {
+        .Ok(v) => v
+        .Err(e) => fail e
+    }
+    TraceContext {
+        version: version,
+        trace_id: header[(s + 3u64)..(s + 35u64)].clone(),
+        parent_id: header[(s + 36u64)..(s + 52u64)].clone(),
+        trace_flags: flags,
+    }
+}
+
+@inline
+priv fn push_lower_hex_u8(mut out: std.bytes.Bytes, v: u8) {
+    let digits: [u8] = "0123456789abcdef"
+    out.push_byte(digits[(v >> 4u8).to_u64()])
+    out.push_byte(digits[(v & 0x0fu8).to_u64()])
+}
+
+/// Validates and formats a `TraceContext` as a canonical 55-byte lowercase W3C `traceparent` header.
+pub fn format_traceparent(ctx: TraceContext) -> str fails { OtelSinkError } {
+    if ctx.version == 0xffu8 {
+        fail sink_err("invalid_traceparent", "traceparent version ff is forbidden")
+    }
+    let tb: [u8] = ctx.trace_id
+    if tb.len != 32u64 || !validate_trace_id_32_simd(tb, 0u64) {
+        fail sink_err("invalid_traceparent", "traceparent trace_id must be 32 non-zero lowercase hex digits")
+    }
+    let pb: [u8] = ctx.parent_id
+    if pb.len != 16u64 || !validate_parent_id_16_simd(pb, 0u64) {
+        fail sink_err("invalid_traceparent", "traceparent parent_id must be 16 non-zero lowercase hex digits")
+    }
+    let out = std.bytes.Bytes.with_capacity(55u64)
+    push_lower_hex_u8(mut out, ctx.version)
+    out.push_byte('-')
+    out.push_bytes(tb)
+    out.push_byte('-')
+    out.push_bytes(pb)
+    out.push_byte('-')
+    push_lower_hex_u8(mut out, ctx.trace_flags)
+    std.bytes.Bytes.into_str_lossy(move out)
+}

@@ -1,0 +1,671 @@
+namespace bloodkit.otel_sink
+
+// ---------------------------------------------------------------------------
+// Canonical `freewill.otel.v1` JSONL Schema, Single-Pass Parser & Migration
+// ---------------------------------------------------------------------------
+
+/// Canonical parsed telemetry record across spans, metrics, and errors.
+@derive(Eq, Show)
+pub enum OtelRecord {
+    Span(OtelSpan),
+    Metric(OtelMetric),
+    Error(OtelError),
+}
+
+priv struct ScanState {
+    schema: str = ""
+    kind: str = ""
+    typ: str = ""
+    id: str = ""
+    span_id: str = ""
+    project_id: str = ""
+    trace_id: str = ""
+    parent_span_id: str = ""
+    service: str = ""
+    service_name: str = ""
+    name: str = ""
+    operation: str = ""
+    status: str = ""
+    duration_ms: f64 = 0.0
+    attrs_json: str = ""
+    attrs: str = ""
+    value: f64 = 0.0
+    unit: str = ""
+    labels_json: str = ""
+    tags: str = ""
+    error_type: str = ""
+    error_kind: str = ""
+    message: str = ""
+    fingerprint: str = ""
+    stack: str = ""
+    ts_ms: i64 = 0i64
+    start_ms: i64 = 0i64
+    timestamp_ms: i64 = 0i64
+}
+
+@inline
+priv fn skip_ws(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = bs.len
+    while i < n {
+        let b = bs[i]
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' { break }
+        i += 1u64
+    }
+    i
+}
+
+@inline
+priv fn slice_eq(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    e - s == lb.len && std.bytes.eq(bs[s..e], lb)
+}
+
+/// Scans a JSON string token starting at opening `"` (`pos`).
+/// Returns `(content_start, content_end, next_pos_after_quote, has_escape, has_u_escape)`.
+priv fn scan_json_string(bs: [u8], pos: u64) -> Result<(u64, u64, u64, bool, bool), OtelSinkError> {
+    let n = bs.len
+    if pos >= n || bs[pos] != '"' {
+        return .Err(sink_err("bad_json", "expected JSON string"))
+    }
+    let start = pos + 1u64
+    let i = start
+    let has_esc = false
+    let has_u = false
+    while i < n {
+        let b = bs[i]
+        if b == '"' {
+            return .Ok((start, i, i + 1u64, has_esc, has_u))
+        }
+        if b == '\\' {
+            has_esc = true
+            i += 1u64
+            if i >= n { return .Err(sink_err("bad_json", "unterminated JSON escape")) }
+            if bs[i] == 'u' { has_u = true }
+            i += 1u64
+            continue
+        }
+        if b < 0x20u8 {
+            return .Err(sink_err("bad_json", "unescaped control byte in JSON string"))
+        }
+        i += 1u64
+    }
+    .Err(sink_err("bad_json", "unterminated JSON string"))
+}
+
+priv fn unescape_simple_escape(b: u8) -> Option<u8> {
+    if b == '"' || b == '\\' || b == '/' { return .Some(b) }
+    if b == 'n' { return .Some('\n') }
+    if b == 'r' { return .Some('\r') }
+    if b == 't' { return .Some('\t') }
+    if b == 'b' { return .Some(0x08u8) }
+    if b == 'f' { return .Some(0x0cu8) }
+    .None
+}
+
+@inline
+priv fn intern_common_otel_str(line: str, bs: [u8], s: u64, e: u64) -> str {
+    let len = e - s
+    if len == 0u64 { return "" }
+    if len == 2u64 {
+        if bs[s] == 'o' && bs[s + 1u64] == 'k' { return "ok" }
+        if bs[s] == '{' && bs[s + 1u64] == '}' { return "{}" }
+    } else if len == 4u64 && slice_eq(bs, s, e, "span") {
+        return "span"
+    } else if len == 5u64 && slice_eq(bs, s, e, "error") {
+        return "error"
+    } else if len == 6u64 && slice_eq(bs, s, e, "metric") {
+        return "metric"
+    } else if len == 16u64 && slice_eq(bs, s, e, OTEL_SCHEMA_VERSION) {
+        return OTEL_SCHEMA_VERSION
+    }
+    line[s..e].clone()
+}
+
+priv fn decode_json_string_val(
+    line: str,
+    bs: [u8],
+    s: u64,
+    e: u64,
+    has_esc: bool,
+    has_u: bool,
+) -> Result<str, OtelSinkError> {
+    if !has_esc {
+        return .Ok(intern_common_otel_str(line, bs, s, e))
+    }
+    if has_u {
+        let quoted = line[(s - 1u64)..(e + 1u64)]
+        return match try std.json.decode<str>(quoted) {
+            .Ok(v) => .Ok(v)
+            .Err(_) => .Err(sink_err("bad_json", "invalid unicode escape in JSON string"))
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(e - s)
+    let seg = s
+    let i = s
+    while i < e {
+        if bs[i] != '\\' {
+            i += 1u64
+            continue
+        }
+        if i > seg { out.push_bytes(bs[seg..i]) }
+        i += 1u64
+        if i >= e { return .Err(sink_err("bad_json", "unterminated escape")) }
+        let .Some(ub) = unescape_simple_escape(bs[i]) else {
+            return .Err(sink_err("bad_json", "invalid JSON string escape"))
+        }
+        out.push_byte(ub)
+        i += 1u64
+        seg = i
+    }
+    if seg < e { out.push_bytes(bs[seg..e]) }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+@inline
+priv fn skip_ascii_digits(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = bs.len
+    while i < n && bs[i] >= '0' && bs[i] <= '9' { i += 1u64 }
+    i
+}
+
+priv fn scan_json_number_end(bs: [u8], pos: u64) -> Result<(u64, bool), OtelSinkError> {
+    let n = bs.len
+    let i = if pos < n && bs[pos] == '-' { pos + 1u64 } else { pos }
+    let d_end = skip_ascii_digits(bs, i)
+    if d_end == i || (bs[i] == '0' && d_end > i + 1u64) {
+        return .Err(sink_err("bad_json", "invalid JSON number"))
+    }
+    i = d_end
+    let is_float = false
+    if i < n && bs[i] == '.' {
+        is_float = true
+        let f_start = i + 1u64
+        i = skip_ascii_digits(bs, f_start)
+        if i == f_start { return .Err(sink_err("bad_json", "invalid JSON fractional number")) }
+    }
+    if i < n && (bs[i] == 'e' || bs[i] == 'E') {
+        is_float = true
+        i += 1u64
+        if i < n && (bs[i] == '+' || bs[i] == '-') { i += 1u64 }
+        let e_start = i
+        i = skip_ascii_digits(bs, e_start)
+        if i == e_start { return .Err(sink_err("bad_json", "invalid JSON exponent")) }
+    }
+    .Ok((i, is_float))
+}
+
+priv fn parse_i64_slice(bs: [u8], s: u64, e: u64) -> Option<i64> {
+    if s >= e { return .None }
+    let neg = bs[s] == '-'
+    let i = if neg { s + 1u64 } else { s }
+    if i >= e || e - i > 19u64 { return .None }
+    let acc: u64 = 0u64
+    while i < e {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > 922_337_203_685_477_580u64 { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc > 9_223_372_036_854_775_808u64 { return .None }
+        .Some((0u64 - acc).to_i64())
+    } else {
+        if acc > 9_223_372_036_854_775_807u64 { return .None }
+        .Some(acc.to_i64())
+    }
+}
+
+priv fn parse_json_i64(bs: [u8], pos: u64) -> Result<(i64, u64), OtelSinkError> {
+    let (end, is_float) = scan_json_number_end(bs, pos)?
+    if is_float {
+        return .Err(sink_err("bad_json", "expected integer timestamp field"))
+    }
+    let .Some(val) = parse_i64_slice(bs, pos, end) else {
+        return .Err(sink_err("bad_json", "integer field out of i64 range"))
+    }
+    .Ok((val, end))
+}
+
+priv fn pow10_f64(exp: u64) -> f64 {
+    match exp {
+        0u64 => 1.0
+        1u64 => 10.0
+        2u64 => 100.0
+        3u64 => 1000.0
+        4u64 => 10_000.0
+        5u64 => 100_000.0
+        6u64 => 1_000_000.0
+        7u64 => 10_000_000.0
+        8u64 => 100_000_000.0
+        _ => 1_000_000_000.0
+    }
+}
+
+priv fn parse_fast_decimal_f64(bs: [u8], s: u64, e: u64) -> Option<f64> {
+    if s >= e || e - s > 16u64 { return .None }
+    let neg = bs[s] == '-'
+    let i = if neg { s + 1u64 } else { s }
+    let mant: u64 = 0u64
+    let digits: u64 = 0u64
+    let frac: u64 = 0u64
+    let seen_dot = false
+    while i < e {
+        let b = bs[i]
+        if b == '.' {
+            if seen_dot { return .None }
+            seen_dot = true
+            i += 1u64
+            continue
+        }
+        if b < '0' || b > '9' { return .None }
+        if digits >= 15u64 { return .None }
+        mant = mant * 10u64 + (b - '0').to_u64()
+        digits += 1u64
+        if seen_dot { frac += 1u64 }
+        i += 1u64
+    }
+    if digits == 0u64 || frac > 9u64 { return .None }
+    let v = mant.to_f64() / pow10_f64(frac)
+    .Some(if neg { -v } else { v })
+}
+
+priv fn parse_json_f64(line: str, bs: [u8], pos: u64) -> Result<(f64, u64), OtelSinkError> {
+    let (end, is_float) = scan_json_number_end(bs, pos)?
+    if !is_float {
+        if parse_i64_slice(bs, pos, end) is .Some(iv) {
+            return .Ok((iv.to_f64(), end))
+        }
+    } else if parse_fast_decimal_f64(bs, pos, end) is .Some(fv) {
+        return .Ok((fv, end))
+    }
+    match try std.json.decode<f64>(line[pos..end]) {
+        .Ok(fv) => .Ok((fv, end))
+        .Err(_) => .Err(sink_err("bad_json", "invalid JSON float field"))
+    }
+}
+
+priv fn skip_json_compound(bs: [u8], pos: u64) -> Result<u64, OtelSinkError> {
+    let n = bs.len
+    let depth: u64 = 0u64
+    let i = pos
+    while i < n {
+        let b = bs[i]
+        if b == '"' {
+            let (_, _, next_i, _, _) = scan_json_string(bs, i)?
+            i = next_i
+            continue
+        }
+        if b == '{' || b == '[' {
+            depth += 1u64
+        } else if b == '}' || b == ']' {
+            if depth == 0u64 { return .Err(sink_err("bad_json", "unbalanced JSON brackets")) }
+            depth -= 1u64
+            if depth == 0u64 { return .Ok(i + 1u64) }
+        }
+        i += 1u64
+    }
+    .Err(sink_err("bad_json", "unterminated JSON object or array"))
+}
+
+priv fn skip_json_value(bs: [u8], pos: u64) -> Result<u64, OtelSinkError> {
+    let n = bs.len
+    if pos >= n { return .Err(sink_err("bad_json", "unexpected end of JSON value")) }
+    let b = bs[pos]
+    if b == '"' {
+        let (_, _, next_i, _, _) = scan_json_string(bs, pos)?
+        return .Ok(next_i)
+    }
+    if b == '{' || b == '[' { return skip_json_compound(bs, pos) }
+    if b == '-' || (b >= '0' && b <= '9') {
+        let (end, _) = scan_json_number_end(bs, pos)?
+        return .Ok(end)
+    }
+    if pos + 4u64 <= n && (slice_eq(bs, pos, pos + 4u64, "true") || slice_eq(bs, pos, pos + 4u64, "null")) {
+        return .Ok(pos + 4u64)
+    }
+    if pos + 5u64 <= n && slice_eq(bs, pos, pos + 5u64, "false") {
+        return .Ok(pos + 5u64)
+    }
+    .Err(sink_err("bad_json", "unexpected token in JSON value"))
+}
+
+priv fn read_str_field_or(line: str, bs: [u8], pos: u64, fallback: str) -> Result<(str, u64), OtelSinkError> {
+    if pos < bs.len && bs[pos] == '"' {
+        let (s, e, next_i, has_esc, has_u) = scan_json_string(bs, pos)?
+        let val = decode_json_string_val(line, bs, s, e, has_esc, has_u)?
+        return .Ok((val, next_i))
+    }
+    let next_i = skip_json_value(bs, pos)?
+    .Ok((fallback.clone(), next_i))
+}
+
+priv fn parse_str_or_obj_field(line: str, bs: [u8], pos: u64) -> Result<(str, u64), OtelSinkError> {
+    if pos < bs.len && bs[pos] == '{' {
+        let end = skip_json_compound(bs, pos)?
+        return .Ok((line[pos..end].clone(), end))
+    }
+    read_str_field_or(line, bs, pos, "{}")
+}
+
+@inline
+priv fn read_str_field(line: str, bs: [u8], pos: u64) -> Result<(str, u64), OtelSinkError> {
+    read_str_field_or(line, bs, pos, "")
+}
+
+priv fn apply_field_len4(
+    mut st: ScanState,
+    line: str,
+    bs: [u8],
+    kbs: [u8],
+    ks: u64,
+    ke: u64,
+    vpos: u64,
+) -> Result<Option<u64>, OtelSinkError> {
+    if slice_eq(kbs, ks, ke, "kind") { let (v, np) = read_str_field(line, bs, vpos)?; st.kind = v; return .Ok(.Some(np)) }
+    if slice_eq(kbs, ks, ke, "name") { let (v, np) = read_str_field(line, bs, vpos)?; st.name = v; return .Ok(.Some(np)) }
+    if slice_eq(kbs, ks, ke, "type") { let (v, np) = read_str_field(line, bs, vpos)?; st.typ = v; return .Ok(.Some(np)) }
+    if slice_eq(kbs, ks, ke, "unit") { let (v, np) = read_str_field(line, bs, vpos)?; st.unit = v; return .Ok(.Some(np)) }
+    if slice_eq(kbs, ks, ke, "tags") { let (v, np) = parse_str_or_obj_field(line, bs, vpos)?; st.tags = v; return .Ok(.Some(np)) }
+    .Ok(.None)
+}
+
+priv fn apply_field_len5(
+    mut st: ScanState,
+    line: str,
+    bs: [u8],
+    kbs: [u8],
+    ks: u64,
+    ke: u64,
+    vpos: u64,
+) -> Result<Option<u64>, OtelSinkError> {
+    if slice_eq(kbs, ks, ke, "ts_ms") { let (v, np) = parse_json_i64(bs, vpos)?; st.ts_ms = v; return .Ok(.Some(np)) }
+    if slice_eq(kbs, ks, ke, "value") { let (v, np) = parse_json_f64(line, bs, vpos)?; st.value = v; return .Ok(.Some(np)) }
+    if slice_eq(kbs, ks, ke, "attrs") { let (v, np) = parse_str_or_obj_field(line, bs, vpos)?; st.attrs = v; return .Ok(.Some(np)) }
+    if slice_eq(kbs, ks, ke, "stack") { let (v, np) = read_str_field(line, bs, vpos)?; st.stack = v; return .Ok(.Some(np)) }
+    .Ok(.None)
+}
+
+priv fn apply_field_short(
+    mut st: ScanState,
+    line: str,
+    bs: [u8],
+    kbs: [u8],
+    ks: u64,
+    ke: u64,
+    vpos: u64,
+) -> Result<Option<u64>, OtelSinkError> {
+    let klen = ke - ks
+    if klen == 2u64 && slice_eq(kbs, ks, ke, "id") {
+        let (v, np) = read_str_field(line, bs, vpos)?; st.id = v; return .Ok(.Some(np))
+    }
+    if klen == 4u64 { return apply_field_len4(mut st, line, bs, kbs, ks, ke, vpos) }
+    if klen == 5u64 { return apply_field_len5(mut st, line, bs, kbs, ks, ke, vpos) }
+    if klen == 6u64 {
+        if slice_eq(kbs, ks, ke, "schema") { let (v, np) = read_str_field(line, bs, vpos)?; st.schema = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "status") { let (v, np) = read_str_field(line, bs, vpos)?; st.status = v; return .Ok(.Some(np)) }
+    }
+    .Ok(.None)
+}
+
+priv fn apply_field_medium(
+    mut st: ScanState,
+    line: str,
+    bs: [u8],
+    kbs: [u8],
+    ks: u64,
+    ke: u64,
+    vpos: u64,
+) -> Result<Option<u64>, OtelSinkError> {
+    let klen = ke - ks
+    if klen == 7u64 {
+        if slice_eq(kbs, ks, ke, "service") { let (v, np) = read_str_field(line, bs, vpos)?; st.service = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "span_id") { let (v, np) = read_str_field(line, bs, vpos)?; st.span_id = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "message") { let (v, np) = read_str_field(line, bs, vpos)?; st.message = v; return .Ok(.Some(np)) }
+    }
+    if klen == 8u64 {
+        if slice_eq(kbs, ks, ke, "trace_id") { let (v, np) = read_str_field(line, bs, vpos)?; st.trace_id = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "start_ms") { let (v, np) = parse_json_i64(bs, vpos)?; st.start_ms = v; return .Ok(.Some(np)) }
+    }
+    if klen == 9u64 && slice_eq(kbs, ks, ke, "operation") {
+        let (v, np) = read_str_field(line, bs, vpos)?; st.operation = v; return .Ok(.Some(np))
+    }
+    if klen == 10u64 {
+        if slice_eq(kbs, ks, ke, "project_id") { let (v, np) = read_str_field(line, bs, vpos)?; st.project_id = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "attrs_json") { let (v, np) = parse_str_or_obj_field(line, bs, vpos)?; st.attrs_json = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "error_type") { let (v, np) = read_str_field(line, bs, vpos)?; st.error_type = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "error_kind") { let (v, np) = read_str_field(line, bs, vpos)?; st.error_kind = v; return .Ok(.Some(np)) }
+    }
+    .Ok(.None)
+}
+
+priv fn apply_field_long(
+    mut st: ScanState,
+    line: str,
+    bs: [u8],
+    kbs: [u8],
+    ks: u64,
+    ke: u64,
+    vpos: u64,
+) -> Result<Option<u64>, OtelSinkError> {
+    let klen = ke - ks
+    if klen == 11u64 {
+        if slice_eq(kbs, ks, ke, "duration_ms") { let (v, np) = parse_json_f64(line, bs, vpos)?; st.duration_ms = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "labels_json") { let (v, np) = parse_str_or_obj_field(line, bs, vpos)?; st.labels_json = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "fingerprint") { let (v, np) = read_str_field(line, bs, vpos)?; st.fingerprint = v; return .Ok(.Some(np)) }
+    }
+    if klen == 12u64 {
+        if slice_eq(kbs, ks, ke, "timestamp_ms") { let (v, np) = parse_json_i64(bs, vpos)?; st.timestamp_ms = v; return .Ok(.Some(np)) }
+        if slice_eq(kbs, ks, ke, "service_name") { let (v, np) = read_str_field(line, bs, vpos)?; st.service_name = v; return .Ok(.Some(np)) }
+    }
+    if klen == 14u64 && slice_eq(kbs, ks, ke, "parent_span_id") {
+        let (v, np) = read_str_field(line, bs, vpos)?; st.parent_span_id = v; return .Ok(.Some(np))
+    }
+    .Ok(.None)
+}
+
+priv fn dispatch_otel_field(
+    mut st: ScanState,
+    line: str,
+    bs: [u8],
+    kbs: [u8],
+    ks: u64,
+    ke: u64,
+    vpos: u64,
+) -> Result<u64, OtelSinkError> {
+    let klen = ke - ks
+    if klen <= 6u64 {
+        if apply_field_short(mut st, line, bs, kbs, ks, ke, vpos)? is .Some(np) { return .Ok(np) }
+    } else if klen <= 10u64 {
+        if apply_field_medium(mut st, line, bs, kbs, ks, ke, vpos)? is .Some(np) { return .Ok(np) }
+    } else if klen <= 14u64 {
+        if apply_field_long(mut st, line, bs, kbs, ks, ke, vpos)? is .Some(np) { return .Ok(np) }
+    }
+    skip_json_value(bs, vpos)
+}
+
+priv fn scan_otel_object(line: str) -> Result<ScanState, OtelSinkError> {
+    let bs: [u8] = line
+    let n = bs.len
+    let pos = skip_ws(bs, 0u64)
+    if pos >= n || bs[pos] != '{' {
+        return .Err(sink_err("bad_json", "OTel JSONL record must be a JSON object"))
+    }
+    pos = skip_ws(bs, pos + 1u64)
+    let st = ScanState {}
+    if pos < n && bs[pos] == '}' {
+        if skip_ws(bs, pos + 1u64) != n {
+            return .Err(sink_err("bad_json", "trailing bytes after JSON object"))
+        }
+        return .Ok(move st)
+    }
+    loop {
+        let (ks, ke, after_k, has_esc, has_u) = scan_json_string(bs, pos)?
+        pos = skip_ws(bs, after_k)
+        if pos >= n || bs[pos] != ':' {
+            return .Err(sink_err("bad_json", "expected ':' after JSON key"))
+        }
+        let vpos = skip_ws(bs, pos + 1u64)
+        let after_val = if !has_esc {
+            dispatch_otel_field(mut st, line, bs, bs, ks, ke, vpos)?
+        } else {
+            let decoded_key = decode_json_string_val(line, bs, ks, ke, has_esc, has_u)?
+            let kbs: [u8] = decoded_key
+            dispatch_otel_field(mut st, line, bs, kbs, 0u64, kbs.len, vpos)?
+        }
+        pos = skip_ws(bs, after_val)
+        if pos >= n {
+            return .Err(sink_err("bad_json", "unterminated JSON object"))
+        }
+        if bs[pos] == ',' {
+            pos = skip_ws(bs, pos + 1u64)
+            continue
+        }
+        if bs[pos] == '}' {
+            if skip_ws(bs, pos + 1u64) != n {
+                return .Err(sink_err("bad_json", "trailing bytes after JSON object"))
+            }
+            return .Ok(move st)
+        }
+        return .Err(sink_err("bad_json", "expected ',' or '}' in JSON object"))
+    }
+    .Err(sink_err("bad_json", "unterminated JSON object"))
+}
+
+@inline
+priv fn pick_non_empty(move primary: str, move alias: str) -> str {
+    if !primary.is_empty() { primary } else { alias }
+}
+
+@inline
+priv fn pick_non_empty_or(move primary: str, move alias: str, fallback: str) -> str {
+    if !primary.is_empty() { return primary }
+    if !alias.is_empty() { return alias }
+    fallback.clone()
+}
+
+@inline
+priv fn pick_ts_span(ts_ms: i64, start_ms: i64, timestamp_ms: i64) -> i64 {
+    if ts_ms != 0i64 { return ts_ms }
+    if start_ms != 0i64 { return start_ms }
+    timestamp_ms
+}
+
+@inline
+priv fn pick_ts_pair(ts_ms: i64, timestamp_ms: i64) -> i64 {
+    if ts_ms != 0i64 { ts_ms } else { timestamp_ms }
+}
+
+priv fn validate_schema_version(schema: str) fails { OtelSinkError } {
+    if schema.is_empty() || schema == OTEL_SCHEMA_VERSION {
+        return
+    }
+    fail sink_err("unsupported_schema", "unsupported OTel JSONL schema version")
+}
+
+@inline
+priv fn normalize_kind(kind: str, typ: str) -> str {
+    let raw = if !kind.is_empty() { kind } else { typ }
+    if raw == "span" { return "span" }
+    if raw == "metric" { return "metric" }
+    if raw == "error" { return "error" }
+    std.text.ascii_lower_str(raw.trim())
+}
+
+priv fn state_to_record(move st: ScanState) -> OtelRecord fails { OtelSinkError } {
+    validate_schema_version(st.schema)?
+    let kind = normalize_kind(st.kind, st.typ)
+    if kind == "span" {
+        return .Span(OtelSpan {
+            schema: OTEL_SCHEMA_VERSION,
+            kind: "span",
+            id: pick_non_empty(move st.id, move st.span_id),
+            project_id: st.project_id,
+            trace_id: st.trace_id,
+            parent_span_id: st.parent_span_id,
+            service: pick_non_empty(move st.service, move st.service_name),
+            name: pick_non_empty(move st.name, move st.operation),
+            status: if st.status.is_empty() { "ok" } else { st.status },
+            duration_ms: safe_f64(st.duration_ms),
+            attrs_json: pick_non_empty_or(move st.attrs_json, move st.attrs, "{}"),
+            ts_ms: pick_ts_span(st.ts_ms, st.start_ms, st.timestamp_ms),
+        })
+    }
+    if kind == "metric" {
+        return .Metric(OtelMetric {
+            schema: OTEL_SCHEMA_VERSION,
+            kind: "metric",
+            id: st.id,
+            project_id: st.project_id,
+            service: pick_non_empty(move st.service, move st.service_name),
+            name: st.name,
+            value: safe_f64(st.value),
+            unit: st.unit,
+            labels_json: pick_non_empty_or(move st.labels_json, move st.tags, "{}"),
+            ts_ms: pick_ts_pair(st.ts_ms, st.timestamp_ms),
+        })
+    }
+    if kind == "error" {
+        return .Error(OtelError {
+            schema: OTEL_SCHEMA_VERSION,
+            kind: "error",
+            project_id: st.project_id,
+            service: pick_non_empty(move st.service, move st.service_name),
+            error_type: pick_non_empty(move st.error_type, move st.error_kind),
+            message: st.message,
+            fingerprint: st.fingerprint,
+            ts_ms: pick_ts_pair(st.ts_ms, st.timestamp_ms),
+            trace_id: st.trace_id,
+            stack: st.stack,
+        })
+    }
+    fail sink_err("unknown_kind", "unsupported OTel JSONL record kind")
+}
+
+/// Parses a single canonical or legacy `freewill.otel.v1` JSONL line into an `OtelRecord`.
+/// Accepts both `bloodkit.otel_sink` canonical keys and legacy `bloodspine` (`getzeny.otel`) aliases.
+/// Rejects unknown future schema versions with `OtelSinkError { code: "unsupported_schema", .. }`.
+pub fn parse_otel_jsonl(line: str) -> OtelRecord fails { OtelSinkError } {
+    let st = match move scan_otel_object(line) {
+        .Ok(v) => move v
+        .Err(e) => fail e
+    }
+    state_to_record(move st)?
+}
+
+/// Parses a canonical or legacy `OtelSpan` JSONL line.
+pub fn parse_span_jsonl(line: str) -> OtelSpan fails { OtelSinkError } {
+    match parse_otel_jsonl(line)? {
+        .Span(s) => s
+        _ => fail sink_err("wrong_kind", "JSONL record kind is not span")
+    }
+}
+
+/// Parses a canonical or legacy `OtelMetric` JSONL line.
+pub fn parse_metric_jsonl(line: str) -> OtelMetric fails { OtelSinkError } {
+    match parse_otel_jsonl(line)? {
+        .Metric(m) => m
+        _ => fail sink_err("wrong_kind", "JSONL record kind is not metric")
+    }
+}
+
+/// Parses a canonical or legacy `OtelError` JSONL line.
+pub fn parse_error_jsonl(line: str) -> OtelError fails { OtelSinkError } {
+    match parse_otel_jsonl(line)? {
+        .Error(e) => e
+        _ => fail sink_err("wrong_kind", "JSONL record kind is not error")
+    }
+}
+
+/// Parses any canonical or legacy `freewill.otel.v1` JSONL line and re-emits a canonical,
+/// secret-redacted `freewill.otel.v1` JSONL line.
+pub fn migrate_legacy_jsonl_line(line: str) -> str fails { OtelSinkError } {
+    match parse_otel_jsonl(line)? {
+        .Span(s) => format_span_jsonl(s)
+        .Metric(m) => format_metric_jsonl(m)
+        .Error(e) => format_error_jsonl(e)
+    }
+}
