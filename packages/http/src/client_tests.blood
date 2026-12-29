@@ -16,7 +16,9 @@ test "client URL parser accepts HTTPS DNS hostnames and blocks backslash/metadat
     assert parse_client_url_parts("http://169.254.169.254\\latest/meta-data", true) is .Err(_)
     assert parse_client_url_parts("https://metadata.goog/computeMetadata/v1/", true) is .Err(_)
     assert parse_client_url_parts("https://metadata.google.internal/", true) is .Err(_)
-    assert parse_client_url_parts("https://[::1]/", true) is .Err(_)
+    assert parse_client_url_parts("https://[::1]/", false) is .Err(_)
+    assert parse_client_url_parts("https://[::1]/", true) is .Ok(u6) && u6.host == "::1" && u6.host_header == "[::1]"
+    assert parse_client_url_parts("https://[::ffff:127.0.0.1]/", true) is .Err(_)
     assert parse_client_url_parts("https://evil.internal/secret", true) is .Err(_)
     assert parse_client_url_parts("file:///etc/passwd", true) is .Err(_)
 }
@@ -279,7 +281,7 @@ test "follow_redirects false returns 302 with Location, final_url, and redirects
             }
             let failover_ok = match build_client_get_wire(failover_parsed, ClientOptions { allow_loopback: true }) {
                 .Ok(wire) => match move exchange_http_once(failover_parsed, wire, 3_000i64, 4096u64) {
-                    .Ok(raw) => match parse_client_response_bytes(raw.view_of(), 4096u64) {
+                    .Ok((raw, _)) => match parse_client_response_bytes(raw.view_of(), 4096u64) {
                         .Ok(pr) => pr.status == 200u16 && pr.body == "reached:/failover-ok"
                         .Err(_) => false
                     }

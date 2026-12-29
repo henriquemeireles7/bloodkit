@@ -120,15 +120,33 @@ pub struct ServerConfig {
     pub max_write_buf_bytes: u64 = DEFAULT_MAX_WRITE_BUF_BYTES
 }
 
+@derive(Copy, Eq, Show)
+pub enum NetworkPolicy {
+    PublicOnly,
+    Loopback,
+    PrivateLan,
+}
+
 @derive(Eq, Show)
 pub struct ClientOptions {
     pub allow_loopback: bool = false
+    pub network_policy: NetworkPolicy = .PublicOnly
+    pub keep_alive: bool = false
     pub timeout_ms: i64 = 5_000i64
     pub max_response_bytes: u64 = 4_194_304u64
     pub max_redirects: u64 = 5u64
     pub follow_redirects: bool = true
     pub headers: Vec<HttpHeader> = []
     pub raw_bytes_only: bool = false
+}
+
+/// Resolves the effective outbound SSRF network policy while keeping `allow_loopback: true`
+/// backwards-compatible when `network_policy` is left at its default `.PublicOnly`.
+pub fn effective_network_policy(opts: ClientOptions) -> NetworkPolicy {
+    if opts.network_policy != .PublicOnly {
+        return opts.network_policy
+    }
+    if opts.allow_loopback { .Loopback } else { .PublicOnly }
 }
 
 @derive(Eq, Show)
@@ -141,6 +159,7 @@ pub struct ClientResponse {
     pub final_url: str = ""
     pub redirects_followed: u64 = 0u64
     pub resolved_ip_v4: str = ""
+    pub resolved_ip: str = ""
 }
 
 @derive(Copy, Eq, Show)

@@ -1,0 +1,470 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Tests for cl-6bd5 (IPv6 Connect + NetworkPolicy) & cl-f64b (Streaming Client)
+// ---------------------------------------------------------------------------
+
+test "cl-6bd5: NetworkPolicy PublicOnly vs Loopback vs PrivateLan on IPv4 & IPv6 + metadata fence" {
+    // Backwards-compatible effective_network_policy resolution
+    assert effective_network_policy(ClientOptions {}) == .PublicOnly
+    assert effective_network_policy(ClientOptions { allow_loopback: true }) == .Loopback
+    assert effective_network_policy(ClientOptions { network_policy: .PrivateLan }) == .PrivateLan
+    assert effective_network_policy(ClientOptions { allow_loopback: false, network_policy: .Loopback }) == .Loopback
+
+    // Public IPv4 & IPv6 allowed across ALL policies
+    let pub_v4 = validate_resolved_ip_with_policy("93.184.216.34", .PublicOnly)
+    assert pub_v4 is .Ok(.V4(ip4)) && ip4.addr == 0x5db8_d822u32
+    assert validate_resolved_ip_with_policy("93.184.216.34", .Loopback) is .Ok(.V4(_))
+    assert validate_resolved_ip_with_policy("93.184.216.34", .PrivateLan) is .Ok(.V4(_))
+
+    let pub_v6 = validate_resolved_ip_with_policy("2606:2800:220:1::1", .PublicOnly)
+    assert pub_v6 is .Ok(.V6(_))
+    assert validate_resolved_ip_with_policy("2606:2800:220:1::1", .Loopback) is .Ok(.V6(_))
+    assert validate_resolved_ip_with_policy("2606:2800:220:1::1", .PrivateLan) is .Ok(.V6(_))
+
+    // Loopback IPv4 & IPv6: blocked in PublicOnly, allowed in Loopback & PrivateLan
+    let loopbacks: Vec<str> = ["127.0.0.1", "127.0.0.2", "::1", "0:0:0:0:0:0:0:1"]
+    for ip in loopbacks {
+        assert validate_resolved_ip_with_policy(ip, .PublicOnly) is .Err(_)
+        assert validate_resolved_ip_with_policy(ip, .Loopback) is .Ok(_)
+        assert validate_resolved_ip_with_policy(ip, .PrivateLan) is .Ok(_)
+    }
+
+    // RFC 1918 IPv4 & ULA IPv6: blocked in PublicOnly & Loopback, ALLOWED in PrivateLan
+    let lan_ips: Vec<str> = [
+        "10.0.0.5",
+        "172.16.1.2",
+        "172.31.255.254",
+        "192.168.1.10",
+        "fd12:3456::1",
+        "fc00::1",
+    ]
+    for ip in lan_ips {
+        assert validate_resolved_ip_with_policy(ip, .PublicOnly) is .Err(_)
+        assert validate_resolved_ip_with_policy(ip, .Loopback) is .Err(_)
+        assert validate_resolved_ip_with_policy(ip, .PrivateLan) is .Ok(_)
+    }
+
+    // Cloud metadata, link-local, CGNAT, unspecified, multicast, IPv4-mapped/NAT64, zone IDs:
+    // ALWAYS BLOCKED across ALL 3 policies (including PrivateLan!)
+    let always_blocked: Vec<str> = [
+        "169.254.169.254",
+        "169.254.0.1",
+        "100.64.0.1",
+        "100.100.100.200",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "fd00:ec2::254",
+        "fd00:0ec2::254",
+        "fd00:ec2:0:0:0:0:0:254",
+        "fe80::1",
+        "fe80::1%eth0",
+        "fd12::1%eth0",
+        "::",
+        "ff02::1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.1",
+        "::ffff:127.0.0.1",
+        "64:ff9b::10.0.0.1",
+    ]
+    for ip in always_blocked {
+        assert validate_resolved_ip_with_policy(ip, .PublicOnly) is .Err(_)
+        assert validate_resolved_ip_with_policy(ip, .Loopback) is .Err(_)
+        assert validate_resolved_ip_with_policy(ip, .PrivateLan) is .Err(_)
+    }
+
+    // Bracketed IPv6 & PrivateLan URL parsing + keep_alive wire emission
+    assert parse_client_url_parts_with_policy("http://[::1]:8080/path", .PublicOnly) is .Err(_)
+    let v6_lo = parse_client_url_parts_with_policy("http://[::1]:8080/path", .Loopback)
+    assert v6_lo is .Ok(u6)
+        && u6.host == "::1"
+        && u6.host_header == "[::1]:8080"
+        && u6.port == 8080u16
+        && u6.path == "/path"
+        && u6.resolved_v6.len() == 1u64
+
+    assert parse_client_url_parts_with_policy("http://[fd12::1]:11434/v1/chat", .Loopback) is .Err(_)
+    let v6_lan = parse_client_url_parts_with_policy("http://[fd12::1]:11434/v1/chat", .PrivateLan)
+    assert v6_lan is .Ok(ulan) && ulan.host == "fd12::1" && ulan.host_header == "[fd12::1]:11434"
+    assert parse_client_url_parts_with_policy("http://[fd00:ec2::254]/latest/meta-data/", .PrivateLan) is .Err(_)
+    assert parse_client_url_parts_with_policy("http://192.168.1.50:11434/api/chat", .PrivateLan) is .Ok(_)
+    assert parse_client_url_parts_with_policy("http://10.0.0.5:8000/v1", .PrivateLan) is .Ok(_)
+    assert parse_client_url_parts_with_policy("http://169.254.169.254/latest/meta-data/", .PrivateLan) is .Err(_)
+    assert parse_client_url_parts_with_policy("http://metadata.google.internal/", .PrivateLan) is .Err(_)
+    assert parse_client_url_parts_with_policy("http://metadata.goog/", .PrivateLan) is .Err(_)
+
+    if v6_lo is .Ok(parsed_ok) {
+        let w_close = build_client_get_wire(parsed_ok.clone(), ClientOptions {})
+        assert w_close is .Ok(wc) && wc.contains("Host: [::1]:8080\r\n") && wc.contains("Connection: close\r\n")
+        let w_ka = build_client_get_wire(parsed_ok, ClientOptions { keep_alive: true })
+        assert w_ka is .Ok(wk) && wk.contains("Host: [::1]:8080\r\n") && wk.contains("Connection: keep-alive\r\n")
+    }
+}
+
+priv fn serve_v6_echo_once(listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let served: u64 = 0u64
+    while served < count {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+        let body = if req_txt.contains("/stream-v6") { "v6-stream-ok" } else { "v6-echo-ok" }
+        let wire = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(wire).view_of())
+        std.sys.Net.close_quiet(move conn)
+        served += 1u64
+    }
+}
+
+test "cl-6bd5: live IPv6 loopback ([::1]) connect via http_request_safe and http_stream_request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let v6_addr = std.sys.SocketAddr.v6(std.sys.Ipv6Addr.LOCALHOST, 0u16)
+        let listener = std.sys.Net.listen(v6_addr, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        // PublicOnly MUST fail closed BEFORE connecting
+        let blocked = http_request_safe("GET", "http://[::1]:${port}/v6-echo", "", ClientOptions {})
+        assert blocked is .Err(_)
+
+        scope {
+            let srv = fork { serve_v6_echo_once(listener, 3u64) }
+
+            // 1) http_request_safe with NetworkPolicy.Loopback
+            let r1 = http_request_safe(
+                "POST",
+                "http://[::1]:${port}/v6-echo",
+                "hi-v6",
+                ClientOptions { network_policy: .Loopback },
+            )
+            assert r1 is .Ok(ok1)
+                && ok1.status == 200u16
+                && ok1.body == "v6-echo-ok"
+                && ok1.resolved_ip == "::1"
+                && ok1.resolved_ip_v4 == ""
+
+            // 2) http_request_safe with NetworkPolicy.PrivateLan
+            let r2 = http_request_safe(
+                "GET",
+                "http://[::1]:${port}/v6-echo",
+                "",
+                ClientOptions { network_policy: .PrivateLan },
+            )
+            assert r2 is .Ok(ok2) && ok2.status == 200u16 && ok2.body == "v6-echo-ok" && ok2.resolved_ip == "::1"
+
+            // 3) http_stream_request over IPv6 loopback
+            let streamed = std.bytes.Bytes.new()
+            let r3 = http_stream_request(
+                "GET",
+                "http://[::1]:${port}/stream-v6",
+                "",
+                ClientOptions { network_policy: .Loopback },
+                |chunk| {
+                    streamed.push_bytes(chunk)
+                    true
+                },
+            )
+            assert r3 is .Ok(ok3)
+                && ok3.head.status == 200u16
+                && !ok3.aborted
+                && ok3.resolved_ip == "::1"
+                && std.text.from_utf8_lossy(streamed.view_of()) == "v6-stream-ok"
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "cl-f64b: ChunkDecoder 1-byte drip, multi-chunk, extensions, trailers, early-stop & errors" {
+    // 1) 1-byte drip test with chunk extension + trailers
+    let wire: [u8] = "5;ext=1;foo=bar\r\nHello\r\n7\r\n, world\r\n0\r\nX-Trailer: ok\r\n\r\n"
+    let dec1 = ChunkDecoder.new(1024u64)
+    let out1 = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < wire.len {
+        let step = ChunkDecoder.feed(mut dec1, wire[i..(i + 1u64)], |c| {
+            out1.push_bytes(c)
+            true
+        })
+        assert step is .Ok(true)
+        i += 1u64
+    }
+    assert ChunkDecoder.is_done(dec1)
+    assert ChunkDecoder.decoded_bytes(dec1) == 12u64
+    assert std.text.from_utf8_lossy(out1.view_of()) == "Hello, world"
+
+    // 2) Early-stop returns Ok(false) immediately
+    let dec_stop = ChunkDecoder.new(1024u64)
+    let calls: u64 = 0u64
+    let stop_res = ChunkDecoder.feed(mut dec_stop, wire, |_c| {
+        calls += 1u64
+        false
+    })
+    assert stop_res is .Ok(false) && calls == 1u64 && !ChunkDecoder.is_done(dec_stop)
+
+    // 3) Malformed hex, bare LF, missing CRLF after payload, cap overflow, oversized size line
+    let bad_hex: [u8] = "zz\r\nhi\r\n0\r\n\r\n"
+    let d_hex = ChunkDecoder.new(1024u64)
+    assert ChunkDecoder.feed(mut d_hex, bad_hex, |_c| true) is .Err(_)
+
+    let bare_lf: [u8] = "5\nHello\r\n0\r\n\r\n"
+    let d_lf = ChunkDecoder.new(1024u64)
+    assert ChunkDecoder.feed(mut d_lf, bare_lf, |_c| true) is .Err(_)
+
+    let bad_crlf: [u8] = "5\r\nHelloXX0\r\n\r\n"
+    let d_crlf = ChunkDecoder.new(1024u64)
+    assert ChunkDecoder.feed(mut d_crlf, bad_crlf, |_c| true) is .Err(_)
+
+    let d_cap = ChunkDecoder.new(8u64)
+    assert ChunkDecoder.feed(mut d_cap, wire, |_c| true) is .Err(_)
+
+    let huge_line = std.bytes.Bytes.with_capacity(5000u64)
+    huge_line.push_str("5;")
+    let k: u64 = 0u64
+    while k < 4500u64 { huge_line.push_byte('a'); k += 1u64 }
+    let d_huge = ChunkDecoder.new(1024u64)
+    assert ChunkDecoder.feed(mut d_huge, huge_line.view_of(), |_c| true) is .Err(_)
+}
+
+test "cl-f64b: SseFrameDecoder 1-byte drip, multi-line data, event/id/retry, comments, CRLF/LF/CR, early-stop & cap" {
+    let raw: [u8] = ": keepalive comment\r\nevent: token\r\nid: ev-1\r\nid: bad\0nul\r\nretry: 2500\r\ndata: line1\r\ndata:  indented\r\n\r\n\n: another\ndata:second\rdata:third\r\rdata: trailing-eof"
+    let dec = SseFrameDecoder.new(4096u64)
+    let frames: Vec<SseFrame> = []
+    let i: u64 = 0u64
+    while i < raw.len {
+        let step = SseFrameDecoder.feed(mut dec, raw[i..(i + 1u64)], |f| {
+            frames.push(f.clone())
+            true
+        })
+        assert step is .Ok(true)
+        i += 1u64
+    }
+    assert SseFrameDecoder.finish(mut dec, |f| { frames.push(f.clone()); true }) is .Ok(true)
+    assert frames.len() == 3u64
+    assert frames[0u64].event == "token"
+    assert frames[0u64].id == "ev-1"
+    assert SseFrameDecoder.last_event_id(dec) == "ev-1"
+    assert frames[0u64].retry_ms == .Some(2500i64)
+    assert frames[0u64].data == "line1\n indented"
+    assert frames[1u64].event == "" && frames[1u64].id == "" && frames[1u64].data == "second\nthird"
+    assert frames[2u64].data == "trailing-eof"
+
+    // Early stop on first frame
+    let dec_stop = SseFrameDecoder.new(4096u64)
+    let seen: u64 = 0u64
+    let r_stop = SseFrameDecoder.feed(mut dec_stop, raw, |_f| {
+        seen += 1u64
+        false
+    })
+    assert r_stop is .Ok(false) && seen == 1u64
+
+    // Oversized frame cap rejected
+    let dec_small = SseFrameDecoder.new(16u64)
+    let big_sse: [u8] = "data: 0123456789abcdefghijklmnopqrstuvwxyz\n\n"
+    assert SseFrameDecoder.feed(mut dec_small, big_sse, |_f| true) is .Err(_)
+}
+
+priv fn serve_stream_fixtures(listener: std.os.Fd, count: u64) needs { std.sys.Net, std.sys.Clock } {
+    let served: u64 = 0u64
+    while served < count {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+        let path = raw_req_path(req_txt)
+        if path == "/chunked-slow" {
+            let p1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\nb\r\nfirst-chunk\r\n"
+            let _ = try std.sys.Net.send(conn, std.bytes.of_str(p1).view_of())
+            std.time.sleep(std.time.millis(120i64))
+            let p2 = "c\r\nsecond-chunk\r\n0\r\n\r\n"
+            let _ = try std.sys.Net.send(conn, std.bytes.of_str(p2).view_of())
+        } else if path == "/abort-me" {
+            let p1 = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+            let _ = try std.sys.Net.send(conn, std.bytes.of_str(p1).view_of())
+            std.time.sleep(std.time.millis(250i64))
+        } else if path == "/ka-cl" {
+            let had_ka = req_txt.contains("Connection: keep-alive\r\n")
+            let body = if had_ka { "ka-ok-123" } else { "no-ka" }
+            let hdr = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\nConnection: keep-alive\r\n\r\n${body}"
+            let _ = try std.sys.Net.send(conn, std.bytes.of_str(hdr).view_of())
+            // Keep socket open briefly to prove client finishes on Content-Length without waiting for EOF
+            std.time.sleep(std.time.millis(250i64))
+        } else if path == "/sse-chunked" {
+            let ev1 = encode_sse_event("delta", "{\"t\":\"hi\"}", "s1")
+            let ev2 = encode_sse_event("done", "[DONE]", "s2")
+            let w = std.bytes.Bytes.with_capacity(256u64)
+            w.push_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+            push_hex_u64(mut w, ev1.len())
+            w.push_str("\r\n")
+            w.push_str(ev1)
+            w.push_str("\r\n")
+            let _ = try std.sys.Net.send(conn, w.view_of())
+            std.time.sleep(std.time.millis(40i64))
+            let w2 = std.bytes.Bytes.with_capacity(128u64)
+            push_hex_u64(mut w2, ev2.len())
+            w2.push_str("\r\n")
+            w2.push_str(ev2)
+            w2.push_str("\r\n0\r\n\r\n")
+            let _ = try std.sys.Net.send(conn, w2.view_of())
+        }
+        std.sys.Net.close_quiet(move conn)
+        served += 1u64
+    }
+}
+
+test "cl-f64b: live loopback http_stream_request incremental chunked, early-abort, keep-alive+100-Continue & http_stream_sse" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        scope {
+            let srv = fork { serve_stream_fixtures(listener, 5u64) }
+            let opts = ClientOptions { network_policy: .Loopback, timeout_ms: 4_000i64 }
+
+            // 1) Incremental chunked streaming: chunk 1 arrives BEFORE server sends chunk 2!
+            let chunk_times: Vec<i64> = []
+            let body_acc = std.bytes.Bytes.new()
+            let r_inc = http_stream_request(
+                "GET",
+                "http://127.0.0.1:${port}/chunked-slow",
+                "",
+                opts.clone(),
+                |chunk| {
+                    chunk_times.push(now_ms())
+                    body_acc.push_bytes(chunk)
+                    true
+                },
+            )
+            assert r_inc is .Ok(ri)
+                && ri.head.status == 200u16
+                && ri.head.is_chunked
+                && !ri.aborted
+                && ri.bytes_streamed == 23u64
+                && std.text.from_utf8_lossy(body_acc.view_of()) == "first-chunksecond-chunk"
+                && chunk_times.len() >= 2u64
+                && (chunk_times[chunk_times.len() - 1u64] - chunk_times[0u64]) >= 60i64
+
+            // 2) Live chunked SSE via http_stream_sse (all frames)
+            let sse_frames: Vec<SseFrame> = []
+            let r_sse = http_stream_sse(
+                "GET",
+                "http://127.0.0.1:${port}/sse-chunked",
+                "",
+                opts.clone(),
+                |frame| { sse_frames.push(frame.clone()); true },
+            )
+            assert r_sse is .Ok(rs)
+                && rs.head.status == 200u16
+                && !rs.aborted
+                && sse_frames.len() == 2u64
+                && sse_frames[0u64].event == "delta"
+                && sse_frames[0u64].id == "s1"
+                && sse_frames[0u64].data == "{\"t\":\"hi\"}"
+                && sse_frames[1u64].event == "done"
+                && sse_frames[1u64].data == "[DONE]"
+
+            // 3) Live SSE early stop on frame 1
+            let sse_early: Vec<SseFrame> = []
+            let r_sse_stop = http_stream_sse(
+                "GET",
+                "http://127.0.0.1:${port}/sse-chunked",
+                "",
+                opts.clone(),
+                |frame| { sse_early.push(frame.clone()); false },
+            )
+            assert r_sse_stop is .Ok(rss) && rss.aborted && sse_early.len() == 1u64
+
+            // 4) Content-Length + keep_alive: true + 100 Continue completes without waiting for 250ms EOF
+            let ka_opts = ClientOptions { network_policy: .Loopback, keep_alive: true, timeout_ms: 4_000i64 }
+            let ka_body = std.bytes.Bytes.new()
+            let t_ka = now_ms()
+            let r_ka = http_stream_request(
+                "GET",
+                "http://127.0.0.1:${port}/ka-cl",
+                "",
+                ka_opts,
+                |chunk| { ka_body.push_bytes(chunk); true },
+            )
+            let ka_elapsed = now_ms() - t_ka
+            assert r_ka is .Ok(rk)
+                && rk.head.status == 200u16
+                && rk.head.keep_alive
+                && !rk.aborted
+                && std.text.from_utf8_lossy(ka_body.view_of()) == "ka-ok-123"
+                && ka_elapsed < 150i64
+
+            // Wait for server to finish its /ka-cl hold before measuring /abort-me
+            std.time.sleep(std.time.millis(280i64))
+
+            // 5) Early abort stops immediately when on_bytes returns false (without waiting 250ms)
+            let t_abort = now_ms()
+            let r_ab = http_stream_request(
+                "GET",
+                "http://127.0.0.1:${port}/abort-me",
+                "",
+                opts,
+                |_chunk| false,
+            )
+            let abort_elapsed = now_ms() - t_abort
+            assert r_ab is .Ok(ra) && ra.aborted && ra.bytes_streamed == 5u64 && abort_elapsed < 150i64
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}
+
+test "cl-f64b: http_stream_sse against bloodkit.http serve_loop sse_response + live native TLS streaming" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // 1) Real bloodkit.http server emitting sse_response() -> http_stream_sse
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port }
+
+        scope {
+            let srv = fork {
+                let _ = provide { std.sys.Poll.Live } {
+                    serve_loop(listener, cfg, 1u64, |_req| sse_response("status", "line-a\nline-b", "ev-42"))
+                }
+            }
+            let got: Vec<SseFrame> = []
+            let r = http_stream_sse(
+                "GET",
+                "http://127.0.0.1:${port}/events",
+                "",
+                ClientOptions { network_policy: .Loopback, timeout_ms: 4_000i64 },
+                |frame| { got.push(frame.clone()); true },
+            )
+            let _ = std.tasks.Task.join(move srv)
+            assert r is .Ok(sr)
+                && sr.head.status == 200u16
+                && !sr.aborted
+                && got.len() == 1u64
+                && got[0u64].event == "status"
+                && got[0u64].id == "ev-42"
+                && got[0u64].retry_ms == .Some(3000i64)
+                && got[0u64].data == "line-a\nline-b"
+        }
+
+        // 2) Live native TLS streaming against https://example.com/
+        let tls_buf = std.bytes.Bytes.new()
+        let r_tls = http_stream_request(
+            "GET",
+            "https://example.com/",
+            "",
+            ClientOptions { timeout_ms: 10_000i64 },
+            |chunk| { tls_buf.push_bytes(chunk); true },
+        )
+        assert r_tls is .Ok(rt)
+            && rt.head.status == 200u16
+            && !rt.aborted
+            && rt.bytes_streamed > 0u64
+            && std.text.from_utf8_lossy(tls_buf.view_of()).contains("Example Domain")
+    }
+}

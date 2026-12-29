@@ -4,110 +4,123 @@ namespace bloodkit.http
 // Strict Zero-Alloc Byte-Level IPv6 Parser & Resolved-IP SSRF Fence
 // ---------------------------------------------------------------------------
 
-priv fn parse_hex_u16_range(bs: [u8], s: u64, e: u64) -> Option<u16> {
-    if s >= e { return .None }
-    let len = e - s
-    if len > 4u64 { return .None }
+@derive(Copy, Eq, Show)
+pub enum ResolvedIp {
+    V4(std.sys.Ipv4Addr),
+    V6(std.sys.Ipv6Addr),
+}
+
+priv fn parse_ipv6_v4_tail(
+    bs: [u8],
+    token_start: u64,
+    e: u64,
+    mut out: [u16; 8],
+    mut count: u64,
+) -> Option<u64> {
+    if count + 2u64 > 8u64 { return .None }
+    let .Some(v4) = parse_strict_ipv4_bytes(bs, token_start, e) else { return .None }
+    out[count] = ((v4.addr >> 16u32) & 0xffffu32).to_u16()
+    out[count + 1u64] = (v4.addr & 0xffffu32).to_u16()
+    count += 2u64
+    .Some(e)
+}
+
+priv fn parse_ipv6_group_token(
+    bs: [u8],
+    pos: u64,
+    e: u64,
+    mut out: [u16; 8],
+    mut count: u64,
+) -> Option<u64> {
+    if count >= 8u64 { return .None }
+    let i = pos
     let acc: u16 = 0u16
-    let i = s
     while i < e {
-        let .Some(nib) = std.enc.hex_nibble(bs[i]) else { return .None }
+        let b = bs[i]
+        if b == ':' { break }
+        if b == '.' { return parse_ipv6_v4_tail(bs, pos, e, mut out, mut count) }
+        if i - pos >= 4u64 { return .None }
+        let .Some(nib) = std.enc.hex_nibble(b) else { return .None }
         acc = (acc << 4u16) | nib.to_u16()
         i += 1u64
     }
-    .Some(acc)
+    if i == pos { return .None }
+    out[count] = acc
+    count += 1u64
+    if i < e {
+        let next = i + 1u64
+        if next == e { return .None }
+        return .Some(next)
+    }
+    .Some(e)
 }
 
-priv fn parse_ipv6_group_slice(
-    bs: [u8],
-    s: u64,
-    e: u64,
-    allow_v4_tail: bool,
-) -> Option<([u16; 8], u64)> {
-    let out: [u16; 8] = [0u16; 8]
-    if s == e { return .Some((out, 0u64)) }
-    let count: u64 = 0u64
-    let pos = s
-    while pos < e {
-        let colon = find_byte_range(bs, pos, e, ':')
-        if colon == pos { return .None }
-        if allow_v4_tail && colon == e && find_byte_range(bs, pos, e, '.') < e {
-            if count + 2u64 > 8u64 { return .None }
-            let .Some(v4) = parse_strict_ipv4_bytes(bs, pos, e) else { return .None }
-            out[count] = ((v4.addr >> 16u32) & 0xffffu32).to_u16()
-            out[count + 1u64] = (v4.addr & 0xffffu32).to_u16()
-            return .Some((out, count + 2u64))
-        }
-        if count >= 8u64 { return .None }
-        let .Some(val) = parse_hex_u16_range(bs, pos, colon) else { return .None }
-        out[count] = val
-        count += 1u64
-        if colon < e {
-            pos = colon + 1u64
-            if pos == e { return .None }
-        } else {
-            pos = e
-        }
+priv fn expand_compressed_ipv6(mut out: [u16; 8], comp: u64, count: u64) -> [u16; 8] {
+    let r_len = count - comp
+    let shift = 8u64 - count
+    let j = r_len
+    while j > 0u64 {
+        j -= 1u64
+        out[comp + shift + j] = out[comp + j]
     }
-    .Some((out, count))
-}
-
-priv fn find_ipv6_compress(bs: [u8]) -> Option<i64> {
-    let n = bs.len
-    let found: i64 = -1i64
-    let i: u64 = 0u64
-    while i + 1u64 < n {
-        if bs[i] == ':' && bs[i + 1u64] == ':' {
-            if found >= 0i64 { return .None }
-            if i + 2u64 < n && bs[i + 2u64] == ':' { return .None }
-            found = i.to_i64()
-            i += 2u64
-        } else {
-            i += 1u64
-        }
-    }
-    .Some(found)
-}
-
-priv fn assemble_compressed_ipv6(
-    left: [u16; 8],
-    l_len: u64,
-    right: [u16; 8],
-    r_len: u64,
-) -> [u16; 8] {
-    let out: [u16; 8] = [0u16; 8]
-    let i: u64 = 0u64
-    while i < l_len {
-        out[i] = left[i]
-        i += 1u64
-    }
-    let r_off = 8u64 - r_len
-    let j: u64 = 0u64
-    while j < r_len {
-        out[r_off + j] = right[j]
-        j += 1u64
+    let z: u64 = 0u64
+    while z < shift {
+        out[comp + z] = 0u16
+        z += 1u64
     }
     out
+}
+
+priv fn parse_ipv6_strict_bytes(bs: [u8], s: u64, e: u64) -> Option<[u16; 8]> {
+    if s >= e { return .None }
+    let len = e - s
+    if len < 2u64 || len > 45u64 { return .None }
+    let out: [u16; 8] = [0u16; 8]
+    let count: u64 = 0u64
+    let comp: i64 = -1i64
+    let pos = s
+    if bs[pos] == ':' {
+        if bs[pos + 1u64] != ':' { return .None }
+        comp = 0i64
+        pos += 2u64
+        if pos < e && bs[pos] == ':' { return .None }
+    }
+    while pos < e {
+        if bs[pos] == ':' {
+            if comp >= 0i64 { return .None }
+            comp = count.to_i64()
+            pos += 1u64
+            if pos < e && bs[pos] == ':' { return .None }
+            continue
+        }
+        let .Some(next_pos) = parse_ipv6_group_token(bs, pos, e, mut out, mut count) else { return .None }
+        pos = next_pos
+    }
+    if comp < 0i64 {
+        return if count == 8u64 { .Some(out) } else { .None }
+    }
+    if count >= 8u64 { return .None }
+    .Some(expand_compressed_ipv6(mut out, comp.to_u64(), count))
 }
 
 /// Strictly parses a bare IPv6 literal (with optional IPv4 dotted-quad tail) into 8 hextets.
 /// Rejects zone IDs (`%`), brackets, triple/multiple `::`, leading/trailing `:`, and non-canonical forms.
 pub fn parse_ipv6_strict(s: str) -> Option<[u16; 8]> {
     let bs: [u8] = s
-    let n = bs.len
-    if n < 2u64 || n > 45u64 || find_byte_range(bs, 0u64, n, '%') < n {
-        return .None
-    }
-    let .Some(comp) = find_ipv6_compress(bs) else { return .None }
-    if comp < 0i64 {
-        let .Some((arr, count)) = parse_ipv6_group_slice(bs, 0u64, n, true) else { return .None }
-        return if count == 8u64 { .Some(arr) } else { .None }
-    }
-    let cu = comp.to_u64()
-    let .Some((left, l_len)) = parse_ipv6_group_slice(bs, 0u64, cu, false) else { return .None }
-    let .Some((right, r_len)) = parse_ipv6_group_slice(bs, cu + 2u64, n, true) else { return .None }
-    if l_len + r_len >= 8u64 { return .None }
-    .Some(assemble_compressed_ipv6(left, l_len, right, r_len))
+    parse_ipv6_strict_bytes(bs, 0u64, bs.len)
+}
+
+@inline
+priv fn ipv6_hextets_to_addr(h: [u16; 8]) -> std.sys.Ipv6Addr {
+    let hi: u64 = (h[0u64].to_u64() << 48u64)
+        | (h[1u64].to_u64() << 32u64)
+        | (h[2u64].to_u64() << 16u64)
+        | h[3u64].to_u64()
+    let lo: u64 = (h[4u64].to_u64() << 48u64)
+        | (h[5u64].to_u64() << 32u64)
+        | (h[6u64].to_u64() << 16u64)
+        | h[7u64].to_u64()
+    std.sys.Ipv6Addr { hi: hi, lo: lo }
 }
 
 @inline
@@ -118,6 +131,23 @@ priv fn is_zero_prefix_4(h: [u16; 8]) -> bool {
 @inline
 priv fn is_ipv6_loopback(h: [u16; 8]) -> bool {
     is_zero_prefix_4(h) && h[4u64] == 0u16 && h[5u64] == 0u16 && h[6u64] == 0u16 && h[7u64] == 1u16
+}
+
+@inline
+priv fn is_ipv6_ula(h: [u16; 8]) -> bool {
+    (h[0u64] & 0xfe00u16) == 0xfc00u16
+}
+
+@inline
+priv fn is_ipv6_aws_imds(h: [u16; 8]) -> bool {
+    h[0u64] == 0xfd00u16
+        && h[1u64] == 0x0ec2u16
+        && h[2u64] == 0u16
+        && h[3u64] == 0u16
+        && h[4u64] == 0u16
+        && h[5u64] == 0u16
+        && h[6u64] == 0u16
+        && h[7u64] == 0x0254u16
 }
 
 priv fn is_ipv6_v4_embedded_or_nat64(h: [u16; 8]) -> bool {
@@ -143,7 +173,7 @@ priv fn is_ipv6_v4_embedded_or_nat64(h: [u16; 8]) -> bool {
     false
 }
 
-priv fn is_ipv6_private_or_reserved(h: [u16; 8]) -> bool {
+priv fn is_ipv6_always_blocked(h: [u16; 8]) -> bool {
     if is_ipv6_v4_embedded_or_nat64(h) { return true }
     let h0 = h[0u64]
     // Discard-only 100::/64
@@ -152,8 +182,6 @@ priv fn is_ipv6_private_or_reserved(h: [u16; 8]) -> bool {
     }
     // Link-local fe80::/10 and site-local fec0::/10
     if (h0 & 0xff80u16) == 0xfe80u16 { return true }
-    // ULA fc00::/7
-    if (h0 & 0xfe00u16) == 0xfc00u16 { return true }
     // Multicast ff00::/8
     if (h0 & 0xff00u16) == 0xff00u16 { return true }
     // Documentation 2001:db8::/32 and Teredo 2001::/32
@@ -162,40 +190,114 @@ priv fn is_ipv6_private_or_reserved(h: [u16; 8]) -> bool {
     h0 == 0x2002u16
 }
 
-priv fn validate_resolved_v4(v4: std.sys.Ipv4Addr, allow_loopback: bool) -> Result<Option<std.sys.Ipv4Addr>, str> {
+@inline
+priv fn is_ipv4_private_lan(ip: std.sys.Ipv4Addr) -> bool {
+    let a = (ip.addr >> 24u32) & 0xffu32
+    let b = (ip.addr >> 16u32) & 0xffu32
+    if a == 10u32 { return true }
+    if a == 172u32 && b >= 16u32 && b <= 31u32 { return true }
+    a == 192u32 && b == 168u32
+}
+
+priv fn validate_v4_with_policy(v4: std.sys.Ipv4Addr, policy: NetworkPolicy) -> Result<ResolvedIp, str> {
     if is_ipv4_loopback(v4) {
-        if allow_loopback { return .Ok(.Some(v4)) }
-        return .Err("DNS resolved to loopback IPv4; blocked by SSRF policy")
+        if policy == .Loopback || policy == .PrivateLan {
+            return .Ok(.V4(v4))
+        }
+        return .Err("loopback IPv4 blocked by SSRF policy")
+    }
+    if is_ipv4_private_lan(v4) {
+        if policy == .PrivateLan {
+            return .Ok(.V4(v4))
+        }
+        return .Err("private LAN IPv4 blocked by SSRF policy")
     }
     if is_ipv4_private_or_reserved(v4) {
-        return .Err("DNS resolved to private, link-local, or reserved IPv4; blocked by SSRF policy")
+        return .Err("link-local, metadata, CGNAT, or reserved IPv4 blocked by SSRF policy")
     }
-    .Ok(.Some(v4))
+    .Ok(.V4(v4))
+}
+
+priv fn validate_v6_hextets_with_policy(h: [u16; 8], policy: NetworkPolicy) -> Result<ResolvedIp, str> {
+    if is_ipv6_loopback(h) {
+        if policy == .Loopback || policy == .PrivateLan {
+            return .Ok(.V6(ipv6_hextets_to_addr(h)))
+        }
+        return .Err("loopback IPv6 blocked by SSRF policy")
+    }
+    if is_ipv6_ula(h) {
+        if is_ipv6_aws_imds(h) {
+            return .Err("AWS IPv6 IMDS metadata address blocked by SSRF policy")
+        }
+        if policy == .PrivateLan {
+            return .Ok(.V6(ipv6_hextets_to_addr(h)))
+        }
+        return .Err("private ULA IPv6 blocked by SSRF policy")
+    }
+    if is_ipv6_always_blocked(h) {
+        return .Err("link-local, embedded, multicast, or reserved IPv6 blocked by SSRF policy")
+    }
+    .Ok(.V6(ipv6_hextets_to_addr(h)))
+}
+
+priv fn validate_ipv6_bytes_with_policy(
+    bs: [u8],
+    s: u64,
+    e: u64,
+    policy: NetworkPolicy,
+) -> Result<std.sys.Ipv6Addr, str> {
+    let .Some(h) = parse_ipv6_strict_bytes(bs, s, e) else {
+        return .Err("invalid or zone-scoped IPv6 literal blocked by SSRF policy")
+    }
+    match validate_v6_hextets_with_policy(h, policy)? {
+        .V6(v6) => .Ok(v6)
+        .V4(_) => .Err("invalid IPv6 literal")
+    }
+}
+
+priv fn format_resolved_ip(ip: ResolvedIp) -> str {
+    match ip {
+        .V4(v4) => format_ipv4_dotted(v4)
+        .V6(v6) => std.sys.Ipv6Addr.text(v6)
+    }
+}
+
+/// Fail-closed SSRF validator for a single resolved IP string (IPv4 or IPv6) under `policy`.
+/// - `.PublicOnly`: allows only globally routable IPv4/IPv6.
+/// - `.Loopback`: additionally allows `127.0.0.0/8` and `::1`.
+/// - `.PrivateLan`: additionally allows RFC 1918 (`10/8`, `172.16/12`, `192.168/16`) and ULA (`fc00::/7`)
+///   while ALWAYS blocking cloud metadata (`169.254.0.0/16`, `fd00:ec2::254`), link-local (`fe80::/10`),
+///   unspecified (`0.0.0.0/8`, `::`), multicast, CGNAT (`100.64.0.0/10`), IPv4-mapped/NAT64, and zone IDs.
+pub fn validate_resolved_ip_with_policy(ip_str: str, policy: NetworkPolicy) -> Result<ResolvedIp, str> {
+    let bs: [u8] = ip_str
+    let n = bs.len
+    if n == 0u64 {
+        return .Err("empty resolved IP address blocked by SSRF policy")
+    }
+    if n >= 7u64 && n <= 15u64 && bs[0u64] != ':'
+        && (bs[1u64] == '.' || bs[2u64] == '.' || bs[3u64] == '.')
+    {
+        let .Some(v4) = parse_strict_ipv4_bytes(bs, 0u64, n) else {
+            return .Err("unparseable resolved IP address blocked by fail-closed SSRF policy")
+        }
+        return validate_v4_with_policy(v4, policy)
+    }
+    let .Some(v6) = parse_ipv6_strict_bytes(bs, 0u64, n) else {
+        if find_byte_range(bs, 0u64, n, '%') < n {
+            return .Err("IPv6 zone ID blocked by SSRF policy")
+        }
+        return .Err("unparseable resolved IP address blocked by fail-closed SSRF policy")
+    }
+    validate_v6_hextets_with_policy(v6, policy)
 }
 
 /// Fail-closed SSRF validator for a single DNS-resolved IP string (IPv4 or IPv6).
 /// Returns `.Ok(.Some(v4))` for safe IPv4, `.Ok(.None)` for safe IPv6, and `.Err(_)` for any
 /// blocked, obfuscated, zone-scoped, empty, or unparseable address.
 pub fn validate_resolved_ip_str(ip_str: str, allow_loopback: bool) -> Result<Option<std.sys.Ipv4Addr>, str> {
-    let bs: [u8] = ip_str
-    if bs.len == 0u64 {
-        return .Err("empty resolved IP address blocked by SSRF policy")
+    let policy = if allow_loopback { NetworkPolicy.Loopback } else { NetworkPolicy.PublicOnly }
+    match validate_resolved_ip_with_policy(ip_str, policy)? {
+        .V4(v4) => .Ok(.Some(v4))
+        .V6(_) => .Ok(.None)
     }
-    if find_byte_range(bs, 0u64, bs.len, '%') < bs.len {
-        return .Err("IPv6 zone ID blocked by SSRF policy")
-    }
-    if parse_ipv4_strict(ip_str) is .Some(v4) {
-        return validate_resolved_v4(v4, allow_loopback)
-    }
-    let .Some(v6) = parse_ipv6_strict(ip_str) else {
-        return .Err("unparseable resolved IP address blocked by fail-closed SSRF policy")
-    }
-    if is_ipv6_loopback(v6) {
-        if allow_loopback { return .Ok(.None) }
-        return .Err("DNS resolved to loopback IPv6; blocked by SSRF policy")
-    }
-    if is_ipv6_private_or_reserved(v6) {
-        return .Err("DNS resolved to private, link-local, or reserved IPv6; blocked by SSRF policy")
-    }
-    .Ok(.None)
 }

@@ -1,0 +1,488 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Streaming HTTP/1.1 + Native TLS Transport (`http_stream_request` & `http_stream_sse`)
+// ---------------------------------------------------------------------------
+
+priv const MAX_STREAM_INTERIM_RESPONSES: u8 = 8u8
+priv const STREAM_READ_CHUNK_BYTES: u64 = 16_384u64
+
+@derive(Eq, Show)
+pub struct StreamResponseHead {
+    pub status: u16 = 0u16
+    pub status_text: str = ""
+    pub headers: Vec<HttpHeader> = []
+    pub is_chunked: bool = false
+    pub content_length: Option<u64> = .None
+    pub content_encoding: str = ""
+    pub keep_alive: bool = false
+}
+
+@derive(Eq, Show)
+pub struct StreamResult {
+    pub head: StreamResponseHead = StreamResponseHead {}
+    pub bytes_streamed: u64 = 0u64
+    pub aborted: bool = false
+    pub final_url: str = ""
+    pub resolved_ip: str = ""
+}
+
+priv enum StreamTransport {
+    Plain(std.os.Fd),
+    Tls(tls.io.Stream),
+}
+
+priv fn close_stream_transport(move tr: StreamTransport) needs { std.sys.Net } {
+    match move tr {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd)
+        .Tls(s) => tls.io.Stream.close(move s)
+    }
+}
+
+priv fn open_stream_transport(
+    parsed: ParsedClientUrl,
+    wire: str,
+    timeout_ms: i64,
+) -> Result<(StreamTransport, ResolvedIp, i64), str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let wire_bs: [u8] = wire
+    if parsed.scheme == "https" {
+        let (stream, connected_ip, deadline_ms) = open_tls_stream(parsed, timeout_ms)?
+        let stream2 = write_all_tls(move stream, wire_bs, deadline_ms)?
+        return .Ok((.Tls(move stream2), connected_ip, deadline_ms))
+    }
+    let (fd, connected_ip) = connect_tcp_any(parsed, timeout_ms)?
+    let send_ok = try {
+        std.sys.Net.send(fd, wire_bs)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !send_ok {
+        std.sys.Net.close_quiet(move fd)
+        return .Err("TCP send failed")
+    }
+    let _nb = try std.sys.Net.set_nonblocking(fd, true)
+    .Ok((.Plain(move fd), connected_ip, now_ms() + timeout_ms))
+}
+
+priv fn read_stream_tls_once(
+    move stream: tls.io.Stream,
+    mut into: std.bytes.Bytes,
+    deadline_ms: i64,
+) -> Result<(StreamTransport, u64), str> needs { std.sys.Net, std.sys.Clock } {
+    let s = move stream
+    let spins: u64 = 0u64
+    loop {
+        if now_ms() >= deadline_ms {
+            tls.io.Stream.close(move s)
+            return .Err("HTTPS stream read timed out")
+        }
+        let (next_s, flow) = tls.io.Stream.read(move s, mut into)
+        s = move next_s
+        match flow {
+            .Moved { n } => {
+                if n > 0u64 { return .Ok((.Tls(move s), n)) }
+            }
+            .Blocked => {
+                let wait_ns = if spins < 8u64 { 200_000u64 } else { 1_000_000u64 }
+                std.time.sleep(std.time.nanos(wait_ns))
+                spins += 1u64
+            }
+            .Ended => return .Ok((.Tls(move s), 0u64))
+            .Failed { .. } => {
+                tls.io.Stream.close(move s)
+                return .Err("TLS stream read failed")
+            }
+        }
+    }
+    .Err("TLS stream read failed")
+}
+
+priv fn read_stream_transport(
+    move tr: StreamTransport,
+    mut into: std.bytes.Bytes,
+    want: u64,
+    deadline_ms: i64,
+) -> Result<(StreamTransport, u64), str> needs { std.sys.Net, std.sys.Clock } {
+    match move tr {
+        .Plain(fd) => {
+            let n = recv_upto_deadline(fd, mut into, want, deadline_ms)
+            if n < 0i64 {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("HTTP stream read timed out")
+            }
+            .Ok((.Plain(move fd), n.to_u64()))
+        }
+        .Tls(s) => read_stream_tls_once(move s, mut into, deadline_ms)
+    }
+}
+
+priv fn connection_header_flags(headers: [HttpHeader]) -> (bool, bool) {
+    let saw_close = false
+    let saw_ka = false
+    for h in headers {
+        if h.name != "connection" { continue }
+        let vb: [u8] = h.value
+        let pos: u64 = 0u64
+        while pos < vb.len {
+            let comma = find_byte_range(vb, pos, vb.len, ',')
+            let (ts, te) = trim_ws_range(vb, pos, comma)
+            if eq_ci_range(vb, ts, te, "close") { saw_close = true }
+            if eq_ci_range(vb, ts, te, "keep-alive") { saw_ka = true }
+            pos = if comma < vb.len { comma + 1u64 } else { vb.len }
+        }
+    }
+    (saw_close, saw_ka)
+}
+
+priv fn build_stream_head(bs: [u8], sep: u64, method: str) -> Result<(StreamResponseHead, BodyFraming), str> {
+    let sh = parse_strict_response_headers(bs, sep)?
+    let is_http11 = sep >= 8u64 && slice_eq_lit(bs, 0u64, 8u64, "HTTP/1.1")
+    let (saw_close, saw_ka) = connection_header_flags(sh.head.headers.view_of())
+    let status = sh.head.status
+    let no_body = method == "HEAD" || (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+    let framing = if no_body {
+        BodyFraming.NoBody
+    } else if sh.saw_te {
+        BodyFraming.Chunked
+    } else if sh.saw_cl {
+        BodyFraming.ContentLength
+    } else {
+        BodyFraming.CloseDelimited
+    }
+    let known_frame = framing != .CloseDelimited
+    let keep_alive = known_frame && !saw_close && (is_http11 || saw_ka)
+    let head = StreamResponseHead {
+        status: sh.head.status,
+        status_text: sh.head.status_text,
+        headers: sh.head.headers,
+        is_chunked: sh.saw_te,
+        content_length: sh.head.content_length,
+        content_encoding: sh.head.content_encoding,
+        keep_alive: keep_alive,
+    }
+    .Ok((head, framing))
+}
+
+priv enum HeadScanOutcome {
+    NeedMore,
+    Interim(std.bytes.Bytes),
+    Ready { head: StreamResponseHead, framing: BodyFraming, leftover: std.bytes.Bytes },
+}
+
+priv fn try_consume_head_block(
+    bs: [u8],
+    mut scanned: u64,
+    method: str,
+) -> Result<HeadScanOutcome, str> {
+    let start = if scanned >= 3u64 { scanned - 3u64 } else { 0u64 }
+    let .Some(sep) = find_crlf_crlf_from(bs, start) else {
+        scanned = bs.len
+        if bs.len > sat_add_u64(DEFAULT_MAX_HEADER_BYTES, 3u64) {
+            return .Err("HTTP response headers exceeded max limit")
+        }
+        return .Ok(.NeedMore)
+    }
+    if sep > DEFAULT_MAX_HEADER_BYTES {
+        return .Err("HTTP response headers exceeded max limit")
+    }
+    let (head, framing) = build_stream_head(bs, sep, method)?
+    let leftover = copy_remainder(bs, sep + 4u64)
+    if head.status >= 100u16 && head.status < 200u16 && head.status != 101u16 {
+        return .Ok(.Interim(move leftover))
+    }
+    .Ok(.Ready { head: head, framing: framing, leftover: move leftover })
+}
+
+priv fn read_stream_response_head(
+    move tr: StreamTransport,
+    method: str,
+    deadline_ms: i64,
+) -> Result<(StreamTransport, StreamResponseHead, BodyFraming, std.bytes.Bytes), str> needs { std.sys.Net, std.sys.Clock } {
+    let cur_tr = move tr
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let scanned: u64 = 0u64
+    let interim: u8 = 0u8
+    loop {
+        match move try_consume_head_block(buf.view_of(), mut scanned, method) {
+            .Err(e) => {
+                close_stream_transport(move cur_tr)
+                return .Err(e.clone())
+            }
+            .Ok(.Ready { head, framing, leftover }) => {
+                return .Ok((move cur_tr, head, framing, move leftover))
+            }
+            .Ok(.Interim(next_buf)) => {
+                interim += 1u8
+                if interim > MAX_STREAM_INTERIM_RESPONSES {
+                    close_stream_transport(move cur_tr)
+                    return .Err("too many 1xx interim HTTP responses")
+                }
+                buf = move next_buf
+                scanned = 0u64
+                continue
+            }
+            .Ok(.NeedMore) => ()
+        }
+        let (next_tr, got) = read_stream_transport(move cur_tr, mut buf, 4096u64, deadline_ms)?
+        cur_tr = move next_tr
+        if got == 0u64 {
+            close_stream_transport(move cur_tr)
+            return .Err(if buf.is_empty() { "empty HTTP response" } else { "truncated HTTP response headers" })
+        }
+    }
+    .Err("truncated HTTP response headers")
+}
+
+priv fn stream_body_chunked(
+    move tr: StreamTransport,
+    move leftover: std.bytes.Bytes,
+    cap: u64,
+    deadline_ms: i64,
+    on_bytes: ([u8]) -> bool,
+) -> Result<(u64, bool), str> needs { std.sys.Net, std.sys.Clock } {
+    let cur_tr = move tr
+    let dec = ChunkDecoder.new(cap)
+    if !leftover.is_empty() {
+        let keep = match ChunkDecoder.feed(mut dec, leftover.view_of(), on_bytes) {
+            .Ok(k) => k
+            .Err(e) => { close_stream_transport(move cur_tr); return .Err(e.clone()) }
+        }
+        if !keep {
+            close_stream_transport(move cur_tr)
+            return .Ok((ChunkDecoder.decoded_bytes(dec), true))
+        }
+    }
+    let tmp = std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK_BYTES)
+    while !ChunkDecoder.is_done(dec) {
+        tmp.clear()
+        let (next_tr, got) = read_stream_transport(move cur_tr, mut tmp, STREAM_READ_CHUNK_BYTES, deadline_ms)?
+        cur_tr = move next_tr
+        if got == 0u64 {
+            close_stream_transport(move cur_tr)
+            return .Err("truncated chunked HTTP response body")
+        }
+        let keep = match ChunkDecoder.feed(mut dec, tmp.view_of(), on_bytes) {
+            .Ok(k) => k
+            .Err(e) => { close_stream_transport(move cur_tr); return .Err(e.clone()) }
+        }
+        if !keep {
+            close_stream_transport(move cur_tr)
+            return .Ok((ChunkDecoder.decoded_bytes(dec), true))
+        }
+    }
+    close_stream_transport(move cur_tr)
+    .Ok((ChunkDecoder.decoded_bytes(dec), false))
+}
+
+priv fn stream_body_content_length(
+    move tr: StreamTransport,
+    move leftover: std.bytes.Bytes,
+    expected_len: u64,
+    cap: u64,
+    deadline_ms: i64,
+    on_bytes: ([u8]) -> bool,
+) -> Result<(u64, bool), str> needs { std.sys.Net, std.sys.Clock } {
+    let cur_tr = move tr
+    if expected_len > cap {
+        close_stream_transport(move cur_tr)
+        return .Err("response body exceeded max_response_bytes")
+    }
+    let streamed: u64 = 0u64
+    if !leftover.is_empty() && expected_len > 0u64 {
+        let take = std.num.min(leftover.len(), expected_len)
+        streamed += take
+        if !on_bytes(leftover.view_of()[0u64..take]) {
+            close_stream_transport(move cur_tr)
+            return .Ok((streamed, true))
+        }
+    }
+    let tmp = std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK_BYTES)
+    while streamed < expected_len {
+        tmp.clear()
+        let rem = expected_len - streamed
+        let want = std.num.min(STREAM_READ_CHUNK_BYTES, rem)
+        let (next_tr, got) = read_stream_transport(move cur_tr, mut tmp, want, deadline_ms)?
+        cur_tr = move next_tr
+        if got == 0u64 {
+            close_stream_transport(move cur_tr)
+            return .Err("truncated HTTP response body")
+        }
+        let take = std.num.min(tmp.len(), rem)
+        streamed += take
+        if !on_bytes(tmp.view_of()[0u64..take]) {
+            close_stream_transport(move cur_tr)
+            return .Ok((streamed, true))
+        }
+    }
+    close_stream_transport(move cur_tr)
+    .Ok((streamed, false))
+}
+
+priv fn stream_body_close_delimited(
+    move tr: StreamTransport,
+    move leftover: std.bytes.Bytes,
+    cap: u64,
+    deadline_ms: i64,
+    on_bytes: ([u8]) -> bool,
+) -> Result<(u64, bool), str> needs { std.sys.Net, std.sys.Clock } {
+    let cur_tr = move tr
+    let streamed: u64 = 0u64
+    if !leftover.is_empty() {
+        if leftover.len() > cap {
+            close_stream_transport(move cur_tr)
+            return .Err("response body exceeded max_response_bytes")
+        }
+        streamed += leftover.len()
+        if !on_bytes(leftover.view_of()) {
+            close_stream_transport(move cur_tr)
+            return .Ok((streamed, true))
+        }
+    }
+    let tmp = std.bytes.Bytes.with_capacity(STREAM_READ_CHUNK_BYTES)
+    loop {
+        if streamed >= cap {
+            close_stream_transport(move cur_tr)
+            return .Err("response body exceeded max_response_bytes")
+        }
+        tmp.clear()
+        let want = std.num.min(STREAM_READ_CHUNK_BYTES, cap - streamed)
+        let (next_tr, got) = read_stream_transport(move cur_tr, mut tmp, want, deadline_ms)?
+        cur_tr = move next_tr
+        if got == 0u64 { break }
+        if tmp.len() > cap - streamed {
+            close_stream_transport(move cur_tr)
+            return .Err("response body exceeded max_response_bytes")
+        }
+        streamed += tmp.len()
+        if !on_bytes(tmp.view_of()) {
+            close_stream_transport(move cur_tr)
+            return .Ok((streamed, true))
+        }
+    }
+    close_stream_transport(move cur_tr)
+    .Ok((streamed, false))
+}
+
+priv fn stream_head_header(head: StreamResponseHead, lower_name: str) -> str {
+    for h in head.headers {
+        if h.name == lower_name { return h.value.clone() }
+    }
+    ""
+}
+
+priv fn with_default_stream_headers(opts: ClientOptions, sse: bool) -> ClientOptions {
+    let out = opts.clone()
+    if !header_list_has(out.headers.view_of(), "accept-encoding") {
+        out.headers.push(HttpHeader { name: "Accept-Encoding", value: "identity" })
+    }
+    if sse && !header_list_has(out.headers.view_of(), "accept") {
+        out.headers.push(HttpHeader { name: "Accept", value: "text/event-stream" })
+    }
+    out
+}
+
+priv fn stream_body_by_framing(
+    move tr: StreamTransport,
+    move leftover: std.bytes.Bytes,
+    head: StreamResponseHead,
+    framing: BodyFraming,
+    cap: u64,
+    deadline_ms: i64,
+    on_bytes: ([u8]) -> bool,
+) -> Result<(u64, bool), str> needs { std.sys.Net, std.sys.Clock } {
+    match framing {
+        .NoBody => {
+            close_stream_transport(move tr)
+            .Ok((0u64, false))
+        }
+        .Chunked => stream_body_chunked(move tr, move leftover, cap, deadline_ms, on_bytes)
+        .ContentLength => {
+            let expected = head.content_length ?? 0u64
+            stream_body_content_length(move tr, move leftover, expected, cap, deadline_ms, on_bytes)
+        }
+        .CloseDelimited | .Unknown => stream_body_close_delimited(move tr, move leftover, cap, deadline_ms, on_bytes)
+    }
+}
+
+/// Streaming SSRF-safe HTTP/HTTPS client over native TCP & TLS (IPv4 + IPv6) with
+/// incremental header parsing (1xx support, TE+CL smuggling rejection), incremental
+/// `ChunkDecoder` / `Content-Length` / close-delimited body streaming, optional `keep_alive`,
+/// and immediate abort when `on_bytes` returns `false`.
+///
+/// Required capabilities: `std.sys.Net`, `std.sys.Dns`, `std.sys.Clock`, `std.sys.Random`, `std.sys.TlsRoots`.
+pub fn http_stream_request(
+    method: str,
+    url: str,
+    body: str,
+    opts: ClientOptions,
+    on_bytes: ([u8]) -> bool,
+) -> Result<StreamResult, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let cur_method = validate_client_method(method)?
+    let cur_url = url.clone()
+    let cur_body = body.clone()
+    let cur_opts = with_default_stream_headers(opts, false)
+    let policy = effective_network_policy(cur_opts)
+    let timeout_ms = if cur_opts.timeout_ms <= 0i64 { 5_000i64 } else { cur_opts.timeout_ms }
+    let cap = if cur_opts.max_response_bytes == 0u64 { 4_194_304u64 } else { cur_opts.max_response_bytes }
+    let max_redirs = if cur_opts.max_redirects > 20u64 { 20u64 } else { cur_opts.max_redirects }
+    let hops: u64 = 0u64
+    loop {
+        let parsed = resolve_and_validate_client_url_with_policy(cur_url, policy)?
+        let wire = build_client_request_wire(cur_method, parsed, cur_body, cur_opts)?
+        let (tr, connected_ip, deadline_ms) = open_stream_transport(parsed, wire, timeout_ms)?
+        let (tr2, head, framing, leftover) = read_stream_response_head(move tr, cur_method, deadline_ms)?
+        let loc = stream_head_header(head, "location")
+        if cur_opts.follow_redirects && is_redirect_status(head.status) && !loc.trim().is_empty() {
+            close_stream_transport(move tr2)
+            if hops >= max_redirs { return .Err("redirect limit exceeded") }
+            cur_url = prepare_redirect_hop(parsed, loc, head.status, policy, mut cur_method, mut cur_body, mut cur_opts)?
+            hops += 1u64
+            continue
+        }
+        let (bytes_streamed, aborted) = stream_body_by_framing(move tr2, move leftover, head, framing, cap, deadline_ms, on_bytes)?
+        return .Ok(StreamResult {
+            head: head,
+            bytes_streamed: bytes_streamed,
+            aborted: aborted,
+            final_url: cur_url,
+            resolved_ip: format_resolved_ip(connected_ip),
+        })
+    }
+    .Err("redirect limit exceeded")
+}
+
+/// Streaming SSRF-safe HTTP/HTTPS Server-Sent Events client over native TCP & TLS (IPv4 + IPv6).
+/// Feeds decoded response chunks straight into `SseFrameDecoder`, invoking `on_frame` incrementally
+/// and stopping immediately when `on_frame` returns `false`.
+///
+/// Required capabilities: `std.sys.Net`, `std.sys.Dns`, `std.sys.Clock`, `std.sys.Random`, `std.sys.TlsRoots`.
+pub fn http_stream_sse(
+    method: str,
+    url: str,
+    body: str,
+    opts: ClientOptions,
+    on_frame: (SseFrame) -> bool,
+) -> Result<StreamResult, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let sse_opts = with_default_stream_headers(opts, true)
+    let frame_cap = if sse_opts.max_response_bytes == 0u64 {
+        DEFAULT_SSE_MAX_FRAME_BYTES
+    } else {
+        std.num.min(sse_opts.max_response_bytes, DEFAULT_SSE_MAX_FRAME_BYTES)
+    }
+    let dec = SseFrameDecoder.new(frame_cap)
+    let decode_err = ""
+    let res = http_stream_request(method, url, body, sse_opts, |chunk| {
+        match SseFrameDecoder.feed(mut dec, chunk, on_frame) {
+            .Ok(keep) => keep
+            .Err(msg) => {
+                decode_err = msg.clone()
+                false
+            }
+        }
+    })?
+    if !decode_err.is_empty() { return .Err(decode_err) }
+    if !res.aborted {
+        let keep_fin = SseFrameDecoder.finish(mut dec, on_frame)?
+        if !keep_fin { res.aborted = true }
+    }
+    .Ok(res)
+}

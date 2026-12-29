@@ -10,6 +10,7 @@ pub struct ParsedClientUrl {
     pub host: str = ""
     pub ip_v4: std.sys.Ipv4Addr = std.sys.Ipv4Addr { addr: 0u32 }
     pub resolved_v4: Vec<std.sys.Ipv4Addr> = []
+    pub resolved_v6: Vec<std.sys.Ipv6Addr> = []
     pub port: u16 = 80u16
     pub path: str = "/"
     pub host_header: str = ""
@@ -442,39 +443,51 @@ priv fn ends_ci_range(bs: [u8], s: u64, e: u64, suffix_lower: str) -> bool {
     true
 }
 
-priv fn is_blocked_internal_hostname(bs: [u8], s: u64, e: u64) -> bool {
-    ends_ci_range(bs, s, e, ".localhost")
-        || ends_ci_range(bs, s, e, ".local")
-        || ends_ci_range(bs, s, e, ".internal")
-        || eq_ci_range(bs, s, e, "metadata.google.internal")
+priv fn is_metadata_hostname(bs: [u8], s: u64, e: u64) -> bool {
+    eq_ci_range(bs, s, e, "metadata.google.internal")
         || eq_ci_range(bs, s, e, "metadata.goog")
 }
 
-priv fn validate_ssrf_host_bytes(bs: [u8], s: u64, e: u64, allow_loopback: bool) -> Result<std.sys.Ipv4Addr, str> {
+priv fn is_blocked_internal_hostname(bs: [u8], s: u64, e: u64, policy: NetworkPolicy) -> bool {
+    if is_metadata_hostname(bs, s, e) { return true }
+    if policy == .PrivateLan {
+        return ends_ci_range(bs, s, e, ".internal")
+    }
+    ends_ci_range(bs, s, e, ".localhost")
+        || ends_ci_range(bs, s, e, ".local")
+        || ends_ci_range(bs, s, e, ".internal")
+}
+
+priv fn validate_ssrf_host_bytes_policy(
+    bs: [u8],
+    s: u64,
+    e: u64,
+    is_bracketed_v6: bool,
+    policy: NetworkPolicy,
+) -> Result<Option<ResolvedIp>, str> {
     if s >= e || find_byte_range(bs, s, e, '\\') < e {
         return .Err("invalid URL host")
     }
+    if is_bracketed_v6 {
+        let v6 = validate_ipv6_bytes_with_policy(bs, s, e, policy)?
+        return .Ok(.Some(.V6(v6)))
+    }
     if parse_strict_ipv4_bytes(bs, s, e) is .Some(ip) {
-        if is_ipv4_loopback(ip) {
-            if allow_loopback { return .Ok(ip) }
-            return .Err("loopback IPv4 blocked by SSRF policy")
-        }
-        if is_ipv4_private_or_reserved(ip) {
-            return .Err("private, link-local, or reserved IPv4 blocked by SSRF policy")
-        }
-        return .Ok(ip)
+        return .Ok(.Some(validate_v4_with_policy(ip, policy)?))
     }
     if is_obfuscated_ip_bytes(bs, s, e) {
         return .Err("obfuscated decimal/octal/hex/shorthand IP blocked by SSRF policy")
     }
     if eq_ci_range(bs, s, e, "localhost") {
-        if allow_loopback { return .Ok(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }) }
+        if policy == .Loopback || policy == .PrivateLan {
+            return .Ok(.Some(.V4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 })))
+        }
         return .Err("loopback host 'localhost' blocked by SSRF policy")
     }
-    if is_blocked_internal_hostname(bs, s, e) {
+    if is_blocked_internal_hostname(bs, s, e, policy) {
         return .Err("internal/local hostname blocked by SSRF policy")
     }
-    .Err("non-IPv4 hostname requires explicit DNS resolver; blocked by fail-closed SSRF policy")
+    .Ok(.None)
 }
 
 priv fn is_valid_dns_hostname_bytes(bs: [u8], s: u64, e: u64) -> bool {
@@ -532,7 +545,8 @@ priv fn finish_parsed_client_url(
     hs: u64,
     he: u64,
     port: u16,
-    ip: std.sys.Ipv4Addr,
+    is_bracketed_v6: bool,
+    resolved: Option<ResolvedIp>,
 ) -> ParsedClientUrl {
     let host_lower = lower_slice_to_str(bs, hs, he)
     let path = if auth_end >= bs.len {
@@ -542,52 +556,65 @@ priv fn finish_parsed_client_url(
     } else {
         url[auth_end..bs.len].clone()
     }
-    let host_header = format_host_header(host_lower, port, default_port)
-    let resolved_v4: Vec<std.sys.Ipv4Addr> = if ip.addr != 0u32 { [ip] } else { [] }
+    let header_host = if is_bracketed_v6 { "[${host_lower}]" } else { host_lower.clone() }
+    let host_header = format_host_header(header_host, port, default_port)
+    let ip_v4 = std.sys.Ipv4Addr { addr: 0u32 }
+    let resolved_v4: Vec<std.sys.Ipv4Addr> = []
+    let resolved_v6: Vec<std.sys.Ipv6Addr> = []
+    match resolved {
+        .Some(.V4(v4)) => {
+            ip_v4 = v4
+            resolved_v4.push(v4)
+        }
+        .Some(.V6(v6)) => {
+            resolved_v6.push(v6)
+        }
+        .None => ()
+    }
     ParsedClientUrl {
         scheme: scheme.clone(),
         host: host_lower,
-        ip_v4: ip,
+        ip_v4: ip_v4,
         resolved_v4: resolved_v4,
+        resolved_v6: resolved_v6,
         port: port,
         path: path,
         host_header: host_header,
     }
 }
 
-/// Parses an outbound HTTP/HTTPS URL (supporting DNS hostnames for resolver-backed requests),
-/// rejecting dangerous schemes, CRLF/backslash, `@` userinfo, IPv6, obfuscated IPs, and internal hosts.
-pub fn parse_client_url_parts(url: str, allow_loopback: bool) -> Result<ParsedClientUrl, str> {
+/// Parses an outbound HTTP/HTTPS URL (supporting IPv4, bracketed IPv6, and DNS hostnames)
+/// under `policy`, rejecting dangerous schemes, CRLF/backslash, `@` userinfo, obfuscated IPs,
+/// metadata hosts, and disallowed IP ranges.
+pub fn parse_client_url_parts_with_policy(
+    url: str,
+    policy: NetworkPolicy,
+) -> Result<ParsedClientUrl, str> {
     let (scheme, default_port, auth_s, slash_pos) = parse_url_scheme_and_bounds(url)?
     let bs: [u8] = url
-    let (hs, he_raw, port) = parse_url_authority_bytes(bs, auth_s, slash_pos, default_port)?
-    let he = if he_raw > hs && bs[he_raw - 1u64] == '.' { he_raw - 1u64 } else { he_raw }
+    let (hs, he_raw, port, is_v6) = parse_url_authority_bytes(bs, auth_s, slash_pos, default_port)?
+    let he = if !is_v6 && he_raw > hs && bs[he_raw - 1u64] == '.' { he_raw - 1u64 } else { he_raw }
     if hs >= he { return .Err("invalid URL host") }
-    let ip = match validate_ssrf_host_bytes(bs, hs, he, allow_loopback) {
-        .Ok(v4) => v4
-        .Err(msg) => {
-            if msg != "non-IPv4 hostname requires explicit DNS resolver; blocked by fail-closed SSRF policy" {
-                return .Err(msg)
-            }
-            if !is_valid_dns_hostname_bytes(bs, hs, he) {
-                return .Err("invalid DNS hostname in URL")
-            }
-            std.sys.Ipv4Addr { addr: 0u32 }
-        }
+    let resolved = validate_ssrf_host_bytes_policy(bs, hs, he, is_v6, policy)?
+    if resolved is .None && !is_valid_dns_hostname_bytes(bs, hs, he) {
+        return .Err("invalid DNS hostname in URL")
     }
-    .Ok(finish_parsed_client_url(url, bs, scheme, default_port, slash_pos, hs, he, port, ip))
+    .Ok(finish_parsed_client_url(url, bs, scheme, default_port, slash_pos, hs, he, port, is_v6, resolved))
 }
 
-/// Resolves DNS hostnames and validates EVERY resolved IP against the SSRF guard BEFORE connecting.
-pub fn resolve_and_validate_client_url(
+/// Parses an outbound HTTP/HTTPS URL (supporting IPv4, bracketed IPv6, and DNS hostnames).
+pub fn parse_client_url_parts(url: str, allow_loopback: bool) -> Result<ParsedClientUrl, str> {
+    let policy = if allow_loopback { NetworkPolicy.Loopback } else { NetworkPolicy.PublicOnly }
+    parse_client_url_parts_with_policy(url, policy)
+}
+
+/// Resolves DNS hostnames (A + AAAA) and validates EVERY resolved IP against `policy` BEFORE connecting.
+pub fn resolve_and_validate_client_url_with_policy(
     url: str,
-    allow_loopback: bool,
+    policy: NetworkPolicy,
 ) -> Result<ParsedClientUrl, str> needs { std.sys.Dns } {
-    let parsed = parse_client_url_parts(url, allow_loopback)?
-    if parsed.ip_v4.addr != 0u32 {
-        if parsed.resolved_v4.is_empty() {
-            parsed.resolved_v4.push(parsed.ip_v4)
-        }
+    let parsed = parse_client_url_parts_with_policy(url, policy)?
+    if !parsed.resolved_v4.is_empty() || !parsed.resolved_v6.is_empty() {
         return .Ok(parsed)
     }
     let resolved = match try std.sys.Dns.resolve(parsed.host) {
@@ -598,30 +625,66 @@ pub fn resolve_and_validate_client_url(
         return .Err("DNS resolution returned no addresses")
     }
     let v4_addrs: Vec<std.sys.Ipv4Addr> = []
+    let v6_addrs: Vec<std.sys.Ipv6Addr> = []
     for ip_str in resolved {
-        if validate_resolved_ip_str(ip_str, allow_loopback)? is .Some(v4) {
-            v4_addrs.push(v4)
+        match validate_resolved_ip_with_policy(ip_str, policy)? {
+            .V4(v4) => v4_addrs.push(v4)
+            .V6(v6) => v6_addrs.push(v6)
         }
     }
-    if v4_addrs.is_empty() {
-        return .Err("DNS resolution returned no safe IPv4 address")
+    if v4_addrs.is_empty() && v6_addrs.is_empty() {
+        return .Err("DNS resolution returned no safe IPv4 or IPv6 address")
     }
-    parsed.ip_v4 = v4_addrs[0u64]
+    if !v4_addrs.is_empty() {
+        parsed.ip_v4 = v4_addrs[0u64]
+    }
     parsed.resolved_v4 = v4_addrs
+    parsed.resolved_v6 = v6_addrs
     .Ok(parsed)
 }
 
-priv fn parse_url_authority_bytes(bs: [u8], s: u64, e: u64, default_port: u16) -> Result<(u64, u64, u16), str> {
+/// Resolves DNS hostnames and validates EVERY resolved IP against the SSRF guard BEFORE connecting.
+pub fn resolve_and_validate_client_url(
+    url: str,
+    allow_loopback: bool,
+) -> Result<ParsedClientUrl, str> needs { std.sys.Dns } {
+    let policy = if allow_loopback { NetworkPolicy.Loopback } else { NetworkPolicy.PublicOnly }
+    resolve_and_validate_client_url_with_policy(url, policy)
+}
+
+priv fn parse_bracketed_v6_authority(bs: [u8], s: u64, e: u64, default_port: u16) -> Result<(u64, u64, u16, bool), str> {
+    if find_byte_range(bs, s, e, '@') < e {
+        return .Err("URL authority must not be empty or contain '@' userinfo")
+    }
+    let close = find_byte_range(bs, s + 1u64, e, ']')
+    if close >= e || close <= s + 1u64 {
+        return .Err("invalid bracketed IPv6 authority in URL")
+    }
+    if find_byte_range(bs, s + 1u64, close, '[') < close {
+        return .Err("invalid bracketed IPv6 authority in URL")
+    }
+    let after = close + 1u64
+    if after == e {
+        return .Ok((s + 1u64, close, default_port, true))
+    }
+    if bs[after] != ':' || after + 1u64 >= e {
+        return .Err("invalid host:port in URL")
+    }
+    let .Some(p) = parse_port_strict_range(bs, after + 1u64, e) else { return .Err("invalid port number") }
+    .Ok((s + 1u64, close, p, true))
+}
+
+priv fn parse_url_authority_bytes(bs: [u8], s: u64, e: u64, default_port: u16) -> Result<(u64, u64, u16, bool), str> {
     if s >= e { return .Err("URL authority must not be empty or contain '@' userinfo") }
     if bs[s] == '[' {
-        return .Err("IPv6 literals (including IPv4-mapped IPv6) are blocked by SSRF policy")
+        return parse_bracketed_v6_authority(bs, s, e, default_port)
     }
     let colon = e
     let i = s
     while i < e {
         let b = bs[i]
         if b == '@' { return .Err("URL authority must not be empty or contain '@' userinfo") }
-        if b == ']' { return .Err("IPv6 literals (including IPv4-mapped IPv6) are blocked by SSRF policy") }
+        if b == '[' || b == ']' { return .Err("malformed IPv6 brackets in URL authority") }
         if b == ':' {
             if colon < e { return .Err("invalid host:port in URL") }
             colon = i
@@ -629,21 +692,31 @@ priv fn parse_url_authority_bytes(bs: [u8], s: u64, e: u64, default_port: u16) -
         i += 1u64
     }
     if colon == e {
-        return .Ok((s, e, default_port))
+        return .Ok((s, e, default_port, false))
     }
     if colon == s || colon + 1u64 >= e {
         return .Err("invalid host:port in URL")
     }
     let .Some(p) = parse_port_strict_range(bs, colon + 1u64, e) else { return .Err("invalid port number") }
-    .Ok((s, colon, p))
+    .Ok((s, colon, p, false))
+}
+
+/// Validates an outbound HTTP/HTTPS URL with literal IPv4/IPv6/localhost under `policy`
+/// (rejecting unresolved DNS hostnames, CRLF injection, `@` userinfo, obfuscated IPs, and disallowed ranges).
+pub fn validate_client_url_with_policy(url: str, policy: NetworkPolicy) -> Result<ParsedClientUrl, str> {
+    let (scheme, default_port, auth_s, slash_pos) = parse_url_scheme_and_bounds(url)?
+    let bs: [u8] = url
+    let (hs, he, port, is_v6) = parse_url_authority_bytes(bs, auth_s, slash_pos, default_port)?
+    let resolved = validate_ssrf_host_bytes_policy(bs, hs, he, is_v6, policy)?
+    if resolved is .None {
+        return .Err("non-IP hostname requires explicit DNS resolver; blocked by fail-closed SSRF policy")
+    }
+    .Ok(finish_parsed_client_url(url, bs, scheme, default_port, slash_pos, hs, he, port, is_v6, resolved))
 }
 
 /// Validates an outbound HTTP URL against SSRF, CRLF injection, `@` userinfo,
 /// obfuscated decimal/octal/hex IPs, IPv4-mapped IPv6, link-local, and private ranges.
 pub fn validate_client_url(url: str, allow_loopback: bool) -> Result<ParsedClientUrl, str> {
-    let (scheme, default_port, auth_s, slash_pos) = parse_url_scheme_and_bounds(url)?
-    let bs: [u8] = url
-    let (hs, he, port) = parse_url_authority_bytes(bs, auth_s, slash_pos, default_port)?
-    let ip = validate_ssrf_host_bytes(bs, hs, he, allow_loopback)?
-    .Ok(finish_parsed_client_url(url, bs, scheme, default_port, slash_pos, hs, he, port, ip))
+    let policy = if allow_loopback { NetworkPolicy.Loopback } else { NetworkPolicy.PublicOnly }
+    validate_client_url_with_policy(url, policy)
 }

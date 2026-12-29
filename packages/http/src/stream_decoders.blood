@@ -1,0 +1,439 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Zero-I/O Incremental HTTP/1.1 ChunkDecoder & Server-Sent Events SseFrameDecoder
+// ---------------------------------------------------------------------------
+
+priv const DEFAULT_SSE_MAX_FRAME_BYTES: u64 = 1_048_576u64
+priv const MAX_STREAM_TRAILER_TOTAL_BYTES: u64 = 32_768u64
+
+// ---------------------------------------------------------------------------
+// Incremental HTTP/1.1 Chunked Transfer-Encoding Decoder
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum ChunkDecState {
+    SizeLine,
+    Payload,
+    AfterPayloadCr,
+    AfterPayloadLf,
+    Trailers,
+    Done,
+}
+
+pub struct ChunkDecoder {
+    priv state: ChunkDecState = .SizeLine
+    priv remaining: u64 = 0u64
+    priv total_bytes: u64 = 0u64
+    priv max_bytes: u64 = DEFAULT_MAX_BODY_BYTES
+    priv trailer_bytes: u64 = 0u64
+    priv line_buf: std.bytes.Bytes
+}
+
+pub fn ChunkDecoder.new(max_bytes: u64) -> ChunkDecoder {
+    let cap = if max_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { max_bytes }
+    ChunkDecoder {
+        max_bytes: cap,
+        line_buf: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn ChunkDecoder.is_done(dec: ChunkDecoder) -> bool {
+    dec.state == .Done
+}
+
+pub fn ChunkDecoder.decoded_bytes(dec: ChunkDecoder) -> u64 {
+    dec.total_bytes
+}
+
+@inline
+priv fn validate_chunk_size_line(bs: [u8], s: u64, e: u64) -> Result<u64, str> {
+    if e <= s || bs[e - 1u64] != '\r' {
+        return .Err("malformed chunked size line (missing CR before LF)")
+    }
+    let line_end = e - 1u64
+    let i = s
+    while i < line_end && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+    let digits_start = i
+    let acc: u64 = 0u64
+    while i < line_end {
+        let b = bs[i]
+        let .Some(nib) = std.enc.hex_nibble(b) else { break }
+        if i - digits_start >= 16u64 { return .Err("invalid chunked transfer size") }
+        acc = (acc << 4u64) | nib.to_u64()
+        i += 1u64
+    }
+    if i == digits_start { return .Err("invalid chunked transfer size") }
+    if i == line_end { return .Ok(acc) }
+    while i < line_end && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+    if i == line_end { return .Ok(acc) }
+    if bs[i] != ';' { return .Err("invalid hex digit in chunked transfer size") }
+    if std.bytes.find_byte(bs, i, line_end, '\r') < line_end {
+        return .Err("bare CR in chunked size line")
+    }
+    .Ok(acc)
+}
+
+priv fn step_dec_size_line(mut dec: ChunkDecoder, data: [u8], pos: u64) -> Result<u64, str> {
+    let nl = std.bytes.find_byte(data, pos, data.len, '\n')
+    if nl >= data.len {
+        let add = data.len - pos
+        if dec.line_buf.len() + add > MAX_CHUNK_SIZE_LINE_BYTES {
+            return .Err("chunked size line exceeded safety limit")
+        }
+        if add > 0u64 { dec.line_buf.push_bytes(data[pos..data.len]) }
+        return .Ok(data.len)
+    }
+    let chunk_len = if dec.line_buf.is_empty() {
+        validate_chunk_size_line(data, pos, nl)?
+    } else {
+        let add = nl - pos
+        if dec.line_buf.len() + add > MAX_CHUNK_SIZE_LINE_BYTES {
+            return .Err("chunked size line exceeded safety limit")
+        }
+        if add > 0u64 { dec.line_buf.push_bytes(data[pos..nl]) }
+        let lv = dec.line_buf.view_of()
+        let sz = validate_chunk_size_line(lv, 0u64, lv.len)?
+        dec.line_buf.clear()
+        sz
+    }
+    if chunk_len == 0u64 {
+        dec.state = .Trailers
+        return .Ok(nl + 1u64)
+    }
+    if chunk_len > dec.max_bytes || chunk_len > dec.max_bytes - dec.total_bytes {
+        return .Err("decoded chunked body exceeded max_bytes")
+    }
+    dec.remaining = chunk_len
+    dec.state = .Payload
+    .Ok(nl + 1u64)
+}
+
+priv fn validate_chunk_trailer_line(bs: [u8], s: u64, e: u64) -> Result<bool, str> {
+    if e <= s || bs[e - 1u64] != '\r' {
+        return .Err("malformed chunked trailer line (missing CR before LF)")
+    }
+    let line_end = e - 1u64
+    if line_end == s { return .Ok(true) }
+    if range_has_ctl(bs, s, line_end) {
+        return .Err("control character in chunked trailer line")
+    }
+    .Ok(false)
+}
+
+priv fn step_dec_trailers(mut dec: ChunkDecoder, data: [u8], pos: u64) -> Result<u64, str> {
+    let nl = std.bytes.find_byte(data, pos, data.len, '\n')
+    if nl >= data.len {
+        let add = data.len - pos
+        if dec.line_buf.len() + add > MAX_CHUNK_TRAILER_LINE_BYTES
+            || dec.trailer_bytes + add > MAX_STREAM_TRAILER_TOTAL_BYTES
+        {
+            return .Err("chunked trailer exceeded safety limit")
+        }
+        if add > 0u64 {
+            dec.line_buf.push_bytes(data[pos..data.len])
+            dec.trailer_bytes += add
+        }
+        return .Ok(data.len)
+    }
+    let add = nl - pos
+    if dec.trailer_bytes + add + 1u64 > MAX_STREAM_TRAILER_TOTAL_BYTES {
+        return .Err("chunked trailer exceeded safety limit")
+    }
+    dec.trailer_bytes += add + 1u64
+    let is_end = if dec.line_buf.is_empty() {
+        validate_chunk_trailer_line(data, pos, nl)?
+    } else {
+        if dec.line_buf.len() + add > MAX_CHUNK_TRAILER_LINE_BYTES {
+            return .Err("chunked trailer line exceeded safety limit")
+        }
+        if add > 0u64 { dec.line_buf.push_bytes(data[pos..nl]) }
+        let lv = dec.line_buf.view_of()
+        let ended = validate_chunk_trailer_line(lv, 0u64, lv.len)?
+        dec.line_buf.clear()
+        ended
+    }
+    if is_end { dec.state = .Done }
+    .Ok(nl + 1u64)
+}
+
+@inline
+priv fn step_dec_payload(
+    mut dec: ChunkDecoder,
+    data: [u8],
+    pos: u64,
+    on_chunk: ([u8]) -> bool,
+) -> Result<(u64, bool), str> {
+    let avail = data.len - pos
+    let take = if avail < dec.remaining { avail } else { dec.remaining }
+    if take > dec.max_bytes - dec.total_bytes {
+        return .Err("decoded chunked body exceeded max_bytes")
+    }
+    dec.total_bytes += take
+    dec.remaining -= take
+    let end = pos + take
+    if !on_chunk(data[pos..end]) { return .Ok((end, false)) }
+    if dec.remaining == 0u64 { dec.state = .AfterPayloadCr }
+    .Ok((end, true))
+}
+
+@inline
+priv fn step_dec_after_payload(mut dec: ChunkDecoder, data: [u8], pos: u64) -> Result<u64, str> {
+    if dec.state == .AfterPayloadCr {
+        if data[pos] != '\r' { return .Err("missing CRLF after chunk payload") }
+        let next = pos + 1u64
+        if next >= data.len {
+            dec.state = .AfterPayloadLf
+            return .Ok(next)
+        }
+        if data[next] != '\n' { return .Err("missing LF after CR in chunk payload") }
+        dec.state = .SizeLine
+        return .Ok(next + 1u64)
+    }
+    if data[pos] != '\n' { return .Err("missing LF after CR in chunk payload") }
+    dec.state = .SizeLine
+    .Ok(pos + 1u64)
+}
+
+/// Incrementally decodes HTTP/1.1 `Transfer-Encoding: chunked` bytes across arbitrary
+/// packet splits, invoking `on_chunk` as payload bytes arrive.
+/// Returns `.Ok(false)` immediately if `on_chunk` returns `false` (early cancel).
+pub fn ChunkDecoder.feed(
+    mut dec: ChunkDecoder,
+    data: [u8],
+    on_chunk: ([u8]) -> bool,
+) -> Result<bool, str> {
+    let pos: u64 = 0u64
+    let n = data.len
+    while pos < n && dec.state != .Done {
+        match dec.state {
+            .SizeLine => { pos = step_dec_size_line(mut dec, data, pos)? }
+            .Payload => {
+                let (next_pos, keep) = step_dec_payload(mut dec, data, pos, on_chunk)?
+                if !keep { return .Ok(false) }
+                pos = next_pos
+            }
+            .AfterPayloadCr | .AfterPayloadLf => { pos = step_dec_after_payload(mut dec, data, pos)? }
+            .Trailers => { pos = step_dec_trailers(mut dec, data, pos)? }
+            .Done => { break }
+        }
+    }
+    .Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Server-Sent Events (SSE) Frame Decoder
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct SseFrame {
+    pub event: str = ""
+    pub data: str = ""
+    pub id: str = ""
+    pub retry_ms: Option<i64> = .None
+}
+
+@derive(Copy, Eq, Show)
+priv enum SseLineState {
+    Normal,
+    AfterCr,
+}
+
+pub struct SseFrameDecoder {
+    priv line_state: SseLineState = .Normal
+    priv max_frame_bytes: u64 = DEFAULT_SSE_MAX_FRAME_BYTES
+    priv line_buf: std.bytes.Bytes
+    priv data_buf: std.bytes.Bytes
+    priv has_data: bool = false
+    priv cur_event: str = ""
+    priv cur_id: str = ""
+    priv last_id: str = ""
+    priv cur_retry: Option<i64> = .None
+}
+
+pub fn SseFrameDecoder.new(max_frame_bytes: u64) -> SseFrameDecoder {
+    let cap = if max_frame_bytes == 0u64 { DEFAULT_SSE_MAX_FRAME_BYTES } else { max_frame_bytes }
+    SseFrameDecoder {
+        max_frame_bytes: cap,
+        line_buf: std.bytes.Bytes.new(),
+        data_buf: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn SseFrameDecoder.last_event_id(dec: SseFrameDecoder) -> str {
+    dec.last_id.clone()
+}
+
+@inline
+priv fn sse_buffered_bytes(dec: SseFrameDecoder) -> u64 {
+    dec.line_buf.len() + dec.data_buf.len() + dec.cur_event.len() + dec.cur_id.len()
+}
+
+priv fn parse_sse_retry_ms(bs: [u8], s: u64, e: u64) -> Option<i64> {
+    if s >= e || e - s > 18u64 { return .None }
+    let acc: i64 = 0i64
+    let i = s
+    while i < e {
+        let c = bs[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10i64 + (c - '0').to_i64()
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn dispatch_sse_frame(mut dec: SseFrameDecoder, on_frame: (SseFrame) -> bool) -> bool {
+    if !dec.has_data {
+        dec.cur_event = ""
+        dec.cur_id = ""
+        dec.cur_retry = .None
+        return true
+    }
+    let data_str = std.text.from_utf8_lossy(dec.data_buf.view_of())
+    dec.data_buf.clear()
+    let frame = SseFrame {
+        event: std.mem.replace(mut dec.cur_event, ""),
+        data: data_str,
+        id: std.mem.replace(mut dec.cur_id, ""),
+        retry_ms: dec.cur_retry,
+    }
+    dec.has_data = false
+    dec.cur_retry = .None
+    on_frame(frame)
+}
+
+@inline
+priv fn sse_val_start(line: [u8], colon: u64) -> u64 {
+    let next = colon + 1u64
+    if next < line.len && line[next] == ' ' { next + 1u64 } else { next }
+}
+
+@inline
+priv fn apply_sse_data_field(mut dec: SseFrameDecoder, line: [u8], val_s: u64) -> Result<(), str> {
+    let val_len = line.len - val_s
+    let extra = if dec.has_data { val_len + 1u64 } else { val_len }
+    if extra > dec.max_frame_bytes || sse_buffered_bytes(dec) > dec.max_frame_bytes - extra {
+        return .Err("SSE frame exceeded max_frame_bytes")
+    }
+    if dec.has_data { dec.data_buf.push_byte('\n') }
+    if val_len > 0u64 { dec.data_buf.push_bytes(line[val_s..line.len]) }
+    dec.has_data = true
+    .Ok(())
+}
+
+priv fn apply_sse_id_field(mut dec: SseFrameDecoder, line: [u8], val_s: u64) -> Result<(), str> {
+    let val_len = line.len - val_s
+    if val_len > dec.max_frame_bytes {
+        return .Err("SSE frame exceeded max_frame_bytes")
+    }
+    if std.bytes.find_byte(line, val_s, line.len, 0u8) < line.len {
+        return .Ok(())
+    }
+    let val_slice = line[val_s..line.len]
+    let prev_bs: [u8] = dec.last_id
+    if std.bytes.eq(prev_bs, val_slice) {
+        dec.cur_id = dec.last_id.clone()
+        return .Ok(())
+    }
+    let id_str = std.text.from_utf8_lossy(val_slice)
+    dec.last_id = id_str.clone()
+    dec.cur_id = id_str
+    .Ok(())
+}
+
+priv fn apply_sse_line(
+    mut dec: SseFrameDecoder,
+    line: [u8],
+    on_frame: (SseFrame) -> bool,
+) -> Result<bool, str> {
+    let n = line.len
+    if n == 0u64 { return .Ok(dispatch_sse_frame(mut dec, on_frame)) }
+    if line[0u64] == ':' { return .Ok(true) }
+    let colon = std.bytes.find_byte(line, 0u64, n, ':')
+    let val_s = if colon >= n { n } else { sse_val_start(line, colon) }
+    if colon == 4u64 && slice_eq_lit(line, 0u64, 4u64, "data") {
+        apply_sse_data_field(mut dec, line, val_s)?
+    } else if colon == 5u64 && slice_eq_lit(line, 0u64, 5u64, "event") {
+        if n - val_s > dec.max_frame_bytes { return .Err("SSE frame exceeded max_frame_bytes") }
+        dec.cur_event = std.text.from_utf8_lossy(line[val_s..n])
+    } else if colon == 2u64 && slice_eq_lit(line, 0u64, 2u64, "id") {
+        apply_sse_id_field(mut dec, line, val_s)?
+    } else if colon == 5u64 && slice_eq_lit(line, 0u64, 5u64, "retry") {
+        if parse_sse_retry_ms(line, val_s, n) is .Some(ms) { dec.cur_retry = .Some(ms) }
+    }
+    .Ok(true)
+}
+
+@inline
+priv fn find_next_eol(bs: [u8], start: u64, end: u64) -> u64 {
+    let nl = std.bytes.find_byte(bs, start, end, '\n')
+    let cr = std.bytes.find_byte(bs, start, nl, '\r')
+    if cr < nl { cr } else { nl }
+}
+
+priv fn push_sse_line_fragment(mut dec: SseFrameDecoder, frag: [u8]) -> Result<(), str> {
+    if frag.len == 0u64 { return .Ok(()) }
+    if frag.len > dec.max_frame_bytes || sse_buffered_bytes(dec) > dec.max_frame_bytes - frag.len {
+        return .Err("SSE frame exceeded max_frame_bytes")
+    }
+    dec.line_buf.push_bytes(frag)
+    .Ok(())
+}
+
+@inline
+priv fn advance_sse_eol(mut dec: SseFrameDecoder, data: [u8], eol: u64, n: u64) -> u64 {
+    if data[eol] != '\r' { return eol + 1u64 }
+    let next = eol + 1u64
+    if next < n && data[next] == '\n' { return eol + 2u64 }
+    if next == n { dec.line_state = .AfterCr }
+    next
+}
+
+/// Incrementally parses Server-Sent Events (`\n`, `\r\n`, `\r`, multi-line `data:`,
+/// `event:`, `id:` ignoring NUL, `retry:`, comments, empty-line dispatch) across arbitrary byte chunks.
+/// Returns `.Ok(false)` immediately if `on_frame` returns `false`.
+pub fn SseFrameDecoder.feed(
+    mut dec: SseFrameDecoder,
+    data: [u8],
+    on_frame: (SseFrame) -> bool,
+) -> Result<bool, str> {
+    let pos: u64 = 0u64
+    let n = data.len
+    if n > 0u64 && dec.line_state == .AfterCr {
+        dec.line_state = .Normal
+        if data[0u64] == '\n' { pos = 1u64 }
+    }
+    while pos < n {
+        let eol = find_next_eol(data, pos, n)
+        if eol >= n {
+            push_sse_line_fragment(mut dec, data[pos..n])?
+            break
+        }
+        let keep = if dec.line_buf.is_empty() {
+            apply_sse_line(mut dec, data[pos..eol], on_frame)?
+        } else {
+            push_sse_line_fragment(mut dec, data[pos..eol])?
+            let lv = dec.line_buf.view_of()
+            let cont = apply_sse_line(mut dec, lv, on_frame)?
+            dec.line_buf.clear()
+            cont
+        }
+        pos = advance_sse_eol(mut dec, data, eol, n)
+        if !keep { return .Ok(false) }
+    }
+    .Ok(true)
+}
+
+/// Flushes any trailing unterminated line and dispatches a pending non-empty frame at EOF.
+pub fn SseFrameDecoder.finish(
+    mut dec: SseFrameDecoder,
+    on_frame: (SseFrame) -> bool,
+) -> Result<bool, str> {
+    if !dec.line_buf.is_empty() {
+        let lv = dec.line_buf.view_of()
+        let keep = apply_sse_line(mut dec, lv, on_frame)?
+        dec.line_buf.clear()
+        if !keep { return .Ok(false) }
+    }
+    .Ok(dispatch_sse_frame(mut dec, on_frame))
+}

@@ -65,7 +65,11 @@ pub fn build_client_request_wire(
     out.push_str(parsed.path)
     out.push_str(" HTTP/1.1\r\nHost: ")
     out.push_str(parsed.host_header)
-    out.push_str("\r\nUser-Agent: bloodkit-http/0.1\r\nConnection: close\r\n")
+    out.push_str(if opts.keep_alive {
+        "\r\nUser-Agent: bloodkit-http/0.1\r\nConnection: keep-alive\r\n"
+    } else {
+        "\r\nUser-Agent: bloodkit-http/0.1\r\nConnection: close\r\n"
+    })
     if !header_list_has(opts.headers.view_of(), "accept-encoding") {
         out.push_str("Accept-Encoding: br, gzip, deflate\r\n")
     }
@@ -428,10 +432,14 @@ priv fn strip_sensitive_headers(headers: [HttpHeader]) -> Vec<HttpHeader> {
 }
 
 priv fn make_tls_server_name(host: str) -> tls.ServerName {
-    match parse_ipv4_strict(host) {
-        .Some(v4) => tls.ServerName.Ip4 { addr: v4.addr }
-        .None => tls.ServerName.Dns { name: host.clone() }
+    if parse_ipv4_strict(host) is .Some(v4) {
+        return tls.ServerName.Ip4 { addr: v4.addr }
     }
+    if parse_ipv6_strict(host) is .Some(h) {
+        let v6 = ipv6_hextets_to_addr(h)
+        return tls.ServerName.Ip6 { hi: v6.hi, lo: v6.lo }
+    }
+    tls.ServerName.Dns { name: host.clone() }
 }
 
 priv fn random_seed_32() -> Result<[u8; 32], str> needs { std.sys.Random } {
@@ -559,12 +567,29 @@ priv fn read_all_tls(
     .Ok(move out)
 }
 
-priv fn connect_tcp_v4(
-    ip: std.sys.Ipv4Addr,
+priv fn resolved_ip_to_socket_addr(ip: ResolvedIp, port: u16) -> std.sys.SocketAddr {
+    match ip {
+        .V4(v4) => std.sys.SocketAddr.V4 { ip: v4, port: port }
+        .V6(v6) => std.sys.SocketAddr.V6 { ip: v6, port: port, scope_id: 0u32 }
+    }
+}
+
+priv fn collect_connect_candidates(parsed: ParsedClientUrl) -> Vec<ResolvedIp> {
+    let out: Vec<ResolvedIp> = Vec.with_capacity(parsed.resolved_v4.len() + parsed.resolved_v6.len() + 1u64)
+    for v4 in parsed.resolved_v4 { out.push(.V4(v4)) }
+    for v6 in parsed.resolved_v6 { out.push(.V6(v6)) }
+    if out.is_empty() && parsed.ip_v4.addr != 0u32 {
+        out.push(.V4(parsed.ip_v4))
+    }
+    out
+}
+
+priv fn connect_tcp_ip(
+    ip: ResolvedIp,
     port: u16,
     timeout_ms: i64,
 ) -> Result<std.os.Fd, str> needs { std.sys.Net } {
-    let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
+    let addr = resolved_ip_to_socket_addr(ip, port)
     let ts = std.os.Timespec { sec: timeout_ms / 1000i64, nsec: (timeout_ms % 1000i64) * 1_000_000i64 }
     match move try std.sys.Net.connect(addr, .Some(ts)) {
         .Ok(c) => .Ok(move c)
@@ -572,22 +597,19 @@ priv fn connect_tcp_v4(
     }
 }
 
-priv fn connect_tcp_v4_any(
+priv fn connect_tcp_any(
     parsed: ParsedClientUrl,
     timeout_ms: i64,
-) -> Result<std.os.Fd, str> needs { std.sys.Net, std.sys.Clock } {
-    if parsed.resolved_v4.is_empty() {
-        return connect_tcp_v4(parsed.ip_v4, parsed.port, timeout_ms)
-    }
+) -> Result<(std.os.Fd, ResolvedIp), str> needs { std.sys.Net, std.sys.Clock } {
+    let candidates = collect_connect_candidates(parsed)
+    let count = candidates.len()
+    if count == 0u64 { return .Err("no resolved IP address to connect") }
     let deadline_ms = now_ms() + timeout_ms
-    let count = parsed.resolved_v4.len()
     let idx: u64 = 0u64
     let last_err = "TCP connect failed"
     while idx < count {
         let rem_ms = deadline_ms - now_ms()
-        if rem_ms <= 0i64 {
-            return .Err("TCP connect timed out")
-        }
+        if rem_ms <= 0i64 { return .Err("TCP connect timed out") }
         let left = (count - idx).to_i64()
         let attempt_ms = if left > 1i64 {
             let share = rem_ms / left
@@ -595,8 +617,9 @@ priv fn connect_tcp_v4_any(
         } else {
             rem_ms
         }
-        match move connect_tcp_v4(parsed.resolved_v4[idx], parsed.port, attempt_ms) {
-            .Ok(fd) => return .Ok(move fd)
+        let cand = candidates[idx]
+        match move connect_tcp_ip(cand, parsed.port, attempt_ms) {
+            .Ok(fd) => return .Ok((move fd, cand))
             .Err(e) => { last_err = e }
         }
         idx += 1u64
@@ -604,18 +627,16 @@ priv fn connect_tcp_v4_any(
     .Err(last_err)
 }
 
-priv fn exchange_https_once(
+priv fn open_tls_stream(
     parsed: ParsedClientUrl,
-    wire: str,
     timeout_ms: i64,
-    cap: u64,
-) -> Result<std.bytes.Bytes, str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) -> Result<(tls.io.Stream, ResolvedIp, i64), str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
     let roots = match try tls.TrustStore.system() {
         .Ok(r) => move r
         .Err(_) => return .Err("failed loading system TLS root certificates")
     }
     let seed = random_seed_32()?
-    let fd = connect_tcp_v4_any(parsed, timeout_ms)?
+    let (fd, connected_ip) = connect_tcp_any(parsed, timeout_ms)?
     let _nb = try std.sys.Net.set_nonblocking(fd, true)
     let cfg = tls.ClientConfig {
         server_name: make_tls_server_name(parsed.host),
@@ -627,9 +648,20 @@ priv fn exchange_https_once(
     let deadline_ms = start_ms + timeout_ms
     let hs = tls.io.Handshake.client(move cfg, move fd, seed, now_ts, start_ms.to_u64(), timeout_ms.to_u64())
     let stream = drive_tls_handshake(move hs, deadline_ms)?
+    .Ok((move stream, connected_ip, deadline_ms))
+}
+
+priv fn exchange_https_once(
+    parsed: ParsedClientUrl,
+    wire: str,
+    timeout_ms: i64,
+    cap: u64,
+) -> Result<(std.bytes.Bytes, ResolvedIp), str> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let (stream, connected_ip, deadline_ms) = open_tls_stream(parsed, timeout_ms)?
     let wire_bs: [u8] = wire
     let stream2 = write_all_tls(move stream, wire_bs, deadline_ms)?
-    read_all_tls(move stream2, cap, deadline_ms)
+    let raw = read_all_tls(move stream2, cap, deadline_ms)?
+    .Ok((move raw, connected_ip))
 }
 
 priv fn exchange_http_once(
@@ -637,8 +669,8 @@ priv fn exchange_http_once(
     wire: str,
     timeout_ms: i64,
     cap: u64,
-) -> Result<std.bytes.Bytes, str> needs { std.sys.Net, std.sys.Clock } {
-    let fd = connect_tcp_v4_any(parsed, timeout_ms)?
+) -> Result<(std.bytes.Bytes, ResolvedIp), str> needs { std.sys.Net, std.sys.Clock } {
+    let (fd, connected_ip) = connect_tcp_any(parsed, timeout_ms)?
     defer std.sys.Net.close_quiet(move fd)
     let wire_bs: [u8] = wire
     let send_ok = try {
@@ -657,7 +689,7 @@ priv fn exchange_http_once(
         if n < 0i64 { return .Err("HTTP client read timed out") }
         if n == 0i64 { break }
     }
-    .Ok(move buf)
+    .Ok((move buf, connected_ip))
 }
 
 priv fn format_ipv4_dotted(ip: std.sys.Ipv4Addr) -> str {
@@ -668,8 +700,32 @@ priv fn format_ipv4_dotted(ip: std.sys.Ipv4Addr) -> str {
     "${a}.${b}.${c}.${d}"
 }
 
-/// SSRF-safe HTTP/HTTPS client with DNS-resolved IP verification, native Blood TLS,
+priv fn prepare_redirect_hop(
+    parsed: ParsedClientUrl,
+    loc: str,
+    status: u16,
+    policy: NetworkPolicy,
+    mut cur_method: str,
+    mut cur_body: str,
+    mut cur_opts: ClientOptions,
+) -> Result<str, str> {
+    let next_url = resolve_redirect_url(parsed, loc)?
+    let next_parts = parse_client_url_parts_with_policy(next_url, policy)?
+    if next_parts.host != parsed.host || next_parts.port != parsed.port || next_parts.scheme != parsed.scheme {
+        cur_opts.headers = strip_sensitive_headers(cur_opts.headers.view_of())
+    }
+    if status == 303u16 || ((status == 301u16 || status == 302u16) && cur_method != "GET" && cur_method != "HEAD") {
+        cur_method = "GET"
+        cur_body = ""
+    }
+    .Ok(next_url)
+}
+
+/// SSRF-safe HTTP/HTTPS client with IPv4 + IPv6 connect, DNS-resolved IP verification
+/// (`NetworkPolicy.PublicOnly`, `.Loopback`, or `.PrivateLan`), native Blood TLS,
 /// chunked + brotli/gzip/deflate decoding, and SSRF-revalidated redirect following.
+///
+/// Required capabilities: `std.sys.Net`, `std.sys.Dns`, `std.sys.Clock`, `std.sys.Random`, `std.sys.TlsRoots`.
 pub fn http_request_safe(
     method: str,
     url: str,
@@ -680,14 +736,15 @@ pub fn http_request_safe(
     let cur_url = url.clone()
     let cur_body = body.clone()
     let cur_opts = opts.clone()
+    let policy = effective_network_policy(cur_opts)
     let timeout_ms = if opts.timeout_ms <= 0i64 { 5_000i64 } else { opts.timeout_ms }
     let cap = if opts.max_response_bytes == 0u64 { 4_194_304u64 } else { opts.max_response_bytes }
     let max_redirs = if cur_opts.max_redirects > 20u64 { 20u64 } else { cur_opts.max_redirects }
     let hops: u64 = 0u64
     loop {
-        let parsed = resolve_and_validate_client_url(cur_url, cur_opts.allow_loopback)?
+        let parsed = resolve_and_validate_client_url_with_policy(cur_url, policy)?
         let wire = build_client_request_wire(cur_method, parsed, cur_body, cur_opts)?
-        let raw_buf = if parsed.scheme == "https" {
+        let (raw_buf, connected_ip) = if parsed.scheme == "https" {
             exchange_https_once(parsed, wire, timeout_ms, cap)?
         } else {
             exchange_http_once(parsed, wire, timeout_ms, cap)?
@@ -695,7 +752,11 @@ pub fn http_request_safe(
         let resp = parse_client_response_for_method(raw_buf.view_of(), cap, cur_opts.raw_bytes_only, cur_method)?
         resp.final_url = cur_url.clone()
         resp.redirects_followed = hops
-        resp.resolved_ip_v4 = format_ipv4_dotted(parsed.ip_v4)
+        resp.resolved_ip = format_resolved_ip(connected_ip)
+        resp.resolved_ip_v4 = match connected_ip {
+            .V4(v4) => format_ipv4_dotted(v4)
+            .V6(_) => ""
+        }
         let loc = response_header(resp, "location")
         if !cur_opts.follow_redirects || !is_redirect_status(resp.status) || loc.trim().is_empty() {
             return .Ok(resp)
@@ -703,22 +764,15 @@ pub fn http_request_safe(
         if hops >= max_redirs {
             return .Err("redirect limit exceeded")
         }
-        let next_url = resolve_redirect_url(parsed, loc)?
-        let next_parts = parse_client_url_parts(next_url, cur_opts.allow_loopback)?
-        if next_parts.host != parsed.host || next_parts.port != parsed.port || next_parts.scheme != parsed.scheme {
-            cur_opts.headers = strip_sensitive_headers(cur_opts.headers.view_of())
-        }
-        if resp.status == 303u16 || ((resp.status == 301u16 || resp.status == 302u16) && cur_method != "GET" && cur_method != "HEAD") {
-            cur_method = "GET"
-            cur_body = ""
-        }
-        cur_url = next_url
+        cur_url = prepare_redirect_hop(parsed, loc, resp.status, policy, mut cur_method, mut cur_body, mut cur_opts)?
         hops += 1u64
     }
     .Err("redirect limit exceeded")
 }
 
 /// SSRF-safe HTTP/HTTPS GET client blocking private/loopback/link-local/obfuscated IPs by default.
+///
+/// Required capabilities: `std.sys.Net`, `std.sys.Dns`, `std.sys.Clock`, `std.sys.Random`, `std.sys.TlsRoots`.
 pub fn http_get_safe(
     url: str,
     opts: ClientOptions,
