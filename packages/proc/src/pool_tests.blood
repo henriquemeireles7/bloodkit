@@ -1,0 +1,316 @@
+namespace bloodkit.proc
+
+// ---------------------------------------------------------------------------
+// Tests for scrubbed_command (cl-eeab), exit_code_of & run_sandboxed_many (cl-e152)
+// ---------------------------------------------------------------------------
+
+test "cl-eeab: scrubbed_command preserves filtergraph metachars, scrubs env, clamps timeout, and handles empty argv" {
+    let env_pairs: Vec<(str, str)> = [
+        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        ("HOME", "/home/creator"),
+        ("EDDY_FFMPEG", "/opt/ff/ffmpeg"),
+        ("EDDY_SHARE_SECRET", "placeholder-secret"),
+        ("STRIPE_SECRET_KEY", "placeholder-secret"),
+        ("GITHUB_TOKEN", "placeholder-secret"),
+        ("LD_PRELOAD", "/tmp/hook.so"),
+    ]
+    let .Ok(env_map) = try std.sys.EnvMap.from(env_pairs) else { assert false; return }
+
+    provide { std.sys.Env.Fixed(move env_map) } {
+        let fg = "[0:v]subtitles='/w/a\\:b.ass'[v];[v]scale=1280:720,format=yuv420p|foo<bar>baz"
+        let argv: Vec<str> = ["ffmpeg", "-y", "-filter_complex", fg.clone(), "out.mp4"]
+        let cmd = scrubbed_command(argv, 60_000u64)
+
+        assert cmd.program == "ffmpeg"
+        assert cmd.args.len() == 4u64
+        assert cmd.args[0u64] == "-y"
+        assert cmd.args[1u64] == "-filter_complex"
+        assert cmd.args[2u64] == fg
+        assert cmd.args[3u64] == "out.mp4"
+        assert cmd.timeout_ns == 60_000_000_000u64
+
+        // Sensitive env vars are stripped; safe vars preserved
+        let .Some(env) = cmd.env else { assert false; return }
+        assert env.len() == 3u64
+        assert env[0u64] == "PATH=/usr/local/bin:/usr/bin:/bin"
+        assert env[1u64] == "HOME=/home/creator"
+        assert env[2u64] == "EDDY_FFMPEG=/opt/ff/ffmpeg"
+
+        // Timeout clamping: 0 -> DEFAULT_PROC_TIMEOUT_MS, oversized -> MAX_PROC_TIMEOUT_MS
+        let cmd_zero = scrubbed_command(["ffprobe", "-version"], 0u64)
+        assert cmd_zero.timeout_ns == DEFAULT_PROC_TIMEOUT_MS * 1_000_000u64
+
+        let cmd_huge = scrubbed_command(["ffprobe"], MAX_PROC_TIMEOUT_MS + 999_999u64)
+        assert cmd_huge.timeout_ns == MAX_PROC_TIMEOUT_MS * 1_000_000u64
+
+        // Empty argv safe fallback (no panic, empty program, env scrubbed, clamped timeout)
+        let cmd_empty = scrubbed_command([], 0u64)
+        assert cmd_empty.program == ""
+        assert cmd_empty.args.is_empty()
+        assert cmd_empty.env is .Some(_)
+        assert cmd_empty.timeout_ns == DEFAULT_PROC_TIMEOUT_MS * 1_000_000u64
+
+        // scrubbed_command_with_env matches scrubbed_command
+        let snap = capture_scrubbed_env()
+        let cmd_snap = scrubbed_command_with_env(["ffmpeg", "-filter_complex", fg], 30_000u64, snap)
+        assert cmd_snap.program == "ffmpeg"
+        assert cmd_snap.args.len() == 2u64
+        assert cmd_snap.timeout_ns == 30_000_000_000u64
+        assert cmd_snap.env == cmd.env
+    }
+}
+
+test "cl-eeab: live scrubbed_command executes filtergraph args verbatim without shell expansion" {
+    provide { std.sys.Host } {
+        let fg = "[0:v]scale=1280:720;subtitles='/tmp/a:b.ass'|x<y>z"
+        let cmd = scrubbed_command(["echo", fg.clone()], 5_000u64)
+        cmd.stdout = std.sys.Stream.Capture
+        let .Ok(out) = try std.sys.Process.run_status(cmd) else { assert false; return }
+        assert exit_code_of(out.status) == 0i32
+        assert out.stdout.trim() == fg
+
+        // Verify sensitive host vars absent in live child
+        let env_cmd = scrubbed_command(["printenv"], 5_000u64)
+        env_cmd.stdout = std.sys.Stream.Capture
+        let .Ok(env_out) = try std.sys.Process.run_status(env_cmd) else { assert false; return }
+        assert exit_code_of(env_out.status) == 0i32
+        for line in env_out.stdout.lines() {
+            let eq = std.text.find(line, "=") ?? line.len()
+            let key = line[0u64..eq].clone()
+            assert !is_sensitive_env_key(key)
+        }
+    }
+}
+
+test "cl-e152: exit_code_of and exit_status_parts handle Code, Signal, and Unknown" {
+    assert exit_code_of(std.sys.Exit.Code { code: 0u8 }) == 0i32
+    assert exit_code_of(std.sys.Exit.Code { code: 42u8 }) == 42i32
+    assert exit_code_of(std.sys.Exit.Code { code: 255u8 }) == 255i32
+    assert exit_code_of(std.sys.Exit.Signal { number: 9u8 }) == -9i32
+    assert exit_code_of(std.sys.Exit.Signal { number: 15u8 }) == -15i32
+    assert exit_code_of(std.sys.Exit.Unknown) == -1i32
+
+    assert exit_status_parts(std.sys.Exit.Code { code: 7u8 }) == (7i32, 0i32)
+    assert exit_status_parts(std.sys.Exit.Signal { number: 9u8 }) == (-9i32, 9i32)
+    assert exit_status_parts(std.sys.Exit.Unknown) == (-1i32, 0i32)
+}
+
+test "cl-e152: run_sandboxed_many empty argvs returns empty vec" {
+    provide { std.sys.Host } {
+        let pol = ProcPolicy { allowed_bins: ["echo"] }
+        let empty: Vec<Vec<str>> = []
+        let res = run_sandboxed_many(pol, "echo", empty.view_of(), 4u32)
+        assert res.is_empty()
+    }
+}
+
+test "cl-e152: run_sandboxed_many preserves input order, blocks bad argvs in-place, and scrubs env" {
+    provide { std.sys.Host } {
+        let pol = ProcPolicy {
+            allowed_bins: ["echo", "printenv"],
+            allow_leading_dash_args: false,
+            max_output_bytes: 65_536u64,
+            timeout_ms: 5_000u64,
+        }
+        let argvs: Vec<Vec<str>> = [
+            ["slot-zero"],
+            ["bad; injection"],
+            ["slot-two"],
+            ["../traversal"],
+            ["slot-four"],
+        ]
+        let res = run_sandboxed_many(pol, "echo", argvs.view_of(), 3u32)
+        assert res.len() == 5u64
+        assert res[0u64].ok && res[0u64].stdout.trim() == "slot-zero" && res[0u64].blocked_reason.is_empty()
+        assert !res[1u64].ok && !res[1u64].blocked_reason.is_empty()
+        assert res[2u64].ok && res[2u64].stdout.trim() == "slot-two" && res[2u64].blocked_reason.is_empty()
+        assert !res[3u64].ok && !res[3u64].blocked_reason.is_empty()
+        assert res[4u64].ok && res[4u64].stdout.trim() == "slot-four" && res[4u64].blocked_reason.is_empty()
+
+        // Env scrubbed once and applied to every child in pool
+        let env_argvs: Vec<Vec<str>> = [[], []]
+        let env_res = run_sandboxed_many(pol, "printenv", env_argvs.view_of(), 2u32)
+        assert env_res.len() == 2u64
+        for r in env_res {
+            assert r.ok
+            for line in r.stdout.lines() {
+                let eq = std.text.find(line, "=") ?? line.len()
+                let key = line[0u64..eq].clone()
+                assert !is_sensitive_env_key(key)
+            }
+        }
+    }
+}
+
+test "cl-e152: run_sandboxed_many rolling pool overlaps fast jobs while slow job runs and preserves order" {
+    provide { std.sys.Host } {
+        let pol = ProcPolicy {
+            allowed_bins: ["sleep"],
+            timeout_ms: 5_000u64,
+        }
+        // Job 0 sleeps 180ms; jobs 1..3 sleep 30ms each.
+        // With workers=2:
+        // - Window barrier takes >= 180ms (wave 1: 180+30) + 30ms (wave 2: 30+30) = >= 210ms.
+        // - Rolling pool runs 1,2,3 serially on worker 2 (~90ms total) while worker 1 runs job 0 (180ms).
+        // Total wall time is ~180ms (< 260ms sequential/barrier margin) AND index 0..3 stay in order!
+        let argvs: Vec<Vec<str>> = [
+            ["0.18"],
+            ["0.03"],
+            ["0.03"],
+            ["0.03"],
+        ]
+        let t0 = std.sys.Clock.now()
+        let res = run_sandboxed_many(pol, "sleep", argvs.view_of(), 2u32)
+        let wall_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+        assert res.len() == 4u64
+        assert res[0u64].ok && res[0u64].exit_code == 0i32
+        assert res[1u64].ok && res[1u64].exit_code == 0i32
+        assert res[2u64].ok && res[2u64].exit_code == 0i32
+        assert res[3u64].ok && res[3u64].exit_code == 0i32
+        // Job 0 ran much longer than fast siblings (proves slot 0 wasn't swapped with fast slots)
+        assert res[0u64].elapsed_ms >= 130u64
+        assert res[1u64].elapsed_ms < res[0u64].elapsed_ms
+        assert res[2u64].elapsed_ms < res[0u64].elapsed_ms
+        assert res[3u64].elapsed_ms < res[0u64].elapsed_ms
+        // Rolling pool finished well below sequential sum (270ms+)
+        assert wall_ms < 250u64
+    }
+}
+
+test "cl-e152: run_sandboxed_many enforces per-child timeout cleanly while siblings succeed" {
+    provide { std.sys.Host } {
+        let pol = ProcPolicy {
+            allowed_bins: ["sleep"],
+            timeout_ms: 150u64,
+        }
+        let argvs: Vec<Vec<str>> = [
+            ["0.01"],
+            ["5"],
+            ["0.01"],
+        ]
+        let t0 = std.sys.Clock.now()
+        let res = run_sandboxed_many(pol, "sleep", argvs.view_of(), 2u32)
+        let wall_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+
+        assert res.len() == 3u64
+        assert res[0u64].ok && !res[0u64].timed_out
+        assert !res[1u64].ok && res[1u64].timed_out
+        assert res[2u64].ok && !res[2u64].timed_out
+        assert wall_ms < 2_000u64
+    }
+}
+
+test "cl-e152: run_sandboxed_many fail-closed on blocked program and respects workers=0 clamp" {
+    provide { std.sys.Host } {
+        let block_pol = ProcPolicy { allowed_bins: ["/bin/sh"] }
+        let block_res = run_sandboxed_many(block_pol, "/bin/sh", [["-c", "echo pwn"]], 2u32)
+        assert block_res.len() == 1u64
+        assert !block_res[0u64].ok && !block_res[0u64].blocked_reason.is_empty()
+
+        // workers=0 clamps to 1, output truncation & non-zero exit code reported cleanly
+        let ok_pol = ProcPolicy { allowed_bins: ["echo", "false"], max_output_bytes: 8u64 }
+        let ok_res = run_sandboxed_many(ok_pol, "echo", [["alpha"], ["0123456789abcdef"]], 0u32)
+        assert ok_res.len() == 2u64
+        assert ok_res[0u64].ok && ok_res[0u64].stdout.trim() == "alpha" && !ok_res[0u64].stdout_truncated
+        assert ok_res[1u64].ok && ok_res[1u64].stdout_truncated && ok_res[1u64].stdout.len() == 8u64
+        let fail_res = run_sandboxed_many(ok_pol, "false", [[]], 1u32)
+        assert fail_res.len() == 1u64 && !fail_res[0u64].ok && fail_res[0u64].exit_code == 1i32 && fail_res[0u64].signal == 0i32
+    }
+}
+
+test "bench: scrubbed_command and pool validation/scheduling overhead" {
+    let host = make_bench_host_env()
+    let .Ok(env_map) = try std.sys.EnvMap.from(host) else { assert false; return }
+
+    provide { std.sys.Host } {
+        let fg_argv: Vec<str> = [
+            "/usr/bin/ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-i", "/tmp/in.mp4", "-filter_complex",
+            "[0:v]scale=1280:720,fps=30,format=yuv420p[v];[0:a]aresample=48000[a]",
+            "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "veryfast", "/tmp/out.mp4",
+        ]
+        let pol = ProcPolicy {
+            allowed_bins: ["ffmpeg", "ffprobe", "rsync", "git", "echo"],
+            allow_leading_dash_args: true,
+            cwd: "/home/user/workspace/project",
+        }
+        let batch_argvs: Vec<Vec<str>> = []
+        let k: u64 = 0u64
+        while k < 32u64 {
+            batch_argvs.push(["-y", "-i", "in_${k}.mp4", "-c:v", "libx264", "out_${k}.mp4"])
+            k += 1u64
+        }
+
+        // Benchmark scrubbed_command + scrubbed_command_with_env under fixed realistic host env
+        let rounds: u64 = 2_000u64
+        let sc_samples: Vec<u64> = []
+        let snap_samples: Vec<u64> = []
+        let val_samples: Vec<u64> = []
+        let acc: u64 = 0u64
+
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let snap = capture_scrubbed_env()
+            // Warmup
+            let w: u64 = 0u64
+            while w < 200u64 {
+                let c1 = scrubbed_command(fg_argv.clone(), 60_000u64)
+                let c2 = scrubbed_command_with_env(fg_argv.clone(), 60_000u64, snap)
+                acc += c1.args.len() + c2.args.len()
+                w += 1u64
+            }
+            let s: u64 = 0u64
+            while s < 5u64 {
+                let t0 = std.sys.Clock.now()
+                let r: u64 = 0u64
+                while r < rounds {
+                    let c = scrubbed_command(fg_argv.clone(), 60_000u64)
+                    acc += c.args.len()
+                    r += 1u64
+                }
+                sc_samples.push((std.sys.Clock.now() - t0) / rounds)
+
+                let t1 = std.sys.Clock.now()
+                let r2: u64 = 0u64
+                while r2 < rounds * 5u64 {
+                    let c = scrubbed_command_with_env(fg_argv.clone(), 60_000u64, snap)
+                    acc += c.args.len()
+                    r2 += 1u64
+                }
+                snap_samples.push((std.sys.Clock.now() - t1) / (rounds * 5u64))
+
+                let t2 = std.sys.Clock.now()
+                let r3: u64 = 0u64
+                let cfg = PoolExecCfg {
+                    program: "ffmpeg",
+                    cwd: pol.cwd.clone(),
+                    env_entries: snap.entries.clone(),
+                    timeout_ns: 60_000_000_000u64,
+                    max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+                    max_workers: 4u64,
+                }
+                while r3 < rounds {
+                    if validate_command_header(pol, "ffmpeg") is .Ok(_) {
+                        for av in batch_argvs.view_of() {
+                            if validate_command_args(pol, av.view_of()) is .Ok(_) {
+                                let cmd = pool_build_command(cfg, av.view_of())
+                                acc += cmd.args.len()
+                            }
+                        }
+                    }
+                    r3 += 1u64
+                }
+                val_samples.push((std.sys.Clock.now() - t2) / rounds)
+                s += 1u64
+            }
+        }
+
+        let sc_med = median5(mut sc_samples)
+        let snap_med = median5(mut snap_samples)
+        let val_med = median5(mut val_samples)
+        std.sys.Stdio.eprintln(
+            "BENCH cl-eeab/cl-e152 median5: scrubbed_command=${sc_med} ns/op | scrubbed_command_with_env=${snap_med} ns/op | pool_batch32_prep=${val_med} ns/batch",
+        )
+        assert acc > 0u64
+    }
+}

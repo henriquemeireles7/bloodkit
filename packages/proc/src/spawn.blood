@@ -157,9 +157,68 @@ priv fn prepare_sandboxed_command(
     .Ok(cmd)
 }
 
-priv fn clamp_timeout_ms(policy: ProcPolicy) -> u64 {
-    let raw = if policy.timeout_ms == 0u64 { DEFAULT_PROC_TIMEOUT_MS } else { policy.timeout_ms }
+@inline
+priv fn clamp_timeout_value_ms(timeout_ms: u64) -> u64 {
+    let raw = if timeout_ms == 0u64 { DEFAULT_PROC_TIMEOUT_MS } else { timeout_ms }
     if raw > MAX_PROC_TIMEOUT_MS { MAX_PROC_TIMEOUT_MS } else { raw }
+}
+
+priv fn clamp_timeout_ms(policy: ProcPolicy) -> u64 {
+    clamp_timeout_value_ms(policy.timeout_ms)
+}
+
+priv fn argv_to_command_with_env(
+    argv: [str],
+    timeout_ms: u64,
+    move env_entries: Vec<str>,
+) -> std.sys.Command {
+    let n = argv.len
+    let program = if n == 0u64 { "" } else { argv[0u64].clone() }
+    let args = if n > 1u64 {
+        let out = Vec.with_capacity<str>(n - 1u64)
+        let i: u64 = 1u64
+        while i < n {
+            out.push(argv[i].clone())
+            i += 1u64
+        }
+        out
+    } else {
+        []
+    }
+    std.sys.Command {
+        program,
+        args,
+        cwd: "",
+        env: .Some(move env_entries),
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: clamp_timeout_value_ms(timeout_ms) * 1_000_000u64,
+        raw_win_args: .None,
+    }
+}
+
+/// Builds a `std.sys.Command` from `argv` with a pre-captured `ScrubbedEnv` and a
+/// clamped timeout (`0` -> `DEFAULT_PROC_TIMEOUT_MS`, capped at `MAX_PROC_TIMEOUT_MS`),
+/// passing arguments straight to `execve` without `validate_command` so legitimate tool
+/// arguments containing shell metacharacters (such as `ffmpeg -filter_complex`) work.
+pub fn scrubbed_command_with_env(
+    argv: Vec<str>,
+    timeout_ms: u64,
+    env: ScrubbedEnv,
+) -> std.sys.Command {
+    argv_to_command_with_env(argv.view_of(), timeout_ms, move env.entries.clone())
+}
+
+/// Builds a `std.sys.Command` from `argv` with sensitive environment variables scrubbed
+/// and a clamped timeout (`0` -> `DEFAULT_PROC_TIMEOUT_MS`, capped at `MAX_PROC_TIMEOUT_MS`),
+/// passing arguments straight to `execve` (no shell) without `validate_command`.
+pub fn scrubbed_command(
+    argv: Vec<str>,
+    timeout_ms: u64,
+) -> std.sys.Command needs { std.sys.Env } {
+    let vars = std.sys.Env.vars()
+    let kept = filter_env_pairs(vars.view_of())
+    argv_to_command_with_env(argv.view_of(), timeout_ms, move kept)
 }
 
 /// Runs an allowlisted subprocess with scrubbed environment (honoring `policy.inherit_env`
@@ -193,11 +252,7 @@ pub fn run_sandboxed_env(
     let cap = if policy.max_output_bytes == 0u64 { DEFAULT_MAX_OUTPUT_BYTES } else { policy.max_output_bytes }
     let (stdout_cap, out_trunc) = truncate_output_utf8(out.stdout, cap)
     let (stderr_cap, err_trunc) = truncate_output_utf8(out.stderr, cap)
-    let (code, sig) = match out.status {
-        .Code { code } => (code.to_i32(), 0i32)
-        .Signal { number } => (0i32 - number.to_i32(), number.to_i32())
-        .Unknown => (-1i32, 0i32)
-    }
+    let (code, sig) = exit_status_parts(out.status)
     .Ok(ProcResult {
         ok: code == 0i32 && sig == 0i32 && !out.timed_out,
         exit_code: code,

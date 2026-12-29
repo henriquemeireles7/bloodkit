@@ -134,12 +134,22 @@ priv fn matches_sensitive_prefix_or_exact_a_g(bs: [u8], s: u64, e: u64, c0: u8) 
 }
 
 priv fn matches_sensitive_g(bs: [u8], s: u64, e: u64) -> bool {
-    starts_upper_ci(bs, s, e, "GITHUB_")
-        || starts_upper_ci(bs, s, e, "GEMINI_")
-        || starts_upper_ci(bs, s, e, "GOOGLE_API_")
-        || eq_upper_ci(bs, s, e, "GCONV_PATH")
-        || eq_upper_ci(bs, s, e, "GLIBC_TUNABLES")
-        || eq_upper_ci(bs, s, e, "GIT_SSH")
+    let len = e - s
+    if len < 7u64 { return false }
+    let c1 = upper_ascii_byte(bs[s + 1u64])
+    match c1 {
+        'I' => starts_upper_ci(bs, s, e, "GITHUB_")
+            || (starts_upper_ci(bs, s, e, "GIT_") && matches_sensitive_git(bs, s, e))
+        'E' => starts_upper_ci(bs, s, e, "GEMINI_")
+        'O' => starts_upper_ci(bs, s, e, "GOOGLE_API_")
+        'C' => eq_upper_ci(bs, s, e, "GCONV_PATH")
+        'L' => eq_upper_ci(bs, s, e, "GLIBC_TUNABLES")
+        _ => false
+    }
+}
+
+priv fn matches_sensitive_git(bs: [u8], s: u64, e: u64) -> bool {
+    eq_upper_ci(bs, s, e, "GIT_SSH")
         || eq_upper_ci(bs, s, e, "GIT_SSH_COMMAND")
         || eq_upper_ci(bs, s, e, "GIT_EXEC_PATH")
         || eq_upper_ci(bs, s, e, "GIT_TEMPLATE_DIR")
@@ -165,16 +175,17 @@ priv fn matches_sensitive_prefix_or_exact_h_p(bs: [u8], s: u64, e: u64, c0: u8) 
 }
 
 priv fn matches_sensitive_p(bs: [u8], s: u64, e: u64) -> bool {
-    eq_upper_ci(bs, s, e, "PYTHONPATH")
-        || eq_upper_ci(bs, s, e, "PYTHONSTARTUP")
-        || eq_upper_ci(bs, s, e, "PYTHONHOME")
-        || eq_upper_ci(bs, s, e, "PERL5OPT")
-        || eq_upper_ci(bs, s, e, "PERL5LIB")
-        || eq_upper_ci(bs, s, e, "PROMPT_COMMAND")
-        || eq_upper_ci(bs, s, e, "PS4")
-        || eq_upper_ci(bs, s, e, "PASSWORD")
-        || eq_upper_ci(bs, s, e, "PASSWD")
-        || eq_upper_ci(bs, s, e, "PRIVATE_KEY")
+    if e - s < 3u64 { return false }
+    match upper_ascii_byte(bs[s + 1u64]) {
+        'Y' => eq_upper_ci(bs, s, e, "PYTHONPATH")
+            || eq_upper_ci(bs, s, e, "PYTHONSTARTUP")
+            || eq_upper_ci(bs, s, e, "PYTHONHOME")
+        'E' => eq_upper_ci(bs, s, e, "PERL5OPT") || eq_upper_ci(bs, s, e, "PERL5LIB")
+        'R' => eq_upper_ci(bs, s, e, "PROMPT_COMMAND") || eq_upper_ci(bs, s, e, "PRIVATE_KEY")
+        'S' => eq_upper_ci(bs, s, e, "PS4")
+        'A' => eq_upper_ci(bs, s, e, "PASSWORD") || eq_upper_ci(bs, s, e, "PASSWD")
+        _ => false
+    }
 }
 
 priv fn matches_sensitive_prefix_or_exact_r_z(bs: [u8], s: u64, e: u64, c0: u8) -> bool {
@@ -196,16 +207,18 @@ priv fn matches_sensitive_prefix_or_exact_r_z(bs: [u8], s: u64, e: u64, c0: u8) 
 }
 
 priv fn matches_sensitive_suffix_bytes(bs: [u8], s: u64, e: u64) -> bool {
-    if e - s < 4u64 { return false }
+    let len = e - s
+    if len < 4u64 { return false }
     match upper_ascii_byte(bs[e - 1u64]) {
-        'N' => ends_upper_ci(bs, s, e, "_TOKEN")
-        'T' => ends_upper_ci(bs, s, e, "_SECRET")
-        'Y' => ends_upper_ci(bs, s, e, "_KEY")
-        'D' => ends_upper_ci(bs, s, e, "_PASSWORD") || ends_upper_ci(bs, s, e, "_PASSWD")
-        'L' => ends_upper_ci(bs, s, e, "_CREDENTIAL")
-        'S' => ends_upper_ci(bs, s, e, "_CREDENTIALS")
-        'H' => ends_upper_ci(bs, s, e, "_AUTH")
-        'E' => ends_upper_ci(bs, s, e, "_COOKIE")
+        'N' => len >= 6u64 && bs[e - 6u64] == '_' && ends_upper_ci(bs, s, e, "_TOKEN")
+        'T' => len >= 7u64 && bs[e - 7u64] == '_' && ends_upper_ci(bs, s, e, "_SECRET")
+        'Y' => bs[e - 4u64] == '_' && ends_upper_ci(bs, s, e, "_KEY")
+        'D' => (len >= 9u64 && bs[e - 9u64] == '_' && ends_upper_ci(bs, s, e, "_PASSWORD"))
+            || (len >= 7u64 && bs[e - 7u64] == '_' && ends_upper_ci(bs, s, e, "_PASSWD"))
+        'L' => len >= 11u64 && bs[e - 11u64] == '_' && ends_upper_ci(bs, s, e, "_CREDENTIAL")
+        'S' => len >= 12u64 && bs[e - 12u64] == '_' && ends_upper_ci(bs, s, e, "_CREDENTIALS")
+        'H' => len >= 5u64 && bs[e - 5u64] == '_' && ends_upper_ci(bs, s, e, "_AUTH")
+        'E' => len >= 7u64 && bs[e - 7u64] == '_' && ends_upper_ci(bs, s, e, "_COOKIE")
         _ => false
     }
 }
@@ -479,28 +492,40 @@ priv fn list_contains_exact(items: [str], needle: str) -> bool {
     false
 }
 
-priv fn validate_one_arg(allow_dash: bool, check_trav: bool, arg: str) -> Result<bool, str> {
+@inline
+priv fn check_one_arg_code(allow_dash: bool, check_trav: bool, arg: str) -> u8 {
     let bs: [u8] = arg
     let n = bs.len
-    if !allow_dash && n > 0u64 && bs[0u64] == '-' {
-        return .Err("blocked leading-dash argument injection: ${arg}")
-    }
+    if !allow_dash && n > 0u64 && bs[0u64] == '-' { return 1u8 }
     let i: u64 = 0u64
+    if !check_trav {
+        while i < n {
+            if is_meta_byte(bs[i]) { return 2u8 }
+            i += 1u64
+        }
+        return 0u8
+    }
     while i < n {
         let b = bs[i]
-        if is_meta_byte(b) {
-            return .Err("blocked shell metacharacter or control byte in argument")
-        }
-        if check_trav && b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
+        if is_meta_byte(b) { return 2u8 }
+        if b == '.' && i + 1u64 < n && bs[i + 1u64] == '.' {
             let before_sep = i == 0u64 || bs[i - 1u64] == '/' || bs[i - 1u64] == '\\'
             let after_sep = i + 2u64 == n || bs[i + 2u64] == '/' || bs[i + 2u64] == '\\'
             if (before_sep && after_sep) || (i + 2u64 < n && bs[i + 2u64] == '\\') || (i > 0u64 && bs[i - 1u64] == '\\') {
-                return .Err("blocked '..' path traversal in argument")
+                return 3u8
             }
         }
         i += 1u64
     }
-    .Ok(true)
+    0u8
+}
+
+priv fn arg_code_err(code: u8, arg: str) -> str {
+    match code {
+        1u8 => "blocked leading-dash argument injection: ${arg}"
+        2u8 => "blocked shell metacharacter or control byte in argument"
+        _ => "blocked '..' path traversal in argument"
+    }
 }
 
 priv fn scan_program_bytes(bs: [u8]) -> Result<u64, str> {
@@ -550,8 +575,7 @@ priv fn is_safe_cwd(cwd: str) -> bool {
     has_non_ws
 }
 
-/// Validates a subprocess invocation against `ProcPolicy` before spawning.
-pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result<bool, str> {
+priv fn validate_command_header(policy: ProcPolicy, program: str) -> Result<bool, str> {
     let bs: [u8] = program
     if bs.len == 0u64 { return .Err("empty executable") }
     let base_s = scan_program_bytes(bs)?
@@ -568,6 +592,10 @@ pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result
     if !policy.cwd.is_empty() && !is_safe_cwd(policy.cwd) {
         return .Err("unsafe cwd in ProcPolicy")
     }
+    .Ok(true)
+}
+
+priv fn validate_command_args(policy: ProcPolicy, args: [str]) -> Result<bool, str> {
     if !policy.allowed_subcommands.is_empty() {
         if args.is_empty() || !list_contains_exact(policy.allowed_subcommands.view_of(), args[0u64]) {
             return .Err("subcommand not in allowlist")
@@ -576,9 +604,16 @@ pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result
     let allow_dash = policy.allow_leading_dash_args
     let check_trav = !policy.allow_path_traversal
     for a in args {
-        let _ = validate_one_arg(allow_dash, check_trav, a)?
+        let code = check_one_arg_code(allow_dash, check_trav, a)
+        if code != 0u8 { return .Err(arg_code_err(code, a)) }
     }
     .Ok(true)
+}
+
+/// Validates a subprocess invocation against `ProcPolicy` before spawning.
+pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result<bool, str> {
+    let _ = validate_command_header(policy, program)?
+    validate_command_args(policy, args)
 }
 
 pub fn truncate_output_utf8(s: str, max_bytes: u64) -> (str, bool) {
