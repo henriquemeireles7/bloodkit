@@ -3,6 +3,7 @@ Workspace {
         "packages/http",
         "packages/sqlite",
         "packages/mcp",
+        "packages/mcp-client",
         "packages/proc",
         "packages/vault",
         "packages/otel-sink",

@@ -1,0 +1,576 @@
+namespace bloodkit.mcp_client
+
+
+// ---------------------------------------------------------------------------
+// Single-Pass Fast Byte Scanner for Canonical JSON-RPC 2.0 Responses
+// (Falls back cleanly to strict std.json.Cursor on any non-canonical frame)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn match_lit_at(bs: [u8], pos: u64, end: u64, lit: str) -> Option<u64> {
+    let lb: [u8] = lit
+    if end - pos < lb.len { return .None }
+    if std.bytes.eq(bs[pos..(pos + lb.len)], lb) { .Some(pos + lb.len) } else { .None }
+}
+
+priv fn scan_plain_str_fast(bs: [u8], pos: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if pos >= end || bs[pos] != '"' { return .None }
+    let i = pos + 1u64
+    while i < end {
+        let b = bs[i]
+        if b == '"' { return .Some((pos + 1u64, i, i + 1u64)) }
+        if b == '\\' || b < 32u8 || b == 127u8 || b >= 128u8 { return .None }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_u64_exact(bs: [u8], pos: u64, end: u64, want: u64) -> Option<u64> {
+    if pos >= end { return .None }
+    let b0 = bs[pos]
+    if b0 < '0' || b0 > '9' { return .None }
+    if b0 == '0' {
+        if pos + 1u64 < end && bs[pos + 1u64] >= '0' && bs[pos + 1u64] <= '9' { return .None }
+        return if want == 0u64 { .Some(pos + 1u64) } else { .None }
+    }
+    let acc: u64 = 0u64
+    let i = pos
+    while i < end {
+        let b = bs[i]
+        if b < '0' || b > '9' { break }
+        if i - pos >= 19u64 { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+        i += 1u64
+    }
+    if acc == want { .Some(i) } else { .None }
+}
+
+priv fn skip_ascii_ws(bs: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
+    i
+}
+
+priv fn scan_fast_json_lit_or_int(bs: [u8], pos: u64, end: u64) -> Option<u64> {
+    if pos >= end { return .None }
+    let b = bs[pos]
+    if b == 't' { return match_lit_at(bs, pos, end, "true") }
+    if b == 'f' { return match_lit_at(bs, pos, end, "false") }
+    if b == 'n' { return match_lit_at(bs, pos, end, "null") }
+    let i = if b == '-' { pos + 1u64 } else { pos }
+    if i >= end || bs[i] < '0' || bs[i] > '9' { return .None }
+    if bs[i] == '0' {
+        let next = i + 1u64
+        if next < end && bs[next] >= '0' && bs[next] <= '9' { return .None }
+        return .Some(next)
+    }
+    while i < end && bs[i] >= '0' && bs[i] <= '9' { i += 1u64 }
+    .Some(i)
+}
+
+priv fn scan_valid_ascii_value(bs: [u8], pos: u64, end: u64, depth: u64) -> Option<u64> {
+    if depth > 16u64 || pos >= end { return .None }
+    let b = bs[pos]
+    if b == '"' {
+        if scan_plain_str_fast(bs, pos, end) is .Some((_, _, after)) { return .Some(after) }
+        return .None
+    }
+    if b == '{' { return scan_valid_ascii_object_depth(bs, pos, end, depth + 1u64) }
+    if b == '[' { return scan_valid_ascii_array_depth(bs, pos, end, depth + 1u64) }
+    scan_fast_json_lit_or_int(bs, pos, end)
+}
+
+priv fn scan_valid_ascii_array_depth(bs: [u8], pos: u64, end: u64, depth: u64) -> Option<u64> {
+    let i = skip_ascii_ws(bs, pos + 1u64, end)
+    if i < end && bs[i] == ']' { return .Some(i + 1u64) }
+    while i < end {
+        let .Some(after_v) = scan_valid_ascii_value(bs, i, end, depth) else { return .None }
+        let next = skip_ascii_ws(bs, after_v, end)
+        if next >= end { return .None }
+        if bs[next] == ']' { return .Some(next + 1u64) }
+        if bs[next] != ',' { return .None }
+        i = skip_ascii_ws(bs, next + 1u64, end)
+    }
+    .None
+}
+
+priv fn scan_valid_ascii_object_depth(bs: [u8], pos: u64, end: u64, depth: u64) -> Option<u64> {
+    if pos >= end || bs[pos] != '{' || depth > 16u64 { return .None }
+    let i = skip_ascii_ws(bs, pos + 1u64, end)
+    if i < end && bs[i] == '}' { return .Some(i + 1u64) }
+    while i < end {
+        let .Some((_, _, after_k)) = scan_plain_str_fast(bs, i, end) else { return .None }
+        let col = skip_ascii_ws(bs, after_k, end)
+        if col >= end || bs[col] != ':' { return .None }
+        let vs = skip_ascii_ws(bs, col + 1u64, end)
+        let .Some(after_v) = scan_valid_ascii_value(bs, vs, end, depth) else { return .None }
+        let next = skip_ascii_ws(bs, after_v, end)
+        if next >= end { return .None }
+        if bs[next] == '}' { return .Some(next + 1u64) }
+        if bs[next] != ',' { return .None }
+        i = skip_ascii_ws(bs, next + 1u64, end)
+    }
+    .None
+}
+
+priv fn scan_valid_ascii_object(bs: [u8], pos: u64, end: u64) -> Option<u64> {
+    scan_valid_ascii_object_depth(bs, pos, end, 0u64)
+}
+
+priv fn try_fast_result_bounds(bs: [u8], s: u64, e: u64, expected_id: u64) -> Option<(u64, u64)> {
+    let .Some(p1) = match_lit_at(bs, s, e, "{\"jsonrpc\":\"2.0\",\"id\":") else { return .None }
+    let .Some(p2) = scan_u64_exact(bs, p1, e, expected_id) else { return .None }
+    let .Some(res_s) = match_lit_at(bs, p2, e, ",\"result\":") else { return .None }
+    if res_s >= e || bs[res_s] != '{' || bs[e - 1u64] != '}' { return .None }
+    let res_e = e - 1u64
+    if res_e <= res_s + 1u64 { return .None }
+    .Some((res_s, res_e))
+}
+
+priv fn try_fast_call_tool_result(bs: [u8], rs: u64, re: u64) -> Option<McpCallResult> {
+    let .Some(p1) = match_lit_at(bs, rs, re, "{\"content\":[{\"type\":\"text\",\"text\":") else { return .None }
+    let .Some((ts, te, p2)) = scan_plain_str_fast(bs, p1, re) else { return .None }
+    let .Some(p3) = match_lit_at(bs, p2, re, "}]") else { return .None }
+    let is_error = if p3 + 1u64 == re && bs[p3] == '}' {
+        false
+    } else if match_lit_at(bs, p3, re, ",\"isError\":false}") == .Some(re) {
+        false
+    } else if match_lit_at(bs, p3, re, ",\"isError\":true}") == .Some(re) {
+        true
+    } else {
+        return .None
+    }
+    .Some(McpCallResult {
+        text: std.text.from_utf8_lossy(bs[ts..te]),
+        is_error,
+        raw_result_json: std.text.from_utf8_lossy(bs[rs..re]),
+    })
+}
+
+priv fn scan_fast_tool_entry(bs: [u8], pos: u64, lim: u64) -> Option<(McpToolInfo, u64)> {
+    let .Some(p1) = match_lit_at(bs, pos, lim, "{\"name\":") else { return .None }
+    let .Some((ns, ne, p2)) = scan_plain_str_fast(bs, p1, lim) else { return .None }
+    if !validate_tool_name_bytes(bs, ns, ne) { return .None }
+    let .Some(p3) = match_lit_at(bs, p2, lim, ",\"description\":") else { return .None }
+    let .Some((ds, de, p4)) = scan_plain_str_fast(bs, p3, lim) else { return .None }
+    let .Some(p5) = match_lit_at(bs, p4, lim, ",\"inputSchema\":") else { return .None }
+    let .Some(schema_end) = scan_valid_ascii_object(bs, p5, lim) else { return .None }
+    let end_obj = if schema_end < lim && bs[schema_end] == '}' {
+        schema_end + 1u64
+    } else if match_lit_at(bs, schema_end, lim, ",\"annotations\":") is .Some(ann_s) {
+        let .Some(ann_e) = scan_valid_ascii_object(bs, ann_s, lim) else { return .None }
+        if ann_e >= lim || bs[ann_e] != '}' { return .None }
+        ann_e + 1u64
+    } else {
+        return .None
+    }
+    .Some((
+        McpToolInfo {
+            name: std.text.from_utf8_lossy(bs[ns..ne]),
+            description: std.text.from_utf8_lossy(bs[ds..de]),
+            input_schema_json: std.text.from_utf8_lossy(bs[p5..schema_end]),
+        },
+        end_obj,
+    ))
+}
+
+priv fn try_fast_tools_list_result(bs: [u8], rs: u64, re: u64) -> Option<Vec<McpToolInfo>> {
+    let .Some(p0) = match_lit_at(bs, rs, re, "{\"tools\":[") else { return .None }
+    if re < p0 + 2u64 || bs[re - 2u64] != ']' || bs[re - 1u64] != '}' { return .None }
+    let lim = re - 2u64
+    let out = Vec.with_capacity<McpToolInfo>(8u64)
+    let i = p0
+    while i < lim {
+        if out.len() >= MAX_MCP_TOOLS { return .None }
+        let .Some((info, next_i)) = scan_fast_tool_entry(bs, i, lim) else { return .None }
+        for existing in out {
+            if existing.name == info.name { return .None }
+        }
+        out.push(move info)
+        if next_i == lim { return .Some(move out) }
+        if bs[next_i] != ',' { return .None }
+        i = next_i + 1u64
+    }
+    if i == lim { .Some(move out) } else { .None }
+}
+
+// ---------------------------------------------------------------------------
+// Strict std.json.Cursor JSON-RPC 2.0 Response & Payload Parsers (Fallback)
+// ---------------------------------------------------------------------------
+
+priv enum EnvelopeOutcome {
+    SkipNotification
+    ResultJson(str)
+}
+
+priv struct RpcEnvelopeScan {
+    seen_jsonrpc: bool = false
+    ver_ok: bool = false
+    seen_id: bool = false
+    id_matched: bool = false
+    seen_method: bool = false
+    seen_error: bool = false
+    error_text: str = ""
+    seen_result: bool = false
+    result_raw: str = ""
+}
+
+priv fn format_rpc_error_cursor(val: std.json.Cursor) -> Result<str, str> {
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Err("malformed error object in MCP response") }
+    if !(k is .Object) {
+        return .Ok("MCP RPC error (unknown): MCP server error")
+    }
+    let cur = val
+    let code_str = "unknown"
+    let msg = "MCP server error"
+    loop {
+        let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed error object in MCP response") }
+        let .Some(f) = field_opt else { break }
+        if f.key_eq("code") {
+            let ci_res = try f.value.as_i64()
+            if ci_res is .Ok(ci) { code_str = "${ci}" }
+        } else if f.key_eq("message") {
+            let ms_res = try f.value.as_str()
+            if ms_res is .Ok(ms) { msg = move ms }
+        }
+    }
+    .Ok("MCP RPC error (${code_str}): ${msg}")
+}
+
+priv fn apply_envelope_jsonrpc(mut st: RpcEnvelopeScan, val: std.json.Cursor) -> Option<str> {
+    if st.seen_jsonrpc { return .Some("duplicate jsonrpc field in MCP response") }
+    let v = try { val.as_str()? } catch { std.json.Bad { .. } => return .Some("invalid jsonrpc version in MCP response") }
+    st.seen_jsonrpc = true
+    st.ver_ok = v == "2.0"
+    .None
+}
+
+priv fn apply_envelope_id(mut st: RpcEnvelopeScan, val: std.json.Cursor, expected_id: u64) -> Option<str> {
+    if st.seen_id { return .Some("duplicate id field in MCP response") }
+    st.seen_id = true
+    let got_res = try val.as_u64()
+    st.id_matched = got_res is .Ok(got) && got == expected_id
+    .None
+}
+
+priv fn apply_envelope_result(mut st: RpcEnvelopeScan, val: std.json.Cursor) -> Option<str> {
+    if st.seen_result { return .Some("duplicate result field in MCP response") }
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Some("malformed result field in MCP response") }
+    if !(k is .Object) { return .Some("MCP response result must be a JSON object") }
+    let raw = try { val.raw()? } catch { std.json.Bad { .. } => return .Some("malformed result field in MCP response") }
+    st.seen_result = true
+    st.result_raw = std.text.from_utf8_lossy(raw)
+    .None
+}
+
+priv fn apply_envelope_error(mut st: RpcEnvelopeScan, val: std.json.Cursor) -> Option<str> {
+    if st.seen_error { return .Some("duplicate error field in MCP response") }
+    st.seen_error = true
+    match format_rpc_error_cursor(val) {
+        .Ok(txt) => {
+            st.error_text = move txt
+            .None
+        }
+        .Err(err) => .Some(err)
+    }
+}
+
+priv fn apply_envelope_field(
+    mut st: RpcEnvelopeScan,
+    f: std.json.Field,
+    expected_id: u64,
+) -> Option<str> {
+    if f.key_eq("jsonrpc") { return apply_envelope_jsonrpc(mut st, f.value) }
+    if f.key_eq("id") { return apply_envelope_id(mut st, f.value, expected_id) }
+    if f.key_eq("method") {
+        if st.seen_method { return .Some("duplicate method field in MCP response") }
+        if (try f.value.as_str()) is .Err(_) { return .Some("invalid method field in MCP response") }
+        st.seen_method = true
+        return .None
+    }
+    if f.key_eq("error") { return apply_envelope_error(mut st, f.value) }
+    if f.key_eq("result") { return apply_envelope_result(mut st, f.value) }
+    .None
+}
+
+priv fn parse_rpc_envelope_bytes(raw_bs: [u8], expected_id: u64) -> Result<EnvelopeOutcome, str> {
+    let (s, e) = trim_ws_bounds(raw_bs)
+    if s >= e { return .Ok(.SkipNotification) }
+    let slice = raw_bs[s..e]
+    let root = std.json.Cursor.new(slice)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .Err("malformed JSON-RPC response from MCP server") }
+    if !(kind is .Object) { return .Err("MCP response must be a JSON object") }
+    let full_raw = try { root.raw()? } catch { std.json.Bad { .. } => return .Err("malformed JSON-RPC response from MCP server") }
+    if full_raw.len != slice.len { return .Err("trailing data in MCP JSON-RPC response") }
+
+    let cur = root
+    let st = RpcEnvelopeScan {}
+    loop {
+        let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed JSON-RPC response from MCP server") }
+        let .Some(f) = field_opt else { break }
+        if apply_envelope_field(mut st, f, expected_id) is .Some(err) { return .Err(err) }
+    }
+    if !st.seen_jsonrpc || !st.ver_ok { return .Err("invalid or missing jsonrpc version in MCP response") }
+    if !st.seen_id {
+        if st.seen_method { return .Ok(.SkipNotification) }
+        return .Err("missing id in MCP response")
+    }
+    if !st.id_matched { return .Err("mismatched JSON-RPC id in MCP response") }
+    if st.seen_method { return .Err("unexpected server request with matching id") }
+    if st.seen_error { return .Err(move st.error_text) }
+    if !st.seen_result { return .Err("missing result in MCP response") }
+    .Ok(.ResultJson(move st.result_raw))
+}
+
+priv fn parse_initialize_result_str(result_raw: str) -> Result<str, str> {
+    let bs: [u8] = result_raw
+    let cur = std.json.Cursor.new(bs)
+    let pv = ""
+    let seen_pv = false
+    loop {
+        let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed initialize result") }
+        let .Some(f) = field_opt else { break }
+        if f.key_eq("protocolVersion") {
+            let s = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid protocolVersion in MCP initialize response") }
+            seen_pv = true
+            pv = move s
+        }
+    }
+    if !seen_pv { return .Err("missing protocolVersion in MCP initialize response") }
+    if pv.trim().is_empty() || !bloodkit.mcp.validate_mcp_protocol_version(pv) {
+        return .Err("unsupported MCP protocolVersion: ${pv}")
+    }
+    .Ok(move pv)
+}
+
+priv struct ToolFieldAcc {
+    name: str = ""
+    seen_name: bool = false
+    desc: str = ""
+    schema_json: str = "{}"
+}
+
+priv fn parse_tool_description_val(val: std.json.Cursor) -> Result<str, str> {
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Err("invalid MCP tool entry: description must be string") }
+    if k is .Null { return .Ok("") }
+    if !(k is .Str) { return .Err("invalid MCP tool entry: description must be string") }
+    let ds = try { val.as_str()? } catch { std.json.Bad { .. } => return .Err("invalid MCP tool entry: description must be string") }
+    .Ok(move ds)
+}
+
+priv fn parse_tool_schema_val(val: std.json.Cursor) -> Result<str, str> {
+    let k = try { val.kind()? } catch { std.json.Bad { .. } => return .Err("invalid MCP tool entry: inputSchema must be object") }
+    if !(k is .Object) { return .Err("invalid MCP tool entry: inputSchema must be object") }
+    let raw = try { val.raw()? } catch { std.json.Bad { .. } => return .Err("invalid MCP tool entry: malformed inputSchema") }
+    .Ok(std.text.from_utf8_lossy(raw))
+}
+
+priv fn apply_tool_field(mut acc: ToolFieldAcc, f: std.json.Field) -> Option<str> {
+    if f.key_eq("name") {
+        let s = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Some("invalid MCP tool entry: name must be string") }
+        if validate_tool_name(s) is .Err(e) { return .Some(e) }
+        acc.name = move s
+        acc.seen_name = true
+        return .None
+    }
+    if f.key_eq("description") {
+        match parse_tool_description_val(f.value) {
+            .Ok(ds) => acc.desc = move ds
+            .Err(e) => return .Some(e)
+        }
+        return .None
+    }
+    if f.key_eq("inputSchema") {
+        match parse_tool_schema_val(f.value) {
+            .Ok(sc) => acc.schema_json = move sc
+            .Err(e) => return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn parse_single_tool_cursor(tool_cur: std.json.Cursor) -> Result<McpToolInfo, str> {
+    let tk = try { tool_cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid MCP tool entry") }
+    if !(tk is .Object) { return .Err("invalid MCP tool entry: expected object") }
+    let cur = tool_cur
+    let acc = ToolFieldAcc {}
+    loop {
+        let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed MCP tool entry") }
+        let .Some(f) = field_opt else { break }
+        if apply_tool_field(mut acc, f) is .Some(err) { return .Err(err) }
+    }
+    if !acc.seen_name { return .Err("invalid MCP tool entry: missing name") }
+    .Ok(McpToolInfo {
+        name: move acc.name,
+        description: move acc.desc,
+        input_schema_json: move acc.schema_json,
+    })
+}
+
+priv fn parse_tools_array_cursor(arr_cur: std.json.Cursor) -> Result<Vec<McpToolInfo>, str> {
+    let k = try { arr_cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid tools field in MCP tools/list response") }
+    if !(k is .Array) { return .Err("invalid tools field in MCP tools/list response") }
+    let cur = arr_cur
+    let out = Vec.with_capacity<McpToolInfo>(16u64)
+    loop {
+        let el_opt = try { cur.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed tools array in MCP tools/list response") }
+        let .Some(el) = el_opt else { break }
+        if out.len() >= MAX_MCP_TOOLS {
+            return .Err("MCP server returned too many tools")
+        }
+        let info = parse_single_tool_cursor(el)?
+        for existing in out {
+            if existing.name == info.name {
+                return .Err("duplicate MCP tool name: ${info.name}")
+            }
+        }
+        out.push(move info)
+    }
+    .Ok(move out)
+}
+
+priv fn parse_tools_list_result_str(result_raw: str) -> Result<Vec<McpToolInfo>, str> {
+    let bs: [u8] = result_raw
+    let cur = std.json.Cursor.new(bs)
+    let seen_tools = false
+    let tools: Vec<McpToolInfo> = []
+    loop {
+        let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed tools/list result") }
+        let .Some(f) = field_opt else { break }
+        if f.key_eq("tools") {
+            tools = parse_tools_array_cursor(f.value)?
+            seen_tools = true
+        }
+    }
+    if !seen_tools { return .Err("missing tools array in MCP tools/list response") }
+    .Ok(move tools)
+}
+
+priv fn parse_content_item_text(item_cur: std.json.Cursor) -> Result<Option<str>, str> {
+    let ik = try { item_cur.kind()? } catch { std.json.Bad { .. } => return .Err("MCP content item must be an object") }
+    if !(ik is .Object) { return .Err("MCP content item must be an object") }
+    let cur = item_cur
+    let is_text_type = false
+    let seen_text = false
+    let text_val = ""
+    loop {
+        let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed MCP content item") }
+        let .Some(f) = field_opt else { break }
+        if f.key_eq("type") {
+            if (try f.value.as_str()) is .Ok(t) { is_text_type = t == "text" }
+        } else if f.key_eq("text") {
+            let tx = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .Err("MCP text content item text must be string") }
+            seen_text = true
+            text_val = move tx
+        }
+    }
+    if !is_text_type { return .Ok(.None) }
+    if !seen_text { return .Err("MCP text content item missing text field") }
+    .Ok(.Some(move text_val))
+}
+
+priv fn parse_content_array_cursor(arr_cur: std.json.Cursor) -> Result<str, str> {
+    let k = try { arr_cur.kind()? } catch { std.json.Bad { .. } => return .Err("invalid content field in MCP tools/call response") }
+    if !(k is .Array) { return .Err("invalid content field in MCP tools/call response") }
+    let cur = arr_cur
+    let first = ""
+    let has_first = false
+    let joined = std.text.Builder.new()
+    let multi = false
+    loop {
+        let el_opt = try { cur.next_elem()? } catch { std.json.Bad { .. } => return .Err("malformed content array in MCP tools/call response") }
+        let .Some(el) = el_opt else { break }
+        if parse_content_item_text(el)? is .Some(tx) {
+            if !has_first {
+                first = move tx
+                has_first = true
+            } else {
+                if !multi {
+                    joined = std.text.Builder.with_capacity(first.len() + tx.len() + 64u64)
+                    joined.push_str(first)
+                    multi = true
+                }
+                joined.push_byte('\n')
+                joined.push_str(tx)
+            }
+        }
+    }
+    if multi { .Ok(joined.finish()) } else { .Ok(move first) }
+}
+
+priv fn parse_call_tool_result_str(move result_raw: str) -> Result<McpCallResult, str> {
+    let seen_content = false
+    let text = ""
+    let is_error = false
+    {
+        let bs: [u8] = result_raw
+        let cur = std.json.Cursor.new(bs)
+        loop {
+            let field_opt = try { cur.next_field()? } catch { std.json.Bad { .. } => return .Err("malformed tools/call result") }
+            let .Some(f) = field_opt else { break }
+            if f.key_eq("content") {
+                text = parse_content_array_cursor(f.value)?
+                seen_content = true
+            } else if f.key_eq("isError") {
+                let b = try { f.value.as_bool()? } catch { std.json.Bad { .. } => return .Err("invalid isError field in MCP tools/call response") }
+                is_error = b
+            }
+        }
+    }
+    if !seen_content { return .Err("missing content array in MCP tools/call response") }
+    .Ok(McpCallResult {
+        text: move text,
+        is_error,
+        raw_result_json: move result_raw,
+    })
+}
+
+priv enum InitFrameResult {
+    SkipNotification
+    ProtocolVersion(str)
+}
+
+priv enum ToolsListFrameResult {
+    SkipNotification
+    Tools(Vec<McpToolInfo>)
+}
+
+priv enum CallToolFrameResult {
+    SkipNotification
+    CallResult(McpCallResult)
+}
+
+priv fn parse_init_frame_bytes(raw_bs: [u8], expected_id: u64) -> Result<InitFrameResult, str> {
+    match parse_rpc_envelope_bytes(raw_bs, expected_id)? {
+        .SkipNotification => .Ok(.SkipNotification)
+        .ResultJson(rj) => .Ok(.ProtocolVersion(parse_initialize_result_str(rj)?))
+    }
+}
+
+priv fn parse_tools_list_frame_bytes(raw_bs: [u8], expected_id: u64) -> Result<ToolsListFrameResult, str> {
+    let (s, e) = trim_ws_bounds(raw_bs)
+    if s >= e { return .Ok(.SkipNotification) }
+    if try_fast_result_bounds(raw_bs, s, e, expected_id) is .Some((rs, re)) {
+        if try_fast_tools_list_result(raw_bs, rs, re) is .Some(tools) {
+            return .Ok(.Tools(move tools))
+        }
+    }
+    match parse_rpc_envelope_bytes(raw_bs, expected_id)? {
+        .SkipNotification => .Ok(.SkipNotification)
+        .ResultJson(rj) => .Ok(.Tools(parse_tools_list_result_str(rj)?))
+    }
+}
+
+priv fn parse_call_tool_frame_bytes(raw_bs: [u8], expected_id: u64) -> Result<CallToolFrameResult, str> {
+    let (s, e) = trim_ws_bounds(raw_bs)
+    if s >= e { return .Ok(.SkipNotification) }
+    if try_fast_result_bounds(raw_bs, s, e, expected_id) is .Some((rs, re)) {
+        if try_fast_call_tool_result(raw_bs, rs, re) is .Some(res) {
+            return .Ok(.CallResult(move res))
+        }
+    }
+    match parse_rpc_envelope_bytes(raw_bs, expected_id)? {
+        .SkipNotification => .Ok(.SkipNotification)
+        .ResultJson(rj) => .Ok(.CallResult(parse_call_tool_result_str(move rj)?))
+    }
+}

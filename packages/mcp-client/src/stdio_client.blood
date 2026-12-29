@@ -1,0 +1,325 @@
+namespace bloodkit.mcp_client
+
+// ---------------------------------------------------------------------------
+// Hardened Stdio MCP Client (Spawn, Initialize, List Tools, Call Tool, Close)
+// ---------------------------------------------------------------------------
+
+pub linear struct McpStdioClient {
+    priv child: std.sys.IoChild
+    priv next_id: u64
+    priv timeout_ms: u64
+    priv max_output_bytes: u64
+    priv server_protocol_version: str
+    priv read_buf: std.bytes.Bytes
+    priv read_pos: u64
+    priv closed: bool
+}
+
+priv fn mcp_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: false,
+    }
+}
+
+priv fn compact_read_buf(mut buf: std.bytes.Bytes, mut pos: u64) {
+    if pos == 0u64 { return }
+    let len = buf.len()
+    if pos >= len {
+        buf.clear()
+        pos = 0u64
+        return
+    }
+    let rem = len - pos
+    let fresh = std.bytes.Bytes.with_capacity(rem + 1024u64)
+    fresh.push_bytes(buf.view_of()[pos..len])
+    buf = move fresh
+    pos = 0u64
+}
+
+/// Scans `buf[scan_from..]` for `\n`, enforcing `max_output_bytes` on the frame
+/// starting at `pos`. Returns `Some((line_start, line_end, next_pos))` without
+/// allocating a `str`.
+priv fn find_buffered_line_bounds(
+    buf: std.bytes.Bytes,
+    pos: u64,
+    scan_from: u64,
+    max_output_bytes: u64,
+) -> Result<Option<(u64, u64, u64)>, str> {
+    let bs = buf.view_of()
+    let nl = std.bytes.find_byte(bs, scan_from, bs.len, '\n')
+    if nl >= bs.len {
+        if bs.len - pos > max_output_bytes {
+            return .Err("MCP response exceeds max_output_bytes")
+        }
+        return .Ok(.None)
+    }
+    let line_end = if nl > pos && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    if line_end - pos > max_output_bytes {
+        return .Err("MCP response exceeds max_output_bytes")
+    }
+    .Ok(.Some((pos, line_end, nl + 1u64)))
+}
+
+priv fn advance_read_pos(mut client: McpStdioClient, next_pos: u64) {
+    if next_pos >= client.read_buf.len() {
+        client.read_buf.clear()
+        client.read_pos = 0u64
+    } else {
+        client.read_pos = next_pos
+    }
+}
+
+priv fn read_line_bounds_within(
+    mut client: McpStdioClient,
+    deadline_ns: u64,
+) -> Result<(u64, u64, u64), str> needs { std.sys.Clock } {
+    if find_buffered_line_bounds(client.read_buf, client.read_pos, client.read_pos, client.max_output_bytes)? is .Some(bounds) {
+        return .Ok(bounds)
+    }
+    loop {
+        if client.read_pos >= 4096u64 || (client.read_pos > 0u64 && client.read_buf.len() >= client.max_output_bytes) {
+            compact_read_buf(mut client.read_buf, mut client.read_pos)
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Err("MCP request timed out")
+        }
+        let prev_len = client.read_buf.len()
+        let rd = try std.sys.IoChild.read_stdout_within(
+            mut client.child,
+            mut client.read_buf,
+            deadline_ns - now,
+        )
+        let n = match rd {
+            .Ok(got) => got
+            .Err(std.sys.IoError { kind, path: _ }) => {
+                if kind is .TimedOut {
+                    return .Err("MCP request timed out")
+                }
+                return .Err("MCP stdout read failed")
+            }
+        }
+        if n == 0u64 {
+            return .Err("MCP server disconnected")
+        }
+        if find_buffered_line_bounds(client.read_buf, client.read_pos, prev_len, client.max_output_bytes)? is .Some(bounds) {
+            return .Ok(bounds)
+        }
+    }
+}
+
+priv fn write_rpc_line(mut client: McpStdioClient, line: str) -> Result<bool, str> {
+    if line.len() > MAX_MCP_REQUEST_BYTES + 256u64 {
+        return .Err("MCP request exceeds maximum frame size")
+    }
+    let wr = try std.sys.IoChild.write_all(mut client.child, line)
+    if wr is .Err(_) {
+        return .Err("MCP stdin write failed")
+    }
+    .Ok(true)
+}
+
+priv fn exchange_init(
+    mut client: McpStdioClient,
+    request_line: str,
+    expected_id: u64,
+    deadline_ns: u64,
+) -> Result<str, str> needs { std.sys.Clock } {
+    let _ = write_rpc_line(mut client, request_line)?
+    let skipped: u64 = 0u64
+    loop {
+        let (ls, le, next_pos) = read_line_bounds_within(mut client, deadline_ns)?
+        let parsed = parse_init_frame_bytes(client.read_buf.view_of()[ls..le], expected_id)
+        advance_read_pos(mut client, next_pos)
+        match parsed? {
+            .SkipNotification => {
+                skipped += 1u64
+                if skipped > MAX_NOTIFICATIONS_PER_RPC {
+                    return .Err("MCP server exceeded notification limit before replying")
+                }
+            }
+            .ProtocolVersion(pv) => return .Ok(move pv)
+        }
+    }
+}
+
+priv fn exchange_tools_list(
+    mut client: McpStdioClient,
+    request_line: str,
+    expected_id: u64,
+    deadline_ns: u64,
+) -> Result<Vec<McpToolInfo>, str> needs { std.sys.Clock } {
+    let _ = write_rpc_line(mut client, request_line)?
+    let skipped: u64 = 0u64
+    loop {
+        let (ls, le, next_pos) = read_line_bounds_within(mut client, deadline_ns)?
+        let parsed = parse_tools_list_frame_bytes(client.read_buf.view_of()[ls..le], expected_id)
+        advance_read_pos(mut client, next_pos)
+        match parsed? {
+            .SkipNotification => {
+                skipped += 1u64
+                if skipped > MAX_NOTIFICATIONS_PER_RPC {
+                    return .Err("MCP server exceeded notification limit before replying")
+                }
+            }
+            .Tools(ts) => return .Ok(move ts)
+        }
+    }
+}
+
+priv fn exchange_call_tool(
+    mut client: McpStdioClient,
+    request_line: str,
+    expected_id: u64,
+    deadline_ns: u64,
+) -> Result<McpCallResult, str> needs { std.sys.Clock } {
+    let _ = write_rpc_line(mut client, request_line)?
+    let skipped: u64 = 0u64
+    loop {
+        let (ls, le, next_pos) = read_line_bounds_within(mut client, deadline_ns)?
+        let parsed = parse_call_tool_frame_bytes(client.read_buf.view_of()[ls..le], expected_id)
+        advance_read_pos(mut client, next_pos)
+        match parsed? {
+            .SkipNotification => {
+                skipped += 1u64
+                if skipped > MAX_NOTIFICATIONS_PER_RPC {
+                    return .Err("MCP server exceeded notification limit before replying")
+                }
+            }
+            .CallResult(res) => return .Ok(move res)
+        }
+    }
+}
+
+priv const U64_MAX: u64 = 18_446_744_073_709_551_615u64
+
+priv fn deadline_from_now(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let add = timeout_ms * 1_000_000u64
+    if add > U64_MAX - now { U64_MAX } else { now + add }
+}
+
+priv fn alloc_request_id(mut client: McpStdioClient) -> u64 {
+    let id = client.next_id
+    client.next_id = id + 1u64
+    id
+}
+
+/// Opens a sandboxed stdio MCP server subprocess using default `McpClientInfo`,
+/// performs the JSON-RPC 2.0 `initialize` + `notifications/initialized` handshake,
+/// and returns a live `McpStdioClient`.
+pub fn McpStdioClient.open(
+    program: str,
+    args: [str],
+    policy: bloodkit.proc.ProcPolicy,
+) -> Result<McpStdioClient, str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    McpStdioClient.open_with_info(program, args, policy, McpClientInfo {})
+}
+
+/// Opens a sandboxed stdio MCP server subprocess with custom `McpClientInfo`,
+/// validates `program`/`args` against `policy` (fail-closed), scrubs the child
+/// environment (honoring `policy.inherit_env`), and completes the MCP handshake.
+/// Any failure aborts and reaps the child process so zero zombies leak.
+pub fn McpStdioClient.open_with_info(
+    program: str,
+    args: [str],
+    policy: bloodkit.proc.ProcPolicy,
+    info: McpClientInfo,
+) -> Result<McpStdioClient, str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let _ = validate_client_info(info)?
+    let _ = bloodkit.proc.validate_command(policy, program, args)?
+    let vars = std.sys.Env.vars()
+    let env_entries = bloodkit.proc.merge_env_pairs(
+        vars.view_of(),
+        policy.inherit_env.view_of(),
+        [],
+    )?
+    let timeout_ms = clamp_timeout_ms(policy.timeout_ms)
+    let max_output_bytes = clamp_max_output_bytes(policy.max_output_bytes)
+
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    if !policy.cwd.is_empty() { cmd.cwd = policy.cwd.clone() }
+    cmd.env = .Some(move env_entries)
+    cmd.timeout_ns = 0u64
+
+    let spawned = try std.sys.spawn_io(cmd, mcp_spawn_options())
+    let .Ok(child) = move spawned else {
+        return .Err("failed to spawn MCP server: ${program}")
+    }
+    let client = McpStdioClient {
+        child: move child,
+        next_id: 2u64,
+        timeout_ms,
+        max_output_bytes,
+        server_protocol_version: "",
+        read_buf: std.bytes.Bytes.with_capacity(4096u64),
+        read_pos: 0u64,
+        closed: false,
+    }
+    let deadline_ns = deadline_from_now(timeout_ms)
+    let init_req = encode_init_request(1u64, info)
+    let proto_ver = match exchange_init(mut client, init_req, 1u64, deadline_ns) {
+        .Ok(pv) => pv
+        .Err(err) => {
+            McpStdioClient.close(move client)
+            return .Err(err)
+        }
+    }
+    if write_rpc_line(mut client, encode_initialized_notification()) is .Err(err) {
+        McpStdioClient.close(move client)
+        return .Err(err)
+    }
+    client.server_protocol_version = move proto_ver
+    .Ok(move client)
+}
+
+/// Returns the negotiated MCP protocol version reported by the server during `initialize`.
+pub fn McpStdioClient.protocol_version(client: McpStdioClient) -> str {
+    client.server_protocol_version.clone()
+}
+
+/// Calls `tools/list` on the connected MCP server and returns validated tool descriptors.
+pub fn McpStdioClient.list_tools(
+    mut client: McpStdioClient,
+) -> Result<Vec<McpToolInfo>, str> needs { std.sys.Clock } {
+    if client.closed {
+        return .Err("MCP client is closed")
+    }
+    let id = alloc_request_id(mut client)
+    let deadline_ns = deadline_from_now(client.timeout_ms)
+    let req = encode_tools_list_request(id)
+    exchange_tools_list(mut client, req, id, deadline_ns)
+}
+
+/// Calls `tools/call` on the connected MCP server after validating `name` and verifying
+/// that `args_json` is a valid JSON object. Enforces timeout and `max_output_bytes`.
+pub fn McpStdioClient.call_tool(
+    mut client: McpStdioClient,
+    name: str,
+    args_json: str,
+) -> Result<McpCallResult, str> needs { std.sys.Clock } {
+    if client.closed {
+        return .Err("MCP client is closed")
+    }
+    let _ = validate_tool_name(name)?
+    let norm_args = validate_and_normalize_args_json(args_json, client.max_output_bytes)?
+    let id = alloc_request_id(mut client)
+    let deadline_ns = deadline_from_now(client.timeout_ms)
+    let req = encode_tools_call_request(id, name, norm_args)
+    exchange_call_tool(mut client, req, id, deadline_ns)
+}
+
+/// Closes stdin, gives the server a brief graceful EOF window, and terminates/reaps
+/// the child process group so zero orphan or zombie processes remain.
+pub fn McpStdioClient.close(move client: McpStdioClient) needs { std.sys.Process } {
+    let McpStdioClient { child, .. } = move client
+    std.sys.IoChild.close_stdin(mut child)
+    let _ = try std.sys.IoChild.wait_within(mut child, 20_000_000u64)
+    std.sys.IoChild.abort(move child)
+}

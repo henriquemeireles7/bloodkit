@@ -1,0 +1,261 @@
+namespace bloodkit.mcp_client
+
+// ---------------------------------------------------------------------------
+// Public Types, Constants & High-Speed JSON-RPC 2.0 Framing / Response Parsing
+// ---------------------------------------------------------------------------
+
+pub const DEFAULT_MCP_TIMEOUT_MS: u64 = 10_000u64
+pub const MAX_MCP_TIMEOUT_MS: u64 = 300_000u64
+pub const DEFAULT_MCP_OUTPUT_BYTES: u64 = 262_144u64
+pub const MAX_MCP_OUTPUT_BYTES: u64 = 16_777_216u64
+pub const MAX_MCP_REQUEST_BYTES: u64 = 1_048_576u64
+pub const MAX_MCP_TOOLS: u64 = 512u64
+pub const MAX_NOTIFICATIONS_PER_RPC: u64 = 256u64
+priv const MAX_CLIENT_INFO_BYTES: u64 = 256u64
+priv const MAX_TOOL_NAME_BYTES: u64 = 128u64
+
+@derive(Eq, Show)
+pub struct McpToolInfo {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+}
+
+@derive(Eq, Show)
+pub struct McpCallResult {
+    pub text: str
+    pub is_error: bool
+    pub raw_result_json: str
+}
+
+@derive(Eq, Show)
+pub struct McpClientInfo {
+    pub name: str = "bloodkit-mcp-client"
+    pub version: str = "0.1.0"
+}
+
+pub fn package_name() -> str {
+    "bloodkit.mcp_client"
+}
+
+@inline
+priv fn clamp_timeout_ms(timeout_ms: u64) -> u64 {
+    let raw = if timeout_ms == 0u64 { DEFAULT_MCP_TIMEOUT_MS } else { timeout_ms }
+    if raw > MAX_MCP_TIMEOUT_MS { MAX_MCP_TIMEOUT_MS } else { raw }
+}
+
+@inline
+priv fn clamp_max_output_bytes(max_bytes: u64) -> u64 {
+    let raw = if max_bytes == 0u64 { DEFAULT_MCP_OUTPUT_BYTES } else { max_bytes }
+    if raw > MAX_MCP_OUTPUT_BYTES { MAX_MCP_OUTPUT_BYTES } else { raw }
+}
+
+priv fn has_ctl_or_del(s: str) -> bool {
+    let bytes: [u8] = s
+    for byte in bytes {
+        if byte == 127u8 || byte < 32u8 { return true }
+    }
+    false
+}
+
+priv fn is_plain_json_str(s: str) -> bool {
+    let bytes: [u8] = s
+    for byte in bytes {
+        let needs_escape = byte == '"' || byte == '\\' || byte < 32u8 || byte == 127u8
+        if needs_escape { return false }
+    }
+    true
+}
+
+priv fn trim_ws_bounds(bytes: [u8]) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi = bytes.len
+    while lo < hi && bytes[lo] <= 32u8 {
+        lo = lo + 1u64
+    }
+    while hi > lo && bytes[hi - 1u64] <= 32u8 {
+        hi = hi - 1u64
+    }
+    (lo, hi)
+}
+
+priv fn validate_client_info(info: McpClientInfo) -> Result<bool, str> {
+    if info.name.trim().is_empty() || info.name.len() > MAX_CLIENT_INFO_BYTES || has_ctl_or_del(info.name) {
+        return .Err("invalid MCP client info name")
+    }
+    if info.version.trim().is_empty() || info.version.len() > MAX_CLIENT_INFO_BYTES || has_ctl_or_del(info.version) {
+        return .Err("invalid MCP client info version")
+    }
+    .Ok(true)
+}
+
+priv fn validate_tool_name_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    let len = e - s
+    if len == 0u64 || len > MAX_TOOL_NAME_BYTES { return false }
+    if bs[s] <= 32u8 || bs[e - 1u64] <= 32u8 { return false }
+    let i = s
+    while i < e {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn validate_tool_name(name: str) -> Result<bool, str> {
+    let bs: [u8] = name
+    if !validate_tool_name_bytes(bs, 0u64, bs.len) {
+        return .Err("invalid MCP tool name")
+    }
+    .Ok(true)
+}
+
+priv fn has_newline_bytes(bs: [u8]) -> bool {
+    std.bytes.find_byte(bs, 0u64, bs.len, '\n') < bs.len
+        || std.bytes.find_byte(bs, 0u64, bs.len, '\r') < bs.len
+}
+
+priv fn validate_and_normalize_args_json(args_json: str, max_bytes: u64) -> Result<str, str> {
+    let limit = if max_bytes < MAX_MCP_REQUEST_BYTES { max_bytes } else { MAX_MCP_REQUEST_BYTES }
+    let full_bs: [u8] = args_json
+    let (s, e) = trim_ws_bounds(full_bs)
+    let trimmed_len = e - s
+    if trimmed_len == 0u64 || trimmed_len > limit {
+        return .Err("MCP tool arguments must be a non-empty JSON object within size limit")
+    }
+    let bs = full_bs[s..e]
+    let cur = std.json.Cursor.new(bs)
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("MCP tool arguments are not valid JSON")
+    }
+    if !(kind is .Object) {
+        return .Err("MCP tool arguments must be a JSON object")
+    }
+    let raw = try {
+        cur.raw()?
+    } catch {
+        std.json.Bad { .. } => return .Err("MCP tool arguments are malformed JSON")
+    }
+    if raw.len != bs.len {
+        return .Err("MCP tool arguments contain trailing data")
+    }
+    if !has_newline_bytes(bs) {
+        return .Ok(args_json[s..e].clone())
+    }
+    let .Ok(val) = (try std.json.decode_value_bytes(bs, 64u64)) else {
+        return .Err("MCP tool arguments failed JSON normalization")
+    }
+    let compact = val.encode()
+    if compact.len() > limit {
+        return .Err("MCP tool arguments exceed size limit")
+    }
+    .Ok(move compact)
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 Request Encoding (Zero-Alloc u64 + Single-Buffer Fast Path)
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn push_u64_ascii(mut out: std.bytes.Bytes, value: u64) {
+    if value < 10u64 {
+        out.push_byte('0' + value.to_u8())
+        return
+    }
+    let div: u64 = 10u64
+    while value / div >= 10u64 {
+        div = div * 10u64
+    }
+    let rem = value
+    while div > 0u64 {
+        let d = (rem / div).to_u8()
+        out.push_byte('0' + d)
+        rem = rem % div
+        div = div / 10u64
+    }
+}
+
+priv fn encode_init_request(id: u64, info: McpClientInfo) -> str {
+    if is_plain_json_str(info.name) && is_plain_json_str(info.version) {
+        let out = std.bytes.Bytes.with_capacity(info.name.len() + info.version.len() + 160u64)
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        push_u64_ascii(mut out, id)
+        out.push_str(",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"")
+        out.push_str(bloodkit.mcp.MCP_PROTOCOL_VERSION)
+        out.push_str("\",\"capabilities\":{},\"clientInfo\":{\"name\":\"")
+        out.push_str(info.name)
+        out.push_str("\",\"version\":\"")
+        out.push_str(info.version)
+        out.push_str("\"}}}\n")
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    let w = std.json.Writer.with_capacity(224u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "initialize")
+    w.key("params")
+    w.begin_object()
+    w.field_str("protocolVersion", bloodkit.mcp.MCP_PROTOCOL_VERSION)
+    w.key("capabilities")
+    w.begin_object()
+    w.end_object()
+    w.key("clientInfo")
+    w.begin_object()
+    w.field_str("name", info.name)
+    w.field_str("version", info.version)
+    w.end_object()
+    w.end_object()
+    w.end_object()
+    let line = w.finish()
+    "${line}\n"
+}
+
+priv fn encode_initialized_notification() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n"
+}
+
+priv fn encode_tools_list_request(id: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(72u64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    push_u64_ascii(mut out, id)
+    out.push_str(",\"method\":\"tools/list\",\"params\":{}}\n")
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn encode_tools_call_request(id: u64, tool_name: str, normalized_args_json: str) -> str {
+    if is_plain_json_str(tool_name) {
+        let out = std.bytes.Bytes.with_capacity(tool_name.len() + normalized_args_json.len() + 96u64)
+        out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+        push_u64_ascii(mut out, id)
+        out.push_str(",\"method\":\"tools/call\",\"params\":{\"name\":\"")
+        out.push_str(tool_name)
+        out.push_str("\",\"arguments\":")
+        out.push_str(normalized_args_json)
+        out.push_str("}}\n")
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    let w = std.json.Writer.with_capacity(tool_name.len() + normalized_args_json.len() + 96u64)
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.field_u64("id", id)
+    w.field_str("method", "tools/call")
+    w.key("params")
+    w.begin_object()
+    w.field_str("name", tool_name)
+    try {
+        w.field_raw("arguments", normalized_args_json)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.key("arguments")
+            w.begin_object()
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.end_object()
+    let line = w.finish()
+    "${line}\n"
+}

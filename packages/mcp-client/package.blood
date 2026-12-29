@@ -1,0 +1,10 @@
+Package {
+    name: "bloodkit.mcp_client"
+    version: "0.1.0"
+    caps: [.Stdio, .Fs, .Env, .Process, .Clock]
+    test_caps: [.Stdio, .Fs, .Env, .Process, .Clock]
+    deps: [
+        Dep { name: "bloodkit.mcp", source: .Workspace, caps: [.Stdio] }
+        Dep { name: "bloodkit.proc", source: .Workspace, caps: [.Fs, .Env, .Process, .Clock] }
+    ]
+}

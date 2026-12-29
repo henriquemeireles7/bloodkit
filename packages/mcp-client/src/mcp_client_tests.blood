@@ -1,0 +1,526 @@
+namespace bloodkit.mcp_client
+
+// ---------------------------------------------------------------------------
+// Unit, Live Subprocess Integration & Benchmark Tests for bloodkit.mcp_client
+// ---------------------------------------------------------------------------
+
+priv fn mock_mcp_server_script() -> str {
+    let b = std.text.Builder.with_capacity(4096u64)
+    b.push_str("#!/bin/sh\n")
+    b.push_str("mode=\"$${1:-normal}\"\n")
+    b.push_str("while IFS= read -r line; do\n")
+    b.push_str("  case \"$$line\" in\n")
+    b.push_str("    *'\"method\":\"notifications/'*) continue ;;\n")
+    b.push_str("    *'\"method\":\"initialize\"'*)\n")
+    b.push_str("      tmp=\"$${line#*\\\"id\\\":}\"\n")
+    b.push_str("      id=\"$${tmp%%,*}\"\n")
+    b.push_str("      if [ \"$$mode\" = \"bad_proto\" ]; then\n")
+    b.push_str("        printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"1999-01-01\",\"capabilities\":{}}}\\n' \"$$id\"\n")
+    b.push_str("      elif [ \"$$mode\" = \"bad_json\" ]; then\n")
+    b.push_str("        printf '{not valid json\\n'\n")
+    b.push_str("      elif [ \"$$mode\" = \"wrong_id\" ]; then\n")
+    b.push_str("        printf '{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{}}}\\n'\n")
+    b.push_str("      elif [ \"$$mode\" = \"slow_init\" ]; then\n")
+    b.push_str("        sleep 2\n")
+    b.push_str("      elif [ \"$$mode\" = \"disconnect\" ]; then\n")
+    b.push_str("        exit 0\n")
+    b.push_str("      elif [ \"$$mode\" = \"multi_notify\" ]; then\n")
+    b.push_str("        printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"step\":1}}\\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"msg\":\"boot\"}}\\n{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"2\"}}}\\n' \"$$id\"\n")
+    b.push_str("      else\n")
+    b.push_str("        printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mock\",\"version\":\"1.0.0\"}}}\\n' \"$$id\"\n")
+    b.push_str("      fi\n")
+    b.push_str("      ;;\n")
+    b.push_str("    *'\"method\":\"tools/list\"'*)\n")
+    b.push_str("      tmp=\"$${line#*\\\"id\\\":}\"\n")
+    b.push_str("      id=\"$${tmp%%,*}\"\n")
+    b.push_str("      if [ \"$$mode\" = \"dup_tools\" ]; then\n")
+    b.push_str("        printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"dup\",\"description\":\"a\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"dup\",\"description\":\"b\",\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$$id\"\n")
+    b.push_str("      else\n")
+    b.push_str("        printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo input\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"msg\":{\"type\":\"string\"}}}},{\"name\":\"fail_tool\",\"description\":\"Returns tool error\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"rpc_err\",\"description\":\"Returns JSON-RPC error\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"multi_text\",\"description\":\"Multiple blocks\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"big\",\"description\":\"Oversized\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"slow\",\"description\":\"Slow\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"chunked\",\"description\":\"Chunked\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"notify_burst\",\"description\":\"Notify burst\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"spam_notify\",\"description\":\"Spam notify\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"check_env\",\"description\":\"Check env\",\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$$id\"\n")
+    b.push_str("      fi\n")
+    b.push_str("      ;;\n")
+    b.push_str("    *'\"method\":\"tools/call\"'*)\n")
+    b.push_str("      tmp=\"$${line#*\\\"id\\\":}\"\n")
+    b.push_str("      id=\"$${tmp%%,*}\"\n")
+    b.push_str("      case \"$$line\" in\n")
+    b.push_str("        *'\"name\":\"echo\"'*)\n")
+    b.push_str("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"echo-ok-id-%s\"}],\"isError\":false}}\\n' \"$$id\" \"$$id\"\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"fail_tool\"'*)\n")
+    b.push_str("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"tool failed cleanly\"}],\"isError\":true}}\\n' \"$$id\"\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"rpc_err\"'*)\n")
+    b.push_str("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"bad tool params\"}}\\n' \"$$id\"\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"multi_text\"'*)\n")
+    b.push_str("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"alpha\"},{\"type\":\"image\",\"data\":\"AAAA\"},{\"type\":\"text\",\"text\":\"beta\"}],\"isError\":false}}\\n' \"$$id\"\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"big\"'*)\n")
+    b.push_str("          pad='0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n")
+    b.push_str("          big=\"$${pad}$${pad}$${pad}$${pad}$${pad}$${pad}$${pad}$${pad}\"\n")
+    b.push_str("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s%s%s%s\"}],\"isError\":false}}\\n' \"$$id\" \"$$big\" \"$$big\" \"$$big\" \"$$big\"\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"slow\"'*)\n")
+    b.push_str("          sleep 2\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"chunked\"'*)\n")
+    b.push_str("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,' \"$$id\"\n")
+    b.push_str("          sleep 0.02\n")
+    b.push_str("          printf '\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"chunked-ok\"}],\"isError\":false}}\\n'\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"notify_burst\"'*)\n")
+    b.push_str("          printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"pct\":25}}\\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"pct\":75}}\\n{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"after-notify\"}],\"isError\":false}}\\n' \"$$id\"\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"spam_notify\"'*)\n")
+    b.push_str("          i=0\n")
+    b.push_str("          while [ \"$$i\" -lt 270 ]; do\n")
+    b.push_str("            printf '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"i\":%s}}\\n' \"$$i\"\n")
+    b.push_str("            i=$$((i + 1))\n")
+    b.push_str("          done\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *'\"name\":\"check_env\"'*)\n")
+    b.push_str("          if [ -n \"$${GITHUB_TOKEN:-}\" ] || [ -n \"$${STRIPE_SECRET_KEY:-}\" ] || [ -n \"$${AWS_SECRET_ACCESS_KEY:-}\" ]; then\n")
+    b.push_str("            printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"LEAKED\"}],\"isError\":true}}\\n' \"$$id\"\n")
+    b.push_str("          else\n")
+    b.push_str("            printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"CLEAN\"}],\"isError\":false}}\\n' \"$$id\"\n")
+    b.push_str("          fi\n")
+    b.push_str("          ;;\n")
+    b.push_str("        *)\n")
+    b.push_str("          printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32601,\"message\":\"unknown tool\"}}\\n' \"$$id\"\n")
+    b.push_str("          ;;\n")
+    b.push_str("      esac\n")
+    b.push_str("      ;;\n")
+    b.push_str("  esac\n")
+    b.push_str("done\n")
+    b.finish()
+}
+
+priv fn assert_open_err(move res: Result<McpStdioClient, str>) needs { std.sys.Process } {
+    match move res {
+        .Ok(c) => {
+            McpStdioClient.close(move c)
+            assert false
+        }
+        .Err(_) => {}
+    }
+}
+
+priv fn write_mock_server(tag: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let ts = std.sys.Clock.now()
+    let path = "/tmp/bk-mcp-mock-${tag}-${ts}"
+    let content = mock_mcp_server_script()
+    let bytes: Vec<u8> = []
+    let raw: [u8] = content
+    for b in raw { bytes.push(b) }
+    let wr = try std.sys.Fs.write(path, bytes)
+    assert wr is .Ok(_)
+    let chmod_pol = bloodkit.proc.ProcPolicy { allowed_bins: ["chmod"] }
+    let r = bloodkit.proc.run_sandboxed(chmod_pol, "chmod", ["0700", path.clone()])
+    assert r.ok
+    path
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn median5(mut xs: Vec<u64>) -> u64 {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        let j = i + 1u64
+        while j < xs.len() {
+            if xs[j] < xs[i] {
+                let tmp = xs[i]
+                xs[i] = xs[j]
+                xs[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    xs[xs.len() / 2u64]
+}
+
+test "cl-92d4: package_name, request encoding, tool name & JSON object args validation" {
+    assert package_name() == "bloodkit.mcp_client"
+
+    // Request encoding produces single-line valid JSON-RPC 2.0 frames
+    let init = encode_init_request(1u64, McpClientInfo { name: "app\"1", version: "1.2.3" })
+    assert init.ends_with("\n")
+    assert init.contains("\"jsonrpc\":\"2.0\"")
+    assert init.contains("\"id\":1")
+    assert init.contains("\"method\":\"initialize\"")
+    assert init.contains("\"protocolVersion\":\"2024-11-05\"")
+    assert init.contains("\"name\":\"app\\\"1\"")
+
+    let list_req = encode_tools_list_request(2u64)
+    assert list_req == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n"
+
+    // Valid JSON objects pass; pretty-printed multiline JSON objects are compacted to single-line
+    let .Ok(a1) = validate_and_normalize_args_json("{\"x\":1,\"y\":\"ok\"}", 4096u64) else { assert false; return }
+    assert a1 == "{\"x\":1,\"y\":\"ok\"}"
+    let .Ok(a2) = validate_and_normalize_args_json("{\n  \"k\": [1, 2],\n  \"s\": \"hi\"\n}", 4096u64) else { assert false; return }
+    assert !a2.contains("\n") && !a2.contains("\r") && a2.contains("\"k\"")
+
+    // Non-objects, empty, malformed, trailing data, and oversized args rejected
+    assert validate_and_normalize_args_json("", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("   ", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("[1,2,3]", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("\"str\"", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("123", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("null", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("{bad}", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("{} trailing", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("{\"a\":\"\x00\"}", 4096u64) is .Err(_)
+    assert validate_and_normalize_args_json("{\"a\":\"0123456789\"}", 8u64) is .Err(_)
+
+    // Tool name validation rejects empty, whitespace-padded, control chars, and oversized
+    assert validate_tool_name("search.query_v2") is .Ok(_)
+    assert validate_tool_name("") is .Err(_)
+    assert validate_tool_name(" lead") is .Err(_)
+    assert validate_tool_name("trail ") is .Err(_)
+    assert validate_tool_name("bad\nname") is .Err(_)
+    assert validate_tool_name("bad\x00name") is .Err(_)
+}
+
+test "cl-92d4: buffered line extraction handles partial frames, multi-line bursts, CRLF, and output cap" {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let pos: u64 = 0u64
+
+    // Partial frame returns .Ok(.None)
+    buf.push_str("{\"jsonrpc\":\"2.0\",")
+    assert find_buffered_line_bounds(buf, pos, 0u64, 512u64) is .Ok(.None)
+
+    // Completing frame + second frame arriving in the same read (zero-copy bounds)
+    let prev = buf.len()
+    buf.push_str("\"id\":1}\r\n{\"jsonrpc\":\"2.0\",\"id\":2}\n")
+    let .Ok(.Some((s1, e1, n1))) = find_buffered_line_bounds(buf, pos, prev, 512u64) else { assert false; return }
+    assert std.text.from_utf8_lossy(buf.view_of()[s1..e1]) == "{\"jsonrpc\":\"2.0\",\"id\":1}"
+    pos = n1
+    let .Ok(.Some((s2, e2, n2))) = find_buffered_line_bounds(buf, pos, pos, 512u64) else { assert false; return }
+    assert std.text.from_utf8_lossy(buf.view_of()[s2..e2]) == "{\"jsonrpc\":\"2.0\",\"id\":2}"
+    assert n2 == buf.len()
+    buf.clear()
+    pos = 0u64
+
+    // Oversized line rejected fail-closed
+    buf.push_str("0123456789abcdef\n")
+    assert find_buffered_line_bounds(buf, pos, 0u64, 8u64) is .Err(_)
+}
+
+test "cl-92d4: response parser rejects bad jsonrpc, duplicate keys, trailing data, mismatched id, and malformed JSON" {
+    // Valid notification skipped
+    let notif_bs: [u8] = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}"
+    assert parse_rpc_envelope_bytes(notif_bs, 2u64) is .Ok(.SkipNotification)
+
+    // Invalid frames rejected
+    for bad in [
+        "{not json",
+        "[1,2]",
+        "{\"id\":2,\"result\":{}}",
+        "{\"jsonrpc\":\"1.0\",\"id\":2,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"id\":2,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"2\",\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":-2,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[]}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}trailing",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32601,\"message\":\"nope\"}}",
+    ] {
+        let bs: [u8] = bad
+        assert parse_rpc_envelope_bytes(bs, 2u64) is .Err(_)
+    }
+
+    // Fast-path parity red-team checks: invalid nested inputSchema, sibling error field, and escaped strings
+    let bad_schema: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"a\",\"description\":\"b\",\"inputSchema\":{not valid json}}]}}"
+    assert parse_tools_list_frame_bytes(bad_schema, 2u64) is .Err(_)
+
+    let smuggled_err_list: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]},\"error\":{\"x\":[]}}"
+    assert parse_tools_list_frame_bytes(smuggled_err_list, 2u64) is .Err(_)
+
+    let smuggled_err_call: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"isError\":false},\"error\":{\"code\":-1,\"message\":\"boom\"}}"
+    assert parse_call_tool_frame_bytes(smuggled_err_call, 2u64) is .Err(_)
+
+    // Escaped strings & bloodkit.mcp annotations parse identically through fallback & fast path
+    let esc_call: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\\n\\\"mcp\\\"\"}],\"isError\":false}}"
+    let .Ok(.CallResult(ec)) = parse_call_tool_frame_bytes(esc_call, 5u64) else { assert false; return }
+    assert !ec.is_error && ec.text == "hi\n\"mcp\""
+
+    let ann_list: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":6,\"result\":{\"tools\":[{\"name\":\"refund\",\"description\":\"Refund\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}},\"annotations\":{\"money_gated\":true,\"auto_heal_allowed\":false}}]}}"
+    let .Ok(.Tools(at)) = parse_tools_list_frame_bytes(ann_list, 6u64) else { assert false; return }
+    assert at.len() == 1u64 && at[0u64].name == "refund" && at[0u64].input_schema_json.contains("\"properties\"")
+}
+
+test "cl-92d4: live stdio MCP lifecycle, multi-call reuse, notifications, chunked reads, errors, caps, timeout, and env scrub" {
+    provide { std.sys.Host } {
+        let script = write_mock_server("live")
+        defer remove_file_quiet(script)
+
+        // Fail-closed policy enforcement: empty allowlist & blocked shell rejected before spawn
+        let empty_pol = bloodkit.proc.ProcPolicy {}
+        assert_open_err(move McpStdioClient.open(script, [], empty_pol))
+        let shell_pol = bloodkit.proc.ProcPolicy { allowed_bins: ["/bin/sh"] }
+        assert_open_err(move McpStdioClient.open("/bin/sh", ["-c", "echo pwn"], shell_pol))
+
+        let pol = bloodkit.proc.ProcPolicy {
+            allowed_bins: [script.clone()],
+            timeout_ms: 2_000u64,
+            max_output_bytes: 2_048u64,
+        }
+        let .Ok(client) = move McpStdioClient.open_with_info(
+            script,
+            ["normal"],
+            pol,
+            McpClientInfo { name: "bloodkit-test", version: "0.2.0" },
+        ) else {
+            assert false
+            return
+        }
+        assert client.protocol_version() == "2024-11-05"
+
+        // list_tools returns all tools with schema JSON
+        let .Ok(tools) = client.list_tools() else {
+            McpStdioClient.close(move client)
+            assert false
+            return
+        }
+        assert tools.len() == 10u64
+        assert tools[0u64].name == "echo"
+        assert tools[0u64].description == "Echo input"
+        assert tools[0u64].input_schema_json.contains("\"properties\"")
+
+        // Multi-call session reuse (incrementing JSON-RPC IDs 3, 4, ...)
+        let .Ok(r1) = client.call_tool("echo", "{\"msg\":\"hello\"}") else {
+            McpStdioClient.close(move client)
+            assert false
+            return
+        }
+        assert !r1.is_error && r1.text == "echo-ok-id-3" && r1.raw_result_json.contains("echo-ok-id-3")
+
+        // Pretty-printed multiline args JSON is compacted transparently
+        let .Ok(r2) = client.call_tool("echo", "{\n  \"msg\": \"multiline\"\n}") else {
+            McpStdioClient.close(move client)
+            assert false
+            return
+        }
+        assert !r2.is_error && r2.text == "echo-ok-id-4"
+
+        // Multi-block content joins text blocks and preserves raw_result_json
+        let .Ok(rm) = client.call_tool("multi_text", "{}") else {
+            McpStdioClient.close(move client)
+            assert false
+            return
+        }
+        assert !rm.is_error && rm.text == "alpha\nbeta" && rm.raw_result_json.contains("\"image\"")
+
+        // Tool-level isError: true returned as Ok with is_error = true
+        let .Ok(re) = client.call_tool("fail_tool", "{}") else {
+            McpStdioClient.close(move client)
+            assert false
+            return
+        }
+        assert re.is_error && re.text == "tool failed cleanly"
+
+        // JSON-RPC error returned as Err with code & message
+        let rpc_e = client.call_tool("rpc_err", "{}")
+        assert rpc_e is .Err(msg) && msg.contains("-32602") && msg.contains("bad tool params")
+
+        // Client-side validation rejects non-object args & bad tool name without touching server
+        assert client.call_tool("echo", "[1,2]") is .Err(_)
+        assert client.call_tool("", "{}") is .Err(_)
+
+        // Server-initiated notification burst arriving in same read is skipped cleanly
+        let .Ok(rn) = client.call_tool("notify_burst", "{}") else {
+            McpStdioClient.close(move client)
+            assert false
+            return
+        }
+        assert !rn.is_error && rn.text == "after-notify"
+
+        // Partial chunked response across multiple reads reassembled cleanly
+        let .Ok(rc) = client.call_tool("chunked", "{}") else {
+            McpStdioClient.close(move client)
+            assert false
+            return
+        }
+        assert !rc.is_error && rc.text == "chunked-ok"
+
+        // Env scrubbing verified live in child process
+        let .Ok(renv) = client.call_tool("check_env", "{}") else {
+            McpStdioClient.close(move client)
+            assert false
+            return
+        }
+        assert !renv.is_error && renv.text == "CLEAN"
+
+        // Output cap exceeded fails closed
+        let big_res = client.call_tool("big", "{}")
+        assert big_res is .Err(msg) && msg.contains("max_output_bytes")
+
+        McpStdioClient.close(move client)
+    }
+}
+
+test "cl-92d4: live handshake edge cases (multi-notify init, bad protocol, bad json, wrong id, disconnect, dup tools, spam, timeout)" {
+    provide { std.sys.Host } {
+        let script = write_mock_server("edge")
+        defer remove_file_quiet(script)
+
+        let pol = bloodkit.proc.ProcPolicy {
+            allowed_bins: [script.clone()],
+            timeout_ms: 250u64,
+            max_output_bytes: 8_192u64,
+        }
+
+        // Notifications before initialize response + 2025-06-18 protocol version
+        let .Ok(c_notify) = move McpStdioClient.open(script, ["multi_notify"], pol) else {
+            assert false
+            return
+        }
+        assert c_notify.protocol_version() == "2025-06-18"
+        McpStdioClient.close(move c_notify)
+
+        // Bad protocol version, bad JSON, wrong ID, immediate disconnect, and init timeout all fail cleanly & reap child
+        assert_open_err(move McpStdioClient.open(script, ["bad_proto"], pol))
+        assert_open_err(move McpStdioClient.open(script, ["bad_json"], pol))
+        assert_open_err(move McpStdioClient.open(script, ["wrong_id"], pol))
+        assert_open_err(move McpStdioClient.open(script, ["disconnect"], pol))
+
+        let t0 = std.sys.Clock.now()
+        assert_open_err(move McpStdioClient.open(script, ["slow_init"], pol))
+        let init_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert init_ms < 1_500u64
+
+        // Duplicate tool names rejected
+        let .Ok(c_dup) = move McpStdioClient.open(script, ["dup_tools"], pol) else {
+            assert false
+            return
+        }
+        assert c_dup.list_tools() is .Err(_)
+        McpStdioClient.close(move c_dup)
+
+        // Call timeout enforced
+        let .Ok(c_slow) = move McpStdioClient.open(script, ["normal"], pol) else {
+            assert false
+            return
+        }
+        let t1 = std.sys.Clock.now()
+        let slow_r = c_slow.call_tool("slow", "{}")
+        let call_ms = (std.sys.Clock.now() - t1) / 1_000_000u64
+        assert slow_r is .Err(msg) && msg.contains("timed out")
+        assert call_ms < 1_500u64
+        McpStdioClient.close(move c_slow)
+
+        // Notification spam past MAX_NOTIFICATIONS_PER_RPC rejected
+        let .Ok(c_spam) = move McpStdioClient.open(script, ["normal"], pol) else {
+            assert false
+            return
+        }
+        let spam_r = c_spam.call_tool("spam_notify", "{}")
+        assert spam_r is .Err(msg) && msg.contains("notification limit")
+        McpStdioClient.close(move c_spam)
+    }
+}
+
+test "bench: mcp_client framing, response parsing, and live stdio round-trip" {
+    provide { std.sys.Host } {
+        let lb = std.text.Builder.with_capacity(1024u64)
+        lb.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[")
+        lb.push_str("{\"name\":\"t0\",\"description\":\"Tool zero\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}},")
+        lb.push_str("{\"name\":\"t1\",\"description\":\"Tool one\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}}}},")
+        lb.push_str("{\"name\":\"t2\",\"description\":\"Tool two\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}},")
+        lb.push_str("{\"name\":\"t3\",\"description\":\"Tool three\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}},")
+        lb.push_str("{\"name\":\"t4\",\"description\":\"Tool four\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},")
+        lb.push_str("{\"name\":\"t5\",\"description\":\"Tool five\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}}")
+        lb.push_str("]}}")
+        let list_frame = lb.finish()
+        let call_frame = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"result payload from mcp tool execution\"}],\"isError\":false}}"
+        let args_str = "{\"query\":\"bloodkit\",\"limit\":25,\"exact\":true}"
+
+        let iters: u64 = 2_000u64
+        let list_samples: Vec<u64> = []
+        let call_samples: Vec<u64> = []
+        let enc_samples: Vec<u64> = []
+        let acc: u64 = 0u64
+
+        let list_bs: [u8] = list_frame
+        let call_bs: [u8] = call_frame
+
+        // Warmup
+        let w: u64 = 0u64
+        while w < 200u64 {
+            if parse_tools_list_frame_bytes(list_bs, 2u64) is .Ok(.Tools(ts)) { acc += ts.len() }
+            if parse_call_tool_frame_bytes(call_bs, 3u64) is .Ok(.CallResult(r)) { acc += r.text.len() }
+            w += 1u64
+        }
+
+        let s: u64 = 0u64
+        while s < 5u64 {
+            let t0 = std.sys.Clock.now()
+            let i: u64 = 0u64
+            while i < iters {
+                if parse_tools_list_frame_bytes(list_bs, 2u64) is .Ok(.Tools(ts)) { acc += ts.len() }
+                i += 1u64
+            }
+            list_samples.push((std.sys.Clock.now() - t0) / iters)
+
+            let t1 = std.sys.Clock.now()
+            let j: u64 = 0u64
+            while j < iters {
+                if parse_call_tool_frame_bytes(call_bs, 3u64) is .Ok(.CallResult(r)) { acc += r.text.len() }
+                j += 1u64
+            }
+            call_samples.push((std.sys.Clock.now() - t1) / iters)
+
+            let t2 = std.sys.Clock.now()
+            let k: u64 = 0u64
+            while k < iters {
+                if validate_and_normalize_args_json(args_str, 65_536u64) is .Ok(na) {
+                    let line = encode_tools_call_request(3u64, "search_docs", na)
+                    acc += line.len()
+                }
+                k += 1u64
+            }
+            enc_samples.push((std.sys.Clock.now() - t2) / iters)
+            s += 1u64
+        }
+
+        // Live stdio round-trip benchmark (20 sequential calls on warm subprocess)
+        let script = write_mock_server("bench")
+        defer remove_file_quiet(script)
+        let pol = bloodkit.proc.ProcPolicy {
+            allowed_bins: [script.clone()],
+            timeout_ms: 5_000u64,
+            max_output_bytes: 65_536u64,
+        }
+        let .Ok(client) = move McpStdioClient.open(script, ["normal"], pol) else {
+            assert false
+            return
+        }
+        let t_live = std.sys.Clock.now()
+        let c: u64 = 0u64
+        while c < 20u64 {
+            let .Ok(res) = client.call_tool("echo", "{\"i\":1}") else {
+                McpStdioClient.close(move client)
+                assert false
+                return
+            }
+            acc += res.text.len()
+            c += 1u64
+        }
+        let live_us = (std.sys.Clock.now() - t_live) / 20_000u64
+        McpStdioClient.close(move client)
+
+        let list_med = median5(mut list_samples)
+        let call_med = median5(mut call_samples)
+        let enc_med = median5(mut enc_samples)
+        std.sys.Stdio.eprintln(
+            "BENCH cl-92d4 median5: parse_tools_list_6=${list_med} ns/op | parse_call_result=${call_med} ns/op | validate_encode_call=${enc_med} ns/op | live_stdio_rt=${live_us} us/call",
+        )
+        assert acc > 0u64
+    }
+}
