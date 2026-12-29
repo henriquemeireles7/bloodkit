@@ -1,0 +1,113 @@
+namespace bloodkit.search
+
+// ---------------------------------------------------------------------------
+// Per-Term FTS5 Union Fallback (Exact ASCII Parity without Full Namespace Scan)
+// ---------------------------------------------------------------------------
+
+const MAX_FTS5_UNION_TERMS: u64 = 64u64
+const MAX_FTS5_TERM_BYTES: u64 = 32_768u64
+
+priv struct LexicalTerms {
+    terms: Vec<str>
+    has_non_ascii: bool
+    truncated: bool
+}
+
+priv fn str_has_non_ascii(s: str) -> bool {
+    let bs: [u8] = s
+    for b in bs {
+        if b >= 128u8 { return true }
+    }
+    false
+}
+
+priv fn extract_lexical_terms(query: str) -> LexicalTerms {
+    let qb: [u8] = query
+    let has_non_ascii = str_has_non_ascii(query)
+    let raw_terms = clot.lib.search.tokenize_utf8_fold(qb)
+    let seen: Set<str> = Set.new()
+    let terms: Vec<str> = []
+    let truncated = false
+    for t in raw_terms {
+        if t.len() > MAX_FTS5_TERM_BYTES {
+            truncated = true
+            continue
+        }
+        if !seen.contains(t) {
+            if terms.len() >= MAX_FTS5_UNION_TERMS {
+                truncated = true
+                break
+            }
+            seen.insert(t.clone())
+            terms.push(t.clone())
+        }
+    }
+    LexicalTerms { terms, has_non_ascii, truncated }
+}
+
+priv fn step_fts_union_candidates(
+    mut db: bsqlite.Database,
+    mut st: bsqlite.Statement,
+    ns: str,
+    terms: [str],
+) -> Vec<clot.lib.search.SearchDoc> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let docs: Vec<clot.lib.search.SearchDoc> = []
+    let seen: Set<str> = Set.new()
+    for term in terms {
+        st.reset(mut db)?
+        st.bind(1u32, bloodkit.sqlite.sql_text("\"${term}\""))?
+        st.bind(2u32, bloodkit.sqlite.sql_text(ns))?
+        while st.step(mut db)? is .Row {
+            let id = bloodkit.sqlite.stmt_col_str(st, 0u32)?
+            if !seen.contains(id) {
+                seen.insert(id.clone())
+                let title = bloodkit.sqlite.stmt_col_str(st, 1u32)?
+                let content = bloodkit.sqlite.stmt_col_str(st, 2u32)?
+                docs.push(clot.lib.search.SearchDoc { id, text: join_title_content(title, content) })
+            }
+        }
+    }
+    docs
+}
+
+priv fn query_fts_union_candidates(
+    mut db: bsqlite.Database,
+    ns: str,
+    terms: [str],
+) -> Result<Vec<clot.lib.search.SearchDoc>, str> needs { std.sys.Fs } {
+    let st_res = try db.prepare(
+        "SELECT doc_id, title, content FROM search_docs_fts WHERE search_docs_fts MATCH ?1 AND namespace = ?2",
+    )
+    let .Ok(st) = move st_res else { return .Err("failed preparing FTS5 union candidate query") }
+    let run = try step_fts_union_candidates(mut db, mut st, ns, terms)
+    bloodkit.sqlite.finish_statement_quiet(move st, mut db)
+    match run {
+        .Ok(docs) => .Ok(docs)
+        .Err(e) => .Err(bsqlite.error_text(e))
+    }
+}
+
+priv fn search_lexical_union(
+    mut db: bsqlite.Database,
+    norm_ns: str,
+    query: str,
+    escaped: str,
+    lim: u64,
+    lt: LexicalTerms,
+) -> Result<Option<Vec<clot.lib.search.RankedHit>>, str> needs { std.sys.Fs } {
+    let already_ran_single = lt.terms.len() == 1u64
+        && std.text.ascii_lower_str(escaped) == "\"${lt.terms[0u64]}\""
+    if !already_ran_single {
+        let union_docs = query_fts_union_candidates(mut db, norm_ns, lt.terms.view_of())?
+        if !union_docs.is_empty() {
+            let ranked = clot.lib.search.bm25_rank(union_docs.view_of(), query, lim)
+            if !ranked.is_empty() {
+                return .Ok(.Some(ranked))
+            }
+        }
+    }
+    if !lt.has_non_ascii {
+        return .Ok(.Some([]))
+    }
+    .Ok(.None)
+}

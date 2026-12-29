@@ -67,11 +67,16 @@ priv fn exec_params_ok(
     }
 }
 
-priv fn find_doc_rowid(mut db: bsqlite.Database, id: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
-    let st_res = try db.prepare("SELECT rowid FROM search_docs WHERE id = ?1")
-    let .Ok(st) = move st_res else { return .Err("failed preparing rowid lookup") }
+priv fn find_rowid_by_text(
+    mut db: bsqlite.Database,
+    sql: str,
+    key: str,
+    prep_err: str,
+) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    let st_res = try db.prepare(sql)
+    let .Ok(st) = move st_res else { return .Err(prep_err.clone()) }
     let run: Result<Option<i64>, bsqlite.Error> = try {
-        st.bind(1u32, bloodkit.sqlite.sql_text(id))?
+        st.bind(1u32, bloodkit.sqlite.sql_text(key))?
         if st.step(mut db)? is .Row {
             .Some(bloodkit.sqlite.stmt_col_i64(st, 0u32)?)
         } else {
@@ -83,6 +88,19 @@ priv fn find_doc_rowid(mut db: bsqlite.Database, id: str) -> Result<Option<i64>,
         .Ok(opt) => .Ok(opt)
         .Err(e) => .Err(bsqlite.error_text(e))
     }
+}
+
+priv fn find_doc_rowid(mut db: bsqlite.Database, id: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    find_rowid_by_text(mut db, "SELECT rowid FROM search_docs WHERE id = ?1", id, "failed preparing rowid lookup")
+}
+
+priv fn find_vector_rowid(mut db: bsqlite.Database, doc_id: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    find_rowid_by_text(
+        mut db,
+        "SELECT rowid FROM search_vectors WHERE doc_id = ?1 LIMIT 1",
+        doc_id,
+        "failed preparing vector rowid lookup",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -272,9 +290,11 @@ priv fn delete_doc_body(mut db: bsqlite.Database, id: str) -> Result<bool, str> 
     }
     let rid_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(rid)]
     let _ = exec_params_ok(mut db, "DELETE FROM search_docs_fts WHERE rowid = ?1", rid_params.view_of())?
-    let id_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_text(id)]
-    let _ = exec_params_ok(mut db, "DELETE FROM search_vectors WHERE doc_id = ?1", id_params.view_of())?
-    let _ = exec_params_ok(mut db, "DELETE FROM search_docs WHERE id = ?1", id_params.view_of())?
+    if find_vector_rowid(mut db, id)? is .Some(vrid) {
+        let vrid_params: Vec<bsqlite.OwnedVal> = [bloodkit.sqlite.sql_int(vrid)]
+        let _ = exec_params_ok(mut db, "DELETE FROM search_vectors WHERE rowid = ?1", vrid_params.view_of())?
+    }
+    let _ = exec_params_ok(mut db, "DELETE FROM search_docs WHERE rowid = ?1", rid_params.view_of())?
     .Ok(true)
 }
 
@@ -423,7 +443,9 @@ priv fn cap_limit(limit: u64) -> u64 {
     if limit > MAX_SEARCH_LIMIT { MAX_SEARCH_LIMIT } else { limit }
 }
 
-/// Runs safe FTS5 MATCH lexical search re-ranked with Okapi BM25, with BM25 fallback when FTS5 yields 0 matches.
+/// Runs safe FTS5 MATCH lexical search re-ranked with Okapi BM25.
+/// On 0 AND hits, runs a deduplicated per-term FTS5 union (matching `tokenize_utf8_fold` splitting
+/// including `_`), falling back to a full namespace scan only for non-ASCII or truncated queries.
 pub fn search_lexical(
     mut db: bsqlite.Database,
     ns: str,
@@ -441,6 +463,15 @@ pub fn search_lexical(
         let ranked = clot.lib.search.bm25_rank(fts_docs.view_of(), query, lim)
         if !ranked.is_empty() {
             return .Ok(ranked)
+        }
+    }
+    let lt = extract_lexical_terms(query)
+    if lt.terms.is_empty() && !lt.truncated {
+        return .Ok([])
+    }
+    if !lt.truncated {
+        if search_lexical_union(mut db, norm_ns, query, escaped, lim, lt)? is .Some(hits) {
+            return .Ok(hits)
         }
     }
     let all_docs = load_namespace_docs(mut db, norm_ns)?

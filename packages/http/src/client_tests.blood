@@ -566,3 +566,136 @@ test "security: non-UTF-8 byte in earlier HTTP header does not misalign or corru
         && response_header(r, "x-after") == "intact-value"
         && r.body == "OK"
 }
+
+priv fn raw_req_method_path(req_txt: str) -> (str, str) {
+    let sp1 = req_txt.find(" ") ?? 0u64
+    if sp1 == 0u64 || sp1 + 1u64 >= req_txt.len() { return ("", "") }
+    let m = req_txt[0u64..sp1].clone()
+    let rest = req_txt[(sp1 + 1u64)..req_txt.len()]
+    let sp2 = rest.find(" ") ?? rest.len()
+    (m, rest[0u64..sp2].clone())
+}
+
+priv fn build_cl_fixture_wire(method: str, path: str) -> std.bytes.Bytes {
+    if method == "HEAD" && path == "/head" {
+        return build_raw_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: 4096\r\nConnection: close",
+            [],
+        )
+    }
+    if path == "/trunc" {
+        let partial: [u8] = "only-10-by"
+        return build_raw_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 500\r\nConnection: close",
+            partial,
+        )
+    }
+    if path == "/full" {
+        let body: [u8] = "exact-14-bytes"
+        return build_raw_http_wire(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: close",
+            body,
+        )
+    }
+    if path == "/no-content" {
+        return build_raw_http_wire("HTTP/1.1 204 No Content\r\nContent-Length: 99\r\nConnection: close", [])
+    }
+    if path == "/not-modified" {
+        return build_raw_http_wire("HTTP/1.1 304 Not Modified\r\nContent-Length: 2048\r\nConnection: close", [])
+    }
+    if path == "/chunked-ok" {
+        let ch: [u8] = "5\r\nhello\r\n0\r\n\r\n"
+        return build_raw_http_wire(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 9999\r\nConnection: close",
+            ch,
+        )
+    }
+    let ch_bad: [u8] = "a\r\nshort"
+    build_raw_http_wire("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close", ch_bad)
+}
+
+priv fn serve_cl_fixture(listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let served: u64 = 0u64
+    while served < count {
+        let conn = match move try std.sys.Net.accept(listener) {
+            .Ok(c) => move c
+            .Err(_) => break
+        }
+        let req_buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut req_buf, 2048u64)
+        let (method, path) = raw_req_method_path(std.text.from_utf8_lossy(req_buf.view_of()))
+        let wire = build_cl_fixture_wire(method, path)
+        let _ = try std.sys.Net.send(conn, wire.view_of())
+        std.sys.Net.close_quiet(move conn)
+        served += 1u64
+    }
+}
+
+test "cl-19fd: Content-Length truncation check catches dropped mid-body while allowing full, gzip, HEAD, 204, 304, 1xx, and chunked" {
+    // 1. Unit checks on raw wire bytes
+    let trunc_200 = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+    assert parse_client_response_bytes(trunc_200.view_of(), 4096u64) is .Err(e1) && e1 == "truncated HTTP response body"
+
+    let trunc_empty = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+    assert parse_client_response_bytes(trunc_empty.view_of(), 4096u64) is .Err(e2) && e2 == "truncated HTTP response body"
+
+    // Small gzip body whose compressed wire length (22) > uncompressed length ("hi", 2) must pass Content-Length check!
+    let hi_bs: [u8] = "hi"
+    let gz_hi = std.compress.gzip.compress(hi_bs)
+    assert gz_hi.len() > hi_bs.len
+    let gz_ok_wire = build_raw_http_wire(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${gz_hi.len()}",
+        gz_hi.view_of(),
+    )
+    assert parse_client_response_bytes(gz_ok_wire.view_of(), 4096u64) is .Ok(rgz) && rgz.body == "hi"
+
+    // Truncated gzip body rejected before decompression with truncated error.
+    let gz_trunc_wire = build_raw_http_wire(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${gz_hi.len() + 20u64}",
+        gz_hi.view_of(),
+    )
+    assert parse_client_response_bytes(gz_trunc_wire.view_of(), 4096u64) is .Err(egz) && egz == "truncated HTTP response body"
+
+    // 1xx, 204, 304, and HEAD skip Content-Length completeness check.
+    let r_100 = std.bytes.of_str("HTTP/1.1 100 Continue\r\nContent-Length: 50\r\n\r\n")
+    assert parse_client_response_bytes(r_100.view_of(), 4096u64) is .Ok(o100) && o100.status == 100u16
+    let r_204 = std.bytes.of_str("HTTP/1.1 204 No Content\r\nContent-Length: 50\r\n\r\n")
+    assert parse_client_response_bytes(r_204.view_of(), 4096u64) is .Ok(o204) && o204.status == 204u16
+    let r_304 = std.bytes.of_str("HTTP/1.1 304 Not Modified\r\nContent-Length: 500\r\n\r\n")
+    assert parse_client_response_bytes(r_304.view_of(), 4096u64) is .Ok(o304) && o304.status == 304u16
+
+    // 2. Live loopback integration tests via http_request_safe
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let opts = ClientOptions { allow_loopback: true }
+
+        scope {
+            let srv = fork { serve_cl_fixture(listener, 7u64) }
+
+            let rt = http_request_safe("GET", "http://127.0.0.1:${port}/trunc", "", opts.clone())
+            assert rt is .Err(et) && et == "truncated HTTP response body"
+
+            let rf = http_request_safe("GET", "http://127.0.0.1:${port}/full", "", opts.clone())
+            assert rf is .Ok(okf) && okf.status == 200u16 && okf.body == "exact-14-bytes"
+
+            let rh = http_request_safe("HEAD", "http://127.0.0.1:${port}/head", "", opts.clone())
+            assert rh is .Ok(okh) && okh.status == 200u16 && okh.body_bytes.is_empty()
+
+            let r204 = http_request_safe("GET", "http://127.0.0.1:${port}/no-content", "", opts.clone())
+            assert r204 is .Ok(ok204) && ok204.status == 204u16 && ok204.body_bytes.is_empty()
+
+            let r304 = http_request_safe("GET", "http://127.0.0.1:${port}/not-modified", "", opts.clone())
+            assert r304 is .Ok(ok304) && ok304.status == 304u16 && ok304.body_bytes.is_empty()
+
+            let rch = http_request_safe("GET", "http://127.0.0.1:${port}/chunked-ok", "", opts.clone())
+            assert rch is .Ok(okch) && okch.status == 200u16 && okch.body == "hello"
+
+            let rch_bad = http_request_safe("GET", "http://127.0.0.1:${port}/chunked-trunc", "", opts)
+            assert rch_bad is .Err(_)
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}

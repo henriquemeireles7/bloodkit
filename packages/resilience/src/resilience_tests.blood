@@ -312,3 +312,44 @@ test "rowid-batched prunes clear backlogs past the batch cap and keep live rows"
         assert !cold.allowed && cold.count == 3u64
     }
 }
+
+test "cl-19fd: release_idempotency_key deletes in-flight via rowid on reopened WAL DB without touching completed" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-resil-rel-")?
+        defer { let _ = try td.close() }
+        let db_path = std.path.join(td.path(), "idem.db")
+
+        {
+            let s1 = ResilienceStore.open(db_path)?
+            defer ResilienceStore.close(move s1)
+            assert claim_idempotency_key(mut s1, "k-inf", "pay", 60_000i64, 1_000i64)? == .Claimed
+            assert claim_idempotency_key(mut s1, "k-done", "pay", 60_000i64, 1_000i64)? == .Claimed
+            assert complete_idempotency_key(mut s1, "k-done", "pay", "{\"ok\":42}", 1_100i64)?
+            assert claim_idempotency_key(mut s1, "k-inf", "other", 60_000i64, 1_000i64)? == .Claimed
+        }
+
+        // Reopen WAL DB so bsqlite index evidence is untrusted and verify exact status + scope guards.
+        {
+            let s2 = ResilienceStore.open(db_path)?
+            defer ResilienceStore.close(move s2)
+
+            // Completed key must NOT be released.
+            assert !release_idempotency_key(mut s2, "k-done", "pay")?
+            assert claim_idempotency_key(mut s2, "k-done", "pay", 60_000i64, 2_000i64)? == .Duplicate { response_json: "{\"ok\":42}" }
+
+            // Missing key or mismatched scope returns false.
+            assert !release_idempotency_key(mut s2, "k-missing", "pay")?
+            assert !release_idempotency_key(mut s2, "k-inf", "wrong-scope")?
+
+            // In-flight key in "pay" releases once, leaves same key in "other" intact, and can be re-claimed.
+            assert release_idempotency_key(mut s2, "k-inf", "pay")?
+            assert !release_idempotency_key(mut s2, "k-inf", "pay")?
+            assert claim_idempotency_key(mut s2, "k-inf", "other", 60_000i64, 2_000i64)? == .InFlight
+            assert claim_idempotency_key(mut s2, "k-inf", "pay", 60_000i64, 2_000i64)? == .Claimed
+
+            // Invalid empty arguments still fail closed.
+            assert (try release_idempotency_key(mut s2, "", "pay")).is_err()
+            assert (try release_idempotency_key(mut s2, "k-inf", "   ")).is_err()
+        }
+    }
+}

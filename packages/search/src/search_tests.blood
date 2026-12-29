@@ -396,3 +396,112 @@ test "security hardening: protected-prefix bypasses, huge/NaN/Inf vectors, empty
         assert bloodkit.sqlite.fts5_create_table(mut db, "bad; DROP TABLE search_docs", cols.view_of(), "", "").is_err()
     }
 }
+
+priv fn hit_ids_of(hits: [clot.lib.search.RankedHit]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(hits.len())
+    for h in hits { out.push(h.id.clone()) }
+    out
+}
+
+test "cl-19fd: search_lexical parity across zero-hit ASCII, partial, underscore, single-term, and non-ASCII" {
+    provide { std.sys.Host } {
+        let db = bloodkit.sqlite.open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        assert init_search_store(mut db) is .Ok(_)
+
+        let ng: Vec<str> = []
+        let corpus: Vec<(str, str, str)> = [
+            ("d1", "Quantum Guide", "quantum mechanics fundamentals overview"),
+            ("d2", "Zenith Engine", "zenith storage engine design notes"),
+            ("d3", "Alpha Node", "alpha worker pipeline architecture"),
+            ("d4", "Omega Node", "omega scheduler pipeline architecture"),
+            ("d5", "Cafe Notes", "café espresso roast notes"),
+            ("d6", "Cyrillic Doc", "привет мир embedded search"),
+            ("d7", "Snake Case", "snake_case_token alpha_beta example"),
+            ("d8", "Symbol Doc", "registered ƒx custom marker"),
+        ]
+        let all_docs: Vec<clot.lib.search.SearchDoc> = []
+        for item in corpus {
+            assert upsert_doc(mut db, "p", item.0, item.1, item.2, "{}", 10i64, ng.view_of()) is .Ok(_)
+            all_docs.push(clot.lib.search.SearchDoc { id: item.0, text: "${item.1} ${item.2}" })
+        }
+
+        let parity_queries: Vec<str> = [
+            // Zero-hit ASCII (single, multi, uppercase, underscores-only, punctuation-only)
+            "zqxjvktypo",
+            "ZQXJVKTYPO",
+            "zqxjvktypo nonexistentword",
+            "___",
+            "*** () !!",
+            // Partial multi-term ASCII (0 AND hits -> per-term union)
+            "quantum zenith",
+            "quantum nonexistentword",
+            "quantum quantum nonexistentword",
+            // Punctuation / underscore queries
+            "alpha_omega",
+            "alpha-omega/missing",
+            "snake_case",
+            // Single-term queries
+            "pipeline",
+            "espresso",
+            "ZENITH",
+            // Non-ASCII (Latin-1, Cyrillic, mixed partial, and non-ASCII fallback)
+            "café",
+            "CAFÉ",
+            "café nonexistentword",
+            "привет мир",
+            "привет nonexistentword",
+            "ƒx",
+        ]
+        for q in parity_queries {
+            let .Ok(actual) = search_lexical(mut db, "p", q, 10u64) else {
+                assert false
+                return
+            }
+            let expected = clot.lib.search.bm25_rank(all_docs.view_of(), q, 10u64)
+            assert hit_ids_of(actual.view_of()) == hit_ids_of(expected.view_of())
+        }
+    }
+}
+
+test "cl-19fd: delete_doc removes doc, FTS5, and vector via rowid on reopened file-backed WAL DB" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-search-del-reopen")?
+        let db_path = std.path.join(dir.path(), "search.db")
+        defer std.test.TempDir.close_quiet(move dir)
+        let ng: Vec<str> = []
+        let v1 = pack_vec4(1.0, 0.0, 0.0, 0.0)
+        let v2 = pack_vec4(0.0, 1.0, 0.0, 0.0)
+
+        {
+            let db = bloodkit.sqlite.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db)
+            assert init_search_store(mut db) is .Ok(_)
+            let .Ok(h1) = upsert_doc(mut db, "ns", "with-vec", "Title1", "alpha uniqueone", "{}", 1i64, ng.view_of()) else { assert false; return }
+            let .Ok(h2) = upsert_doc(mut db, "ns", "keep-vec", "Title2", "beta keepme", "{}", 2i64, ng.view_of()) else { assert false; return }
+            assert upsert_doc(mut db, "ns", "no-vec", "Title3", "gamma novec", "{}", 3i64, ng.view_of()) is .Ok(_)
+            assert upsert_vector(mut db, "with-vec", v1.view_of(), 4u64, h1, 10i64) is .Ok(true)
+            assert upsert_vector(mut db, "keep-vec", v2.view_of(), 4u64, h2, 11i64) is .Ok(true)
+        }
+
+        // Reopen DB (fresh handle, untrusted index evidence) and delete both doc-with-vector and doc-without-vector.
+        {
+            let db2 = bloodkit.sqlite.open_wal_db(db_path)?
+            defer bsqlite.Database.close(move db2)
+            assert delete_doc(mut db2, "with-vec", ng.view_of()) is .Ok(true)
+            assert delete_doc(mut db2, "with-vec", ng.view_of()) is .Ok(false)
+            assert delete_doc(mut db2, "no-vec", ng.view_of()) is .Ok(true)
+            assert delete_doc(mut db2, "missing-doc", ng.view_of()) is .Ok(false)
+
+            let .Ok(lex1) = search_lexical(mut db2, "ns", "uniqueone", 5u64) else { assert false; return }
+            assert lex1.is_empty()
+            let .Ok(lex3) = search_lexical(mut db2, "ns", "novec", 5u64) else { assert false; return }
+            assert lex3.is_empty()
+            let .Ok(lex2) = search_lexical(mut db2, "ns", "keepme", 5u64) else { assert false; return }
+            assert lex2.len() == 1u64 && lex2[0u64].id == "keep-vec"
+
+            let .Ok(sem) = search_semantic(mut db2, "ns", v1.view_of(), 5u64) else { assert false; return }
+            assert sem.len() == 1u64 && sem[0u64].id == "keep-vec"
+        }
+    }
+}
