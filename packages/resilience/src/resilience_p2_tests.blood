@@ -171,6 +171,82 @@ test "KeyedSlidingWindow per-key isolation, exact retry_after_ms, and LRU bounde
     assert kw_big.key_count() == 2u64
 }
 
+test "cl-29a1: KeyedSlidingWindow O(1) LRU + min-heap expiry parity (rejected hits, skew, drain, max_keys=1)" {
+    // 1. Rejected hit refreshes LRU recency WITHOUT advancing expiry tail_ts.
+    let kw = KeyedSlidingWindow.new(1u64, 500i64, 2u64)
+    assert kw.allow("a", 100i64) == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    assert kw.allow("b", 200i64) == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    // Rejected hit on "a" at t=300 makes "a" MRU (so "b" is LRU), while "a"'s tail_ts stays 100!
+    assert kw.allow("a", 300i64) == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 300i64 }
+    // At t=350 (cutoff=-150): neither expired -> evicts LRU ("b"), keeping "a"!
+    assert kw.allow("c", 350i64) == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 2u64
+    // "a" is still tracked and still denied with oldest=100 -> 100+500-360 = 240
+    assert kw.allow("a", 360i64) == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 240i64 }
+    // At t=600 (cutoff=100): "a" (tail_ts=100 <= 100) IS expired even though it was rejected at t=360!
+    // "c" (tail_ts=350 > 100) is live -> adding "d" prunes "a" and keeps "c"!
+    assert kw.allow("d", 600i64) == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 2u64
+    assert kw.allow("c", 600i64) == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 250i64 }
+
+    // 2. Post-window expiry drain drops key_count() from max_keys down to 1 (prunes ALL expired slots).
+    let kw_drain = KeyedSlidingWindow.new(2u64, 1_000i64, 16u64)
+    let i: i64 = 0i64
+    while i < 16i64 {
+        assert kw_drain.allow("k-${i}", 1_000i64 + i * 10i64).ok
+        i += 1i64
+    }
+    assert kw_drain.key_count() == 16u64
+    // Refresh k-0 at t=1500 so its heap entry is lazily stale (heap_ts=1000, actual tail_ts=1500)
+    assert kw_drain.allow("k-0", 1_500i64) == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    // At t=2100 (cutoff=1100): k-1..k-10 (ts 1010..1100) are expired (10 keys);
+    // k-0 (actual ts=1500) and k-11..k-15 (ts 1110..1150) survive (6 keys) + new "fresh" = 7!
+    assert kw_drain.allow("fresh", 2_100i64).ok
+    assert kw_drain.key_count() == 7u64
+    // k-0 MUST still be alive and denied (oldest=1500 -> 1500+1000-2100=400, remaining 1000 expired at 1100 -> wait: 1000<=1100 pruned, so count=1 < 2!)
+    assert kw_drain.allow("k-0", 2_100i64) == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    // At t=5000 (cutoff=4000): fill back to 16 first, then trigger full drain -> key_count becomes 1!
+    let j: i64 = 0i64
+    while j < 9i64 {
+        assert kw_drain.allow("pad-${j}", 2_200i64 + j).ok
+        j += 1i64
+    }
+    assert kw_drain.key_count() == 16u64
+    assert kw_drain.allow("after-all", 5_000i64).ok
+    assert kw_drain.key_count() == 1u64
+
+    // 3. Backward clock skew keeps max timestamp as tail_ts (does not prematurely expire).
+    let kw_sk = KeyedSlidingWindow.new(3u64, 500i64, 2u64)
+    assert kw_sk.allow("s1", 1_000i64).ok
+    assert kw_sk.allow("s1", 700i64).ok
+    assert kw_sk.allow("s2", 900i64).ok
+    // At t=1300 (cutoff=800): s1 has tail_ts=1000 (>800), s2 has tail_ts=900 (>800).
+    // Neither expired; s1 is LRU -> evicts s1, keeps s2.
+    assert kw_sk.allow("s3", 1_300i64).ok
+    assert kw_sk.key_count() == 2u64
+    assert kw_sk.allow("s2", 1_300i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+
+    // 4. max_keys = 1 boundary and dynamic ring (>64 limit) expiry drain.
+    let kw1 = KeyedSlidingWindow.new(2u64, 100i64, 1u64)
+    assert kw1.allow("only-1", 10i64).ok
+    assert kw1.allow("only-1", 20i64) == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    assert kw1.allow("only-2", 30i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw1.key_count() == 1u64
+    assert kw1.allow("only-3", 500i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw1.key_count() == 1u64
+
+    let kw_dyn = KeyedSlidingWindow.new(70u64, 500i64, 4u64)
+    assert kw_dyn.allow("d0", 100i64).ok
+    assert kw_dyn.allow("d1", 100i64).ok
+    assert kw_dyn.allow("d2", 400i64).ok
+    assert kw_dyn.allow("d3", 450i64).ok
+    assert kw_dyn.allow("d0", 480i64).ok // lazily advances d0 tail_ts to 480
+    // At t=700 (cutoff=200): only d1 (100) is expired; d0 (480), d2 (400), d3 (450) survive -> +d4 = 4
+    assert kw_dyn.allow("d4", 700i64).ok
+    assert kw_dyn.key_count() == 4u64
+    assert kw_dyn.allow("d0", 700i64).remaining == 68u64
+}
+
 test "parse_retry_after_ms and retry_after_ms: delta-seconds, IMF-fixdate, leap years, and malformed inputs" {
     let base_now: i64 = 1_445_412_420_000i64 // 2015-10-21T07:27:00.000Z (60s before 07:28:00)
 

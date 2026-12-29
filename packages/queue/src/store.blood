@@ -11,6 +11,8 @@ pub linear struct QueueStore {
     priv st_insert: bsqlite.Statement
     priv st_find_idem: bsqlite.Statement
     priv st_pick_imm: bsqlite.Statement
+    priv st_pick_prio_top: bsqlite.Statement
+    priv st_pick_prio_lt: bsqlite.Statement
     priv st_pick_delayed: bsqlite.Statement
     priv st_pick_expired: bsqlite.Statement
     priv st_mark_leased: bsqlite.Statement
@@ -66,6 +68,11 @@ priv linear struct QueueReadStmts {
     st_load_attempts: bsqlite.Statement
 }
 
+priv linear struct QueuePrioStmts {
+    st_pick_prio_top: bsqlite.Statement
+    st_pick_prio_lt: bsqlite.Statement
+}
+
 priv linear struct QueueWriteStmts {
     st_insert: bsqlite.Statement
     st_mark_leased: bsqlite.Statement
@@ -114,6 +121,21 @@ priv fn close_read_stmts(mut db: bsqlite.Database, move r: QueueReadStmts) needs
     bloodkit.sqlite.finish_statement_quiet(move st_load_attempts, mut db)
 }
 
+priv fn build_prio_stmts(mut db: bsqlite.Database) -> Result<QueuePrioStmts, str> needs { std.sys.Fs } {
+    let sqls: Vec<str> = [SQL_PICK_PRIO_TOP, SQL_PICK_PRIO_LT]
+    let list = prepare_batch(mut db, sqls.view_of())?
+    let .Ok(s2) = move try Vec.pop_linear(mut list) else { drain_stmts(move list, mut db); return .Err("prep") }
+    let .Ok(s1) = move try Vec.pop_linear(mut list) else { bloodkit.sqlite.finish_statement_quiet(move s2, mut db); drain_stmts(move list, mut db); return .Err("prep") }
+    drain_stmts(move list, mut db)
+    .Ok(QueuePrioStmts { st_pick_prio_top: move s1, st_pick_prio_lt: move s2 })
+}
+
+priv fn close_prio_stmts(mut db: bsqlite.Database, move p: QueuePrioStmts) needs { std.sys.Fs } {
+    let QueuePrioStmts { st_pick_prio_top, st_pick_prio_lt } = move p
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_prio_top, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_prio_lt, mut db)
+}
+
 priv fn build_write_stmts(mut db: bsqlite.Database) -> Result<QueueWriteStmts, str> needs { std.sys.Fs } {
     let sqls: Vec<str> = [SQL_INSERT_JOB, SQL_MARK_LEASED, SQL_HEARTBEAT, SQL_ACK_DONE, SQL_FAIL_DEAD, SQL_FAIL_REQUEUE]
     let list = prepare_batch(mut db, sqls.view_of())?
@@ -136,21 +158,33 @@ priv fn build_queue_store(move db: bsqlite.Database) -> Result<QueueStore, str> 
         .Ok(r) => move r
         .Err(e) => { bsqlite.Database.close(move db); return .Err(e) }
     }
-    let writes = match move build_write_stmts(mut db) {
-        .Ok(w) => move w
+    let prios = match move build_prio_stmts(mut db) {
+        .Ok(p) => move p
         .Err(e) => {
             close_read_stmts(mut db, move reads)
             bsqlite.Database.close(move db)
             return .Err(e)
         }
     }
+    let writes = match move build_write_stmts(mut db) {
+        .Ok(w) => move w
+        .Err(e) => {
+            close_prio_stmts(mut db, move prios)
+            close_read_stmts(mut db, move reads)
+            bsqlite.Database.close(move db)
+            return .Err(e)
+        }
+    }
     let QueueReadStmts { st_find_idem, st_pick_imm, st_pick_delayed, st_pick_expired, st_load_attempts } = move reads
+    let QueuePrioStmts { st_pick_prio_top, st_pick_prio_lt } = move prios
     let QueueWriteStmts { st_insert, st_mark_leased, st_heartbeat, st_ack_done, st_fail_dead, st_fail_requeue } = move writes
     .Ok(QueueStore {
         db: move db,
         st_insert: move st_insert,
         st_find_idem: move st_find_idem,
         st_pick_imm: move st_pick_imm,
+        st_pick_prio_top: move st_pick_prio_top,
+        st_pick_prio_lt: move st_pick_prio_lt,
         st_pick_delayed: move st_pick_delayed,
         st_pick_expired: move st_pick_expired,
         st_mark_leased: move st_mark_leased,
@@ -192,6 +226,8 @@ pub fn QueueStore.close(move store: QueueStore) needs { std.sys.Fs } {
         st_insert,
         st_find_idem,
         st_pick_imm,
+        st_pick_prio_top,
+        st_pick_prio_lt,
         st_pick_delayed,
         st_pick_expired,
         st_mark_leased,
@@ -204,6 +240,8 @@ pub fn QueueStore.close(move store: QueueStore) needs { std.sys.Fs } {
     bloodkit.sqlite.finish_statement_quiet(move st_insert, mut db)
     bloodkit.sqlite.finish_statement_quiet(move st_find_idem, mut db)
     bloodkit.sqlite.finish_statement_quiet(move st_pick_imm, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_prio_top, mut db)
+    bloodkit.sqlite.finish_statement_quiet(move st_pick_prio_lt, mut db)
     bloodkit.sqlite.finish_statement_quiet(move st_pick_delayed, mut db)
     bloodkit.sqlite.finish_statement_quiet(move st_pick_expired, mut db)
     bloodkit.sqlite.finish_statement_quiet(move st_mark_leased, mut db)
@@ -273,6 +311,30 @@ pub fn QueueStore.enqueue(
     }
 }
 
+priv fn store_pick_queued_two_lane(
+    mut store: QueueStore,
+    queue: str,
+    now_ms: i64,
+) -> Option<CandidateJob> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let below: Option<i64> = .None
+    let bands: u64 = 0u64
+    while bands < PRIO_LANE_MAX_BANDS {
+        let head = match below {
+            .None => step_cached_cand_q(mut store.db, mut store.st_pick_prio_top, queue)?
+            .Some(p) => step_cached_cand_q_ts(mut store.db, mut store.st_pick_prio_lt, queue, p)?
+        }
+        match move classify_band_head(move head, now_ms) {
+            .Done(opt) => return move opt
+            .Fallback => break
+            .Skip(p) => below = .Some(p)
+        }
+        bands += 1u64
+    }
+    let imm = step_cached_cand_q(mut store.db, mut store.st_pick_imm, queue)?
+    let del = step_cached_cand_q_ts(mut store.db, mut store.st_pick_delayed, queue, now_ms)?
+    pick_better(move imm, move del)
+}
+
 priv fn store_lease_tx(
     mut store: QueueStore,
     queue: str,
@@ -283,9 +345,7 @@ priv fn store_lease_tx(
     let _ = store.db.exec("BEGIN IMMEDIATE")?
     let res = try {
         let best: Option<CandidateJob> = if now_ms >= 0i64 {
-            let imm = step_cached_cand_q(mut store.db, mut store.st_pick_imm, queue)?
-            let del = step_cached_cand_q_ts(mut store.db, mut store.st_pick_delayed, queue, now_ms)?
-            pick_better(move imm, move del)
+            store_pick_queued_two_lane(mut store, queue, now_ms)?
         } else {
             query_candidate_q_ts(mut store.db, SQL_PICK_NEG_CLOCK, queue, now_ms)?
         }
@@ -297,7 +357,7 @@ priv fn store_lease_tx(
         let rec = move chosen.rec
         let next_attempts = rec.attempts + 1i64
         let lease_until = now_ms + lease_ms
-        let upd_params = build_lease_update_params(next_attempts, worker_id, lease_until, now_ms, rec.id)
+        let upd_params = build_lease_update_params(next_attempts, worker_id, lease_until, now_ms, chosen.rowid, rec.id)
         let _ = step_reset_exec(mut store.db, mut store.st_mark_leased, upd_params.view_of())?
         let _ = store.db.exec("COMMIT")?
         rec.status = "leased"
