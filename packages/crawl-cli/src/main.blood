@@ -194,6 +194,8 @@ pub fn main() {
             cmd_crawl(opts)
         } else if opts.cmd == "mcp" {
             cmd_mcp(opts)
+        } else if opts.cmd == "live-browser-gate" {
+            cmd_live_browser_gate(opts.target_url)
         } else {
             std.sys.Stdio.eprintln("error: unknown command '${opts.cmd}'. Run `bloodkit-crawl --help`.")
             2u8

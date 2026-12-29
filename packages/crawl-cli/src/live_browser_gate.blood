@@ -1,0 +1,280 @@
+namespace bloodkit.crawl_cli
+
+// Live-Chromium gate subcommand (compiled remotely via blood build, executed locally against Chromium).
+
+priv fn gate_http_resp(status: str, ctype: str, extra: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: ${ctype}\r\n${extra}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+priv fn gate_open_crawl_db() -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { GateFail } {
+    let db = match move try bloodkit.sqlite.open_memory_db() {
+        .Ok(d) => move d
+        .Err(_) => fail gate_fail("open_memory_db failed")
+    }
+    if !(bloodkit.crawl.init_crawl_cache(mut db) is .Ok(true)) {
+        bsqlite.Database.close(move db)
+        fail gate_fail("init_crawl_cache failed")
+    }
+    db
+}
+
+priv fn gate_crawl_site_resp(req_txt: str, port: u16) -> (str, bool) {
+    if req_txt.starts_with("GET /shutdown ") {
+        return (gate_http_resp("200 OK", "text/plain", "", "bye"), true)
+    }
+    if req_txt.starts_with("GET /robots.txt ") {
+        let body = "User-agent: *\nDisallow: /private/\nSitemap: http://127.0.0.1:${port}/sitemap.xml\n"
+        return (gate_http_resp("200 OK", "text/plain; charset=utf-8", "", body), false)
+    }
+    if req_txt.starts_with("GET /sitemap.xml ") {
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>http://127.0.0.1:${port}/</loc></url><url><loc>http://127.0.0.1:${port}/docs</loc></url><url><loc>http://127.0.0.1:${port}/spa</loc></url><url><loc>http://127.0.0.1:${port}/private/secret</loc></url></urlset>"
+        return (gate_http_resp("200 OK", "application/xml; charset=utf-8", "", body), false)
+    }
+    if req_txt.starts_with("GET /docs ") {
+        if std.text.ascii_lower_str(req_txt).contains("if-none-match: \"v1\"") {
+            return ("HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", false)
+        }
+        let body = "<!doctype html><html><head><title>Docs Page</title><meta name=\"description\" content=\"API Reference\"></head><body><main><h1>API Docs</h1><p>Welcome to BloodKit Crawl documentation.</p><a href=\"/\">Home</a></main></body></html>"
+        return (gate_http_resp("200 OK", "text/html; charset=utf-8", "ETag: \"v1\"\r\n", body), false)
+    }
+    if req_txt.starts_with("GET /private/secret ") {
+        let body = "<!doctype html><html><head><title>Secret</title></head><body><h1>TOP SECRET</h1></body></html>"
+        return (gate_http_resp("200 OK", "text/html; charset=utf-8", "", body), false)
+    }
+    if req_txt.starts_with("GET /spa ") {
+        let body = "<!doctype html><html><head><title>SPA Shell</title></head><body><div id=\"root\"></div><script>document.getElementById('root').innerHTML='<h1>Hydrated SPA</h1><p>Loaded dynamically by Chromium</p>';</script></body></html>"
+        return (gate_http_resp("200 OK", "text/html; charset=utf-8", "", body), false)
+    }
+    let home = "<!doctype html><html><head><title>BloodKit Home</title><meta name=\"description\" content=\"Fast native crawler\"><link rel=\"canonical\" href=\"http://127.0.0.1:${port}/\"></head><body><nav><a href=\"/nav-skip\">Nav Menu</a></nav><main><h1>BloodKit Home</h1><p>Native Blood Mini-Firecrawl engine with clean Markdown extraction.</p><a href=\"/docs\">Read Docs</a><a href=\"/private/secret\">Private Area</a><a href=\"/spa\">Launch SPA</a></main><footer>Copyright Footer Noise</footer></body></html>"
+    (gate_http_resp("200 OK", "text/html; charset=utf-8", "ETag: \"home-v1\"\r\n", home), false)
+}
+
+priv fn gate_serve_crawl(listener: std.os.Fd, port: u16) needs { std.sys.Net } {
+    loop {
+        let .Some((conn, txt)) = move gate_accept_req(listener, 2048u64) else { break }
+        let (resp, stop) = gate_crawl_site_resp(txt, port)
+        gate_send_text_and_close(move conn, resp)
+        if stop { break }
+    }
+}
+
+priv fn gate_serve_spa_shot(listener: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let spa_html = "<!doctype html><html><head><title>SPA Shot</title></head><body><div id=\"root\"></div><script>document.getElementById('root').innerHTML='<h1>Hydrated SPA</h1><p>Single fenced navigation screenshot proof</p>';</script></body></html>"
+    let hits: u64 = 0u64
+    loop {
+        let .Some((conn, txt)) = move gate_accept_req(listener, 2048u64) else { break }
+        let stop = txt.starts_with("GET /shutdown ")
+        if txt.starts_with("GET /spa-shot ") { hits += 1u64 }
+        let resp = if stop {
+            gate_http_resp("200 OK", "text/plain", "", "bye")
+        } else {
+            gate_http_resp("200 OK", "text/html; charset=utf-8", "", spa_html)
+        }
+        gate_send_text_and_close(move conn, resp)
+        if stop { break }
+    }
+    hits
+}
+
+priv fn gate_require_auto_browser(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { GateFail } {
+    let found = match try bloodkit.browser.require_or_discover_browser_for(.Auto, label) {
+        .Ok(opt) => opt
+        .Err(e) => fail gate_fail("${e.code}: ${e.message}")
+    }
+    let .Some(bin) = found else {
+        fail gate_fail("live browser missing for ${label}")
+    }
+    bin
+}
+
+priv fn gate_expire_cache_url(mut db: bsqlite.Database, url: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { GateFail } {
+    let stmt = match move try db.prepare("UPDATE crawl_cache SET cached_at_ms = 1 WHERE url = ?1") {
+        .Ok(s) => move s
+        .Err(_) => fail gate_fail("prepare expire cache failed")
+    }
+    let ok = try {
+        stmt.bind(1u32, bloodkit.sqlite.sql_text(url))?
+        let _ = stmt.step(mut db)?
+        true
+    }
+    bloodkit.sqlite.finish_statement_quiet(move stmt, mut db)
+    if !(ok is .Ok(true)) { fail gate_fail("exec expire cache failed") }
+}
+
+priv fn gate_verify_crawl_e2e(mut db: bsqlite.Database, base: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { GateFail } {
+    let opts = bloodkit.crawl.ScrapeOptions { allow_loopback: true, auto_js_fallback: true, cache_ttl_ms: 300_000i64 }
+    let s1 = bloodkit.crawl.scrape_page(mut db, "${base}/", opts)
+    gate_assert(s1.ok && s1.status == 200u16 && !s1.cached && s1.fetched_via == "http" && s1.title == "BloodKit Home", "static scrape")?
+    let s2 = bloodkit.crawl.scrape_page(mut db, "${base}/", opts)
+    gate_assert(s2.ok && s2.cached && s2.fetched_via == "cache" && s2.markdown == s1.markdown, "cache hit")?
+
+    let d1 = bloodkit.crawl.scrape_page(mut db, "${base}/docs", opts)
+    gate_assert(d1.ok && d1.etag == "\"v1\"", "docs etag")?
+    gate_expire_cache_url(mut db, "${base}/docs")?
+    let d2 = bloodkit.crawl.scrape_page(mut db, "${base}/docs", opts)
+    gate_assert(d2.ok && d2.status == 304u16 && d2.cached && d2.fetched_via == "cache-304", "etag 304")?
+
+    let mapped = bloodkit.crawl.map_site("${base}/", bloodkit.crawl.MapOptions { allow_loopback: true, max_urls: 50u64 })
+    gate_assert(mapped.robots_loaded && mapped.urls.contains("${base}/spa") && !mapped.urls.contains("${base}/private/secret"), "map_site")?
+
+    let crawled = bloodkit.crawl.crawl_site(mut db, "${base}/", bloodkit.crawl.CrawlOptions {
+        allow_loopback: true,
+        max_pages: 10u64,
+        max_depth: 1u64,
+        same_domain_only: true,
+        auto_js_fallback: false,
+        rate_limit_ms: 5i64,
+        cache_ttl_ms: 300_000i64,
+    })
+    gate_assert(crawled.visited >= 2u64 && crawled.skipped_robots >= 1u64 && crawled.errors == 0u64, "crawl_site")?
+
+    let _ = gate_require_auto_browser("crawl-spa")?
+    let spa = bloodkit.crawl.scrape_page(mut db, "${base}/spa", bloodkit.crawl.ScrapeOptions {
+        allow_loopback: true,
+        auto_js_fallback: true,
+        cache_ttl_ms: 0i64,
+        timeout_ms: 15_000i64,
+    })
+    gate_assert(spa.ok && spa.fetched_via == "browser" && spa.markdown.contains("Hydrated SPA") && spa.markdown.contains("Loaded dynamically by Chromium"), "crawl spa browser")?
+
+    let tools = bloodkit.crawl.register_crawl_mcp_tools()
+    let mcp_srv = bloodkit.mcp.new_mcp_server(bloodkit.mcp.McpServerInfo { name: "bloodkit-crawl", version: "0.1.0" }, tools)
+    let call_line = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"crawl.scrape\",\"arguments\":{\"url\":\"${base}/docs\",\"allow_loopback\":true}}}"
+    let call_resp = bloodkit.crawl.handle_crawl_mcp_line(mcp_srv, mut db, call_line)
+    gate_assert(call_resp is .Some(cs) && cs.contains("API Docs") && cs.contains("\"isError\":false"), "crawl mcp")?
+    "via=${spa.fetched_via} elapsed=${spa.elapsed_ms}ms md=${spa.markdown.len()}B"
+}
+
+priv fn live_gate_case_crawl_spa() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { GateFail } {
+    let (listener, port) = gate_bind_loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    let db = gate_open_crawl_db()?
+    defer bsqlite.Database.close(move db)
+
+    scope {
+        let srv = fork { gate_serve_crawl(listener, port) }
+        let res = try gate_verify_crawl_e2e(mut db, "http://127.0.0.1:${port}")
+        gate_signal_shutdown(port)
+        let _ = std.tasks.Task.join(move srv)
+        res?
+    }
+}
+
+priv fn live_gate_case_crawl_render_shot() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { GateFail } {
+    let _ = gate_require_auto_browser("cl-6d10-crawl")?
+    let (listener, port) = gate_bind_loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    let db = gate_open_crawl_db()?
+    defer bsqlite.Database.close(move db)
+
+    scope {
+        let srv = fork { gate_serve_spa_shot(listener) }
+        let res = bloodkit.crawl.scrape_page(mut db, "http://127.0.0.1:${port}/spa-shot", bloodkit.crawl.ScrapeOptions {
+            allow_loopback: true,
+            render_js: true,
+            screenshot: true,
+            cache_ttl_ms: 0i64,
+            timeout_ms: 15_000i64,
+        })
+        gate_signal_shutdown(port)
+        let hits = std.tasks.Task.join(move srv)
+        gate_assert(res.ok && res.fetched_via == "browser" && res.markdown.contains("Hydrated SPA") && res.screenshot_bytes > 0u64, "crawl render+shot")?
+        gate_assert(hits is .Ok(2u64), "crawl render+shot expected 2 HTTP hits")?
+        "hits=2 shot=${res.screenshot_bytes}B elapsed=${res.elapsed_ms}ms"
+    }
+}
+
+priv struct GateOutcome {
+    name: str
+    ok: bool
+    ms: u64
+    detail: str
+}
+
+priv fn gate_outcome(name: str, res: Result<str, GateFail>, t0: u64) -> GateOutcome needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    match res {
+        .Ok(info) => GateOutcome { name: name.clone(), ok: true, ms: ms, detail: info.clone() }
+        .Err(GateFail { msg }) => GateOutcome { name: name.clone(), ok: false, ms: ms, detail: msg.clone() }
+    }
+}
+
+priv fn gate_lane_cdp() -> Vec<GateOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let out: Vec<GateOutcome> = []
+    let t1 = std.sys.Clock.now()
+    out.push(gate_outcome("live-cdp", try live_gate_case_cdp(), t1))
+    let t3 = std.sys.Clock.now()
+    out.push(gate_outcome("cl-6d10-browser", try live_gate_case_eval_and_capture(), t3))
+    out
+}
+
+priv fn gate_lane_pool() -> Vec<GateOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let out: Vec<GateOutcome> = []
+    let t2 = std.sys.Clock.now()
+    out.push(gate_outcome("warm-pool", try live_gate_case_warm_pool(), t2))
+    out
+}
+
+priv fn gate_lane_fence() -> Vec<GateOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let out: Vec<GateOutcome> = []
+    let t4 = std.sys.Clock.now()
+    out.push(gate_outcome("cdp-fence", try live_gate_case_cdp_fence(), t4))
+    out
+}
+
+priv fn gate_lane_crawl() -> Vec<GateOutcome> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let out: Vec<GateOutcome> = []
+    let t5 = std.sys.Clock.now()
+    out.push(gate_outcome("cdp-fence-bin", try live_gate_case_cdp_fence_bin(), t5))
+    let t6 = std.sys.Clock.now()
+    out.push(gate_outcome("crawl-e2e-spa", try live_gate_case_crawl_spa(), t6))
+    let t7 = std.sys.Clock.now()
+    out.push(gate_outcome("cl-6d10-crawl", try live_gate_case_crawl_render_shot(), t7))
+    out
+}
+
+priv fn gate_emit_outcomes(outcomes: [GateOutcome], mut passed: u64, mut failed: u64) needs { std.sys.Stdio } {
+    for o in outcomes {
+        if o.ok {
+            passed += 1u64
+            write_out_line("PASS [live-chromium] ${o.name} (${o.ms}ms) ${o.detail}")
+        } else {
+            failed += 1u64
+            std.sys.Stdio.eprintln("FAIL [live-chromium] ${o.name} (${o.ms}ms): ${o.detail}")
+        }
+    }
+}
+
+priv fn gate_run_lane(lane: str, mut passed: u64, mut failed: u64) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    if lane == "cdp" {
+        gate_emit_outcomes(gate_lane_cdp().view_of(), mut passed, mut failed)
+        return 2u64
+    }
+    if lane == "pool" {
+        gate_emit_outcomes(gate_lane_pool().view_of(), mut passed, mut failed)
+        return 1u64
+    }
+    if lane == "fence" {
+        gate_emit_outcomes(gate_lane_fence().view_of(), mut passed, mut failed)
+        return 1u64
+    }
+    if lane == "crawl" {
+        gate_emit_outcomes(gate_lane_crawl().view_of(), mut passed, mut failed)
+        return 3u64
+    }
+    gate_emit_outcomes(gate_lane_cdp().view_of(), mut passed, mut failed)
+    gate_emit_outcomes(gate_lane_pool().view_of(), mut passed, mut failed)
+    gate_emit_outcomes(gate_lane_fence().view_of(), mut passed, mut failed)
+    gate_emit_outcomes(gate_lane_crawl().view_of(), mut passed, mut failed)
+    7u64
+}
+
+priv fn cmd_live_browser_gate(lane: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    let t_all = std.sys.Clock.now()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let expected = gate_run_lane(lane.trim(), mut passed, mut failed)
+    let total_ms = (std.sys.Clock.now() - t_all) / 1_000_000u64
+    write_out_line("ok passed=${passed} failed=${failed} skipped=0 elapsed_ms=${total_ms}")
+    if failed > 0u64 || passed < expected { 1u8 } else { 0u8 }
+}

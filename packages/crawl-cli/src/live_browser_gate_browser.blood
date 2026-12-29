@@ -1,0 +1,498 @@
+namespace bloodkit.crawl_cli
+
+// Live-Chromium browser checks compiled remotely and executed locally by scripts/test-live-browser.sh.
+
+priv struct GateFail {
+    msg: str
+}
+
+priv fn gate_fail(msg: str) -> GateFail {
+    GateFail { msg: msg.clone() }
+}
+
+priv fn gate_assert(cond: bool, msg: str) fails { GateFail } {
+    if !cond { fail gate_fail(msg) }
+}
+
+priv fn gate_mk_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Random } fails { GateFail } {
+    let rnd = match try std.sys.Random.bytes(8u64) {
+        .Ok(bs) => std.enc.hex_str(bs.view_of())
+        .Err(_) => fail gate_fail("random bytes failed")
+    }
+    let dir = "/tmp/${prefix}${rnd}"
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        fail gate_fail("failed creating temp dir ${dir}")
+    }
+    dir
+}
+
+priv fn gate_bind_loopback() -> (std.os.Fd, u16) needs { std.sys.Net } fails { GateFail } {
+    let listener = match move try std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) {
+        .Ok(l) => move l
+        .Err(_) => fail gate_fail("listen failed")
+    }
+    let port = match try std.sys.Net.local_port(listener) {
+        .Ok(p) => p
+        .Err(_) => {
+            std.sys.Net.close_quiet(move listener)
+            fail gate_fail("local_port failed")
+        }
+    }
+    (move listener, port)
+}
+
+priv fn gate_bind_probe() -> (std.os.Fd, u16) needs { std.sys.Net } fails { GateFail } {
+    let (probe, port) = gate_bind_loopback()?
+    if (try std.sys.Net.set_nonblocking(probe, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move probe)
+        fail gate_fail("probe nonblocking failed")
+    }
+    (move probe, port)
+}
+
+priv fn gate_accept_req(listener: std.os.Fd, max_bytes: u64) -> Option<(std.os.Fd, str)> needs { std.sys.Net } {
+    let conn = match move try std.sys.Net.accept(listener) {
+        .Ok(c) => move c
+        .Err(_) => return .None
+    }
+    let buf = std.bytes.Bytes.with_capacity(max_bytes)
+    let _ = try std.sys.Net.recv_upto(conn, mut buf, max_bytes)
+    let txt = std.text.from_utf8_lossy(buf.view_of())
+    .Some((move conn, txt))
+}
+
+priv fn gate_send_text_and_close(move conn: std.os.Fd, resp: str) needs { std.sys.Net } {
+    let bs: [u8] = resp
+    let _ = try std.sys.Net.send(conn, bs)
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn gate_signal_shutdown(port: u16) needs { std.sys.Net } {
+    if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(c) {
+        gate_send_text_and_close(move c, "GET /shutdown HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+    }
+}
+
+priv fn gate_req_path(req_txt: str) -> str {
+    if !req_txt.starts_with("GET ") { return "" }
+    let rest = req_txt[4u64..req_txt.len()]
+    let end = rest.find(" ") ?? rest.len()
+    rest[0u64..end].clone()
+}
+
+priv fn gate_connect_cdp(
+    td: str,
+    profile_name: str,
+) -> bloodkit.browser.CdpSession needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { GateFail } {
+    let opts = bloodkit.browser.BrowserLaunchOpts {
+        profile_base_dir: td.clone(),
+        profile_name: profile_name.clone(),
+        headless: true,
+        no_sandbox: true,
+        allow_loopback: true,
+        timeout_ms: 15_000i64,
+    }
+    gate_assert(opts.network is .Fenced, "default network Fenced")?
+    match move try bloodkit.browser.CdpSession.connect(opts) {
+        .Ok(s) => move s
+        .Err(e) => fail gate_fail(e.message)
+    }
+}
+
+priv fn gate_serve_pages(listener: std.os.Fd) needs { std.sys.Net } {
+    let html_p1 = "<!doctype html><html><head><title>BloodKit Live Proof</title><style>body{font-family:sans-serif;background:#111827;color:#f9fafb;padding:32px;}button{padding:12px 24px;background:#2563eb;color:#fff;border:0;border-radius:8px;}</style></head><body><main><h1>BloodKit Live Proof</h1><p id=\"status\">ready</p><form><label for=\"secret-input\">Token</label><input id=\"secret-input\" type=\"password\" aria-label=\"Token\" /><button id=\"cta\" type=\"button\" onclick=\"document.getElementById('status').textContent='clicked'\">Run Check</button></form></main></body></html>"
+    let html_p2 = "<!doctype html><html><head><title>BloodKit Warm Page 2</title><style>body{background:#0f172a;color:#e2e8f0;padding:24px;}</style></head><body><h1>Warm Pool Page 2</h1><a href=\"/page1\">Back</a></body></html>"
+    loop {
+        let .Some((conn, txt)) = move gate_accept_req(listener, 1024u64) else { break }
+        let stop = txt.starts_with("GET /shutdown ")
+        let body = if stop { "bye" } else if txt.starts_with("GET /page2 ") { html_p2 } else { html_p1 }
+        gate_send_text_and_close(move conn, gate_http_resp("200 OK", "text/html; charset=utf-8", "", body))
+        if stop { break }
+    }
+}
+
+priv fn gate_serve_eval_cap(listener: std.os.Fd) -> u64 needs { std.sys.Net } {
+    let html = "<!doctype html><html><head><title>BloodKit Eval And Capture</title><style>body{background:#0f172a;color:#f8fafc;padding:24px;font-family:sans-serif;}</style></head><body><main><h1>Single Navigation Eval + Capture</h1></main></body></html>"
+    let hits: u64 = 0u64
+    loop {
+        let .Some((conn, txt)) = move gate_accept_req(listener, 1024u64) else { break }
+        let stop = txt.starts_with("GET /shutdown ")
+        if txt.starts_with("GET /eval-cap ") { hits += 1u64 }
+        let body = if stop { "bye" } else { html }
+        gate_send_text_and_close(move conn, gate_http_resp("200 OK", "text/html; charset=utf-8", "", body))
+        if stop { break }
+    }
+    hits
+}
+
+priv fn gate_require_browser(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { GateFail } {
+    let found = match try bloodkit.browser.require_or_discover_browser(label) {
+        .Ok(opt) => opt
+        .Err(e) => fail gate_fail("${e.code}: ${e.message}")
+    }
+    let .Some(bin) = found else {
+        fail gate_fail("live browser missing for ${label}")
+    }
+    bin
+}
+
+priv fn gate_check_png_viewport(
+    png: Vec<u8>,
+    path: str,
+    want_w: u32,
+    want_h: u32,
+    vp: bloodkit.visual.ViewportSpec,
+    min_bytes: u64,
+) needs { std.sys.Fs } fails { GateFail } {
+    let info = match try bloodkit.visual.inspect_png_bytes(png.view_of()) {
+        .Ok(i) => i
+        .Err(_) => fail gate_fail("png inspect failed")
+    }
+    gate_assert(info.width == want_w && info.height == want_h, "png dims mismatch")?
+    if (try std.sys.Fs.write(path, png)) is .Err(_) { fail gate_fail("write png failed") }
+    let chk = match try bloodkit.visual.check_png_matches_viewport(path, vp, min_bytes) {
+        .Ok(c) => c
+        .Err(_) => fail gate_fail("viewport check failed")
+    }
+    gate_assert(chk.ok, "viewport check not ok")?
+}
+
+priv fn gate_verify_cdp_session(
+    mut sess: bloodkit.browser.CdpSession,
+    page1_url: str,
+    td: str,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { GateFail } {
+    gate_assert((try sess.goto("http://169.254.169.254/latest/meta-data/")) is .Err(bloodkit.browser.BrowserError { code: "ssrf_blocked", .. }), "metadata ssrf")?
+    gate_assert((try sess.goto("file:///etc/passwd")) is .Err(bloodkit.browser.BrowserError { code: "ssrf_blocked", .. }), "file ssrf")?
+    gate_assert((try sess.goto("http://169.254.169.254\\latest/meta-data")) is .Err(bloodkit.browser.BrowserError { code: "ssrf_blocked", .. }), "backslash ssrf")?
+
+    let landed = match try sess.goto(page1_url) { .Ok(u) => u, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(landed.contains("/page1"), "landed /page1")?
+    let title = match try sess.eval_str("document.title") { .Ok(t) => t, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(title == "BloodKit Live Proof", "page1 title")?
+
+    let d_png = match try sess.screenshot_png(1440u32, 900u32, false) { .Ok(p) => p, .Err(e) => fail gate_fail(e.message) }
+    gate_check_png_viewport(d_png, std.path.join(td, "desktop.png"), 1440u32, 900u32, bloodkit.visual.DESKTOP_1440X900, 1024u64)?
+    let m_png = match try sess.screenshot_png(390u32, 844u32, false) { .Ok(p) => p, .Err(e) => fail gate_fail(e.message) }
+    gate_check_png_viewport(m_png, std.path.join(td, "mobile.png"), 390u32, 844u32, bloodkit.visual.MOBILE_390X844, 512u64)?
+
+    let aria = match try sess.aria_snapshot(false) { .Ok(a) => a, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(aria.text.contains("[ref=e") && !aria.refs.is_empty(), "aria refs")?
+    let aria_int = match try sess.aria_snapshot(true) { .Ok(a) => a, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(aria_int.text.contains("Run Check"), "aria interactive")?
+
+    let clicked = match try sess.click_selector("#cta") { .Ok(c) => c, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(clicked, "click #cta")?
+    let status = match try sess.eval_str("document.getElementById('status').textContent") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(status == "clicked", "status clicked")?
+
+    let secret = "live-secret-token-98765"
+    let summary = match try sess.fill_secret("#secret-input", secret) { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(summary.contains("[REDACTED]") && !summary.contains(secret), "fill_secret redacted")?
+    let dom_val = match try sess.eval_str("document.getElementById('secret-input').value") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(dom_val == secret, "fill_secret dom")?
+
+    let pdf = match try sess.print_pdf() { .Ok(p) => p, .Err(e) => fail gate_fail(e.message) }
+    gate_assert(pdf.len() > 500u64 && pdf[0u64] == '%' && pdf[1u64] == 'P' && pdf[2u64] == 'D' && pdf[3u64] == 'F' && pdf[4u64] == '-', "pdf header")?
+    "desktop=1440x900 mobile=390x844 pdf=${pdf.len()}B refs=${aria.refs.len()}"
+}
+
+priv fn live_gate_case_cdp() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { GateFail } {
+    let bin = gate_require_browser("live-cdp")?
+    gate_assert(!bin.is_empty(), "empty browser path")?
+    let (listener, port) = gate_bind_loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    let td = gate_mk_temp_dir("bk-gate-cdp-")?
+    defer { let _ = try std.sys.Fs.remove_tree(td) }
+
+    scope {
+        let srv = fork { gate_serve_pages(listener) }
+        let res = try {
+            let sess = gate_connect_cdp(td, "live_session")?
+            defer bloodkit.browser.CdpSession.close(move sess)
+            gate_verify_cdp_session(mut sess, "http://127.0.0.1:${port}/page1", td)?
+        }
+        gate_signal_shutdown(port)
+        let _ = std.tasks.Task.join(move srv)
+        res?
+    }
+}
+
+priv fn live_gate_case_warm_pool() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { GateFail } {
+    let _ = gate_require_browser("warm-pool")?
+    let (listener, port) = gate_bind_loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    let td = gate_mk_temp_dir("bk-gate-pool-")?
+    defer { let _ = try std.sys.Fs.remove_tree(td) }
+
+    scope {
+        let srv = fork { gate_serve_pages(listener) }
+        let res = try {
+            let pool = bloodkit.browser.BrowserPool.new(bloodkit.browser.BrowserLaunchOpts {
+                profile_base_dir: td.clone(),
+                profile_name: "warm_pool",
+                headless: true,
+                no_sandbox: true,
+                allow_loopback: true,
+                timeout_ms: 15_000i64,
+            })
+            defer bloodkit.browser.BrowserPool.close(move pool)
+            gate_assert((try pool.capture_png("http://169.254.169.254/", 800u32, 600u32, false)) is .Err(bloodkit.browser.BrowserError { code: "ssrf_blocked", .. }), "pool ssrf")?
+            gate_assert(pool.stats().launches == 0u64, "zero launches after ssrf")?
+
+            let png1 = match try pool.capture_png("http://127.0.0.1:${port}/page1", 1280u32, 720u32, false) { .Ok(p) => p, .Err(e) => fail gate_fail(e.message) }
+            let info1 = match try bloodkit.visual.inspect_png_bytes(png1.view_of()) { .Ok(i) => i, .Err(_) => fail gate_fail("png1 inspect") }
+            gate_assert(info1.width == 1280u32 && info1.height == 720u32, "png1 dims")?
+
+            let title2 = match try pool.eval_on_url("http://127.0.0.1:${port}/page2", "document.title") { .Ok(t) => t, .Err(e) => fail gate_fail(e.message) }
+            gate_assert(title2 == "BloodKit Warm Page 2", "page2 title")?
+
+            let png2 = match try pool.capture_png("http://127.0.0.1:${port}/page2", 390u32, 844u32, false) { .Ok(p) => p, .Err(e) => fail gate_fail(e.message) }
+            let info2 = match try bloodkit.visual.inspect_png_bytes(png2.view_of()) { .Ok(i) => i, .Err(_) => fail gate_fail("png2 inspect") }
+            gate_assert(info2.width == 390u32 && info2.height == 844u32, "png2 dims")?
+
+            let st = pool.stats()
+            gate_assert(st.launches == 1u64 && st.reuses == 2u64 && st.respawns == 0u64 && st.pages_served == 3u64, "pool reuse stats")?
+            "launches=${st.launches} reuses=${st.reuses} pages=${st.pages_served}"
+        }
+        gate_signal_shutdown(port)
+        let _ = std.tasks.Task.join(move srv)
+        res?
+    }
+}
+
+priv fn live_gate_case_eval_and_capture() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { GateFail } {
+    let _ = gate_require_browser("cl-6d10-browser")?
+    let (listener, port) = gate_bind_loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    let td = gate_mk_temp_dir("bk-gate-cl6d10-")?
+    defer { let _ = try std.sys.Fs.remove_tree(td) }
+
+    scope {
+        let srv = fork { gate_serve_eval_cap(listener) }
+        let res = try {
+            let pool = bloodkit.browser.BrowserPool.new(bloodkit.browser.BrowserLaunchOpts {
+                profile_base_dir: td.clone(),
+                profile_name: "eval_and_capture",
+                headless: true,
+                no_sandbox: true,
+                allow_loopback: true,
+                timeout_ms: 15_000i64,
+            })
+            defer bloodkit.browser.BrowserPool.close(move pool)
+
+            let ssrf_err = try pool.eval_and_capture("http://169.254.169.254/", "document.title", true, 1280u32, 800u32, false)
+            gate_assert(ssrf_err is .Err(bloodkit.browser.BrowserError { code: "ssrf_blocked", .. }), "eval_cap ssrf")?
+            let vp_err = try pool.eval_and_capture("http://127.0.0.1:${port}/eval-cap", "document.title", true, 0u32, 0u32, false)
+            gate_assert(vp_err is .Err(bloodkit.browser.BrowserError { code: "invalid_viewport", .. }), "eval_cap viewport")?
+            gate_assert(pool.stats().launches == 0u64, "zero launches before valid call")?
+
+            let page = match try pool.eval_and_capture("http://127.0.0.1:${port}/eval-cap", "document.title", true, 1280u32, 800u32, false) {
+                .Ok(p) => p
+                .Err(e) => fail gate_fail(e.message)
+            }
+            gate_assert(page.final_url.contains("/eval-cap") && page.eval_value == "BloodKit Eval And Capture", "eval_cap title")?
+            let info = match try bloodkit.visual.inspect_png_bytes(page.png.view_of()) { .Ok(i) => i, .Err(_) => fail gate_fail("eval_cap png") }
+            gate_assert(info.width == 1280u32 && info.height == 800u32, "eval_cap dims")?
+            let st = pool.stats()
+            gate_assert(st.pages_served == 1u64 && st.launches == 1u64 && st.reuses == 0u64, "eval_cap stats")?
+            "png=${info.width}x${info.height} (${page.png.len()}B)"
+        }
+        gate_signal_shutdown(port)
+        let hits = std.tasks.Task.join(move srv)
+        let summary = res?
+        gate_assert(hits is .Ok(1u64), "eval_cap expected 1 HTTP hit")?
+        summary
+    }
+}
+
+priv fn gate_fence_fixture_body(path: str, port: u16, probe_port: u16) -> (u16, str, str) {
+    let html = "text/html; charset=utf-8"
+    if path == "/app" {
+        return (200u16, html, "<!doctype html><html><head><title>shell</title></head><body><div id=\"out\">shell</div><script src=\"/app.js\"></script></body></html>")
+    }
+    if path == "/app.js" {
+        return (200u16, "application/javascript", "document.getElementById('out').textContent='hydrated-by-script';window.addEventListener('load',function(){fetch('/data.json').then(function(r){return r.json()}).then(function(j){document.title=j.t})});")
+    }
+    if path == "/data.json" { return (200u16, "application/json", "{\"t\":\"late-xhr-ok\"}") }
+    if path == "/secret" { return (200u16, html, "<html><body>TOPSECRET-INTERNAL</body></html>") }
+    if path == "/redir-mapped" { return (302u16, "http://[::ffff:127.0.0.1]:${port}/secret", "") }
+    if path == "/redir-hex" { return (302u16, "http://0x0a000005:${port}/secret", "") }
+    if path == "/redir-rebind" { return (302u16, "http://rebind.example.org:${port}/secret", "") }
+    if path == "/probe" {
+        return (200u16, html, "<!doctype html><html><body><img src=\"http://[::ffff:127.0.0.1]:${probe_port}/img.png\"><img src=\"http://rebind.example.org:${probe_port}/img2.png\"><script>try{new WebSocket('ws://127.0.0.1:${probe_port}/ws')}catch(e){}</script>probe</body></html>")
+    }
+    (404u16, "text/plain", "not found")
+}
+
+priv fn gate_serve_fence(listener: std.os.Fd, port: u16, probe_port: u16) needs { std.sys.Net } {
+    loop {
+        let .Some((conn, txt)) = move gate_accept_req(listener, 2048u64) else { break }
+        let path = gate_req_path(txt)
+        let (status, ctype_or_loc, body) = gate_fence_fixture_body(path, port, probe_port)
+        let resp = if status == 302u16 {
+            "HTTP/1.1 302 Found\r\nLocation: ${ctype_or_loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        } else {
+            gate_http_resp("${status} OK", ctype_or_loc, "", body)
+        }
+        gate_send_text_and_close(move conn, resp)
+        if path == "/shutdown" { break }
+    }
+}
+
+priv fn gate_probe_leaked(probe: std.os.Fd) -> bool needs { std.sys.Net } {
+    match move try std.sys.Net.accept(probe) {
+        .Ok(c) => {
+            std.sys.Net.close_quiet(move c)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn gate_run_fence_checks(
+    td: str,
+    base: str,
+    probe: std.os.Fd,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { GateFail } {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("rebind.example.org", ["10.0.0.5"])
+        let sess = gate_connect_cdp(td, "fence")?
+        defer bloodkit.browser.CdpSession.close(move sess)
+
+        let landed = match try sess.goto("${base}/app") { .Ok(u) => u, .Err(e) => fail gate_fail(e.message) }
+        gate_assert(landed == "${base}/app", "fence /app")?
+        let out_txt = match try sess.eval_str("document.getElementById('out').textContent") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+        let doc_title = match try sess.eval_str("document.title") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+        gate_assert(out_txt == "hydrated-by-script" && doc_title == "late-xhr-ok" && sess.fence.fetched >= 3u64, "fence hydrate+xhr")?
+
+        for hop in ["/redir-mapped", "/redir-hex", "/redir-rebind"] {
+            let r = try sess.goto("${base}${hop}")
+            gate_assert(r is .Err(bloodkit.browser.BrowserError { code: "ssrf_blocked", .. }), "hop blocked ${hop}")?
+            let html = match try sess.eval_str("document.documentElement.outerHTML") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+            gate_assert(!html.contains("TOPSECRET"), "no secret leak ${hop}")?
+        }
+        gate_assert(sess.fence.blocked >= 3u64, "blocked >= 3")?
+
+        let _ = match try sess.goto("${base}/probe") { .Ok(u) => u, .Err(e) => fail gate_fail(e.message) }
+        std.time.sleep(std.time.millis(300i64))
+        gate_assert(!gate_probe_leaked(probe), "probe connection leaked")?
+        "fetched=${sess.fence.fetched} blocked=${sess.fence.blocked}"
+    }
+}
+
+priv fn live_gate_case_cdp_fence() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { GateFail } {
+    let _ = gate_require_browser("cdp-fence")?
+    let (listener, port) = gate_bind_loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    let (probe, probe_port) = gate_bind_probe()?
+    defer std.sys.Net.close_quiet(move probe)
+    let td = gate_mk_temp_dir("bk-gate-fence-")?
+    defer { let _ = try std.sys.Fs.remove_tree(td) }
+
+    scope {
+        let srv = fork { gate_serve_fence(listener, port, probe_port) }
+        let res = try gate_run_fence_checks(td, "http://127.0.0.1:${port}", probe)
+        gate_signal_shutdown(port)
+        let _ = std.tasks.Task.join(move srv)
+        res?
+    }
+}
+
+priv fn gate_png_2x3() -> Vec<u8> {
+    [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8, 0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x03u8,
+        0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x36u8, 0x88u8, 0x49u8,
+        0xd6u8, 0x00u8, 0x00u8, 0x00u8, 0x1du8, 0x49u8, 0x44u8, 0x41u8,
+        0x54u8, 0x78u8, 0x9cu8, 0x63u8, 0xf8u8, 0xcfu8, 0xd0u8, 0xf0u8,
+        0xafu8, 0x9eu8, 0x91u8, 0x41u8, 0x40u8, 0xc1u8, 0xc0u8, 0x21u8,
+        0x20u8, 0x81u8, 0xa1u8, 0x73u8, 0xf5u8, 0xd9u8, 0xf7u8, 0x0cu8,
+        0xffu8, 0x01u8, 0x50u8, 0x1bu8, 0x08u8, 0x3du8, 0x0fu8, 0x4au8,
+        0x0du8, 0x38u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x49u8, 0x45u8,
+        0x4eu8, 0x44u8, 0xaeu8, 0x42u8, 0x60u8, 0x82u8,
+    ]
+}
+
+priv fn gate_send_bin_resp(conn: std.os.Fd, status: u16, ctype: str, body: [u8]) needs { std.sys.Net } {
+    let head = "HTTP/1.1 ${status} OK\r\nContent-Type: ${ctype}\r\nContent-Length: ${body.len}\r\nConnection: close\r\n\r\n"
+    let out = std.bytes.Bytes.with_capacity(head.len() + body.len)
+    out.push_str(head)
+    out.push_bytes(body)
+    let _ = try std.sys.Net.send(conn, out.view_of())
+}
+
+priv fn gate_serve_bin_fence(listener: std.os.Fd, probe_port: u16) needs { std.sys.Net } {
+    let png = gate_png_2x3()
+    let blob: Vec<u8> = [0x00u8, 0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x80u8, 0xffu8, 0xfeu8, 0xc0u8, 0xafu8, 0x01u8, 0x7fu8]
+    let page = "<!doctype html><html><head><style>@font-face{font-family:'FencedBin';src:url('/font.woff2') format('woff2');}body{font-family:'FencedBin',sans-serif;}</style></head><body><p>bin</p><img id=\"ok-img\" src=\"/logo.png\"><img id=\"bad-img\" src=\"/redir-img-rebind\"><img id=\"bad-img-mapped\" src=\"/redir-img-mapped\"><div id=\"blob-hex\">pending</div><script>fetch('/asset.woff2').then(function(r){return r.arrayBuffer()}).then(function(buf){var a=new Uint8Array(buf);var h=[];for(var i=0;i<a.length;i++){h.push(a[i].toString(16).padStart(2,'0'))}document.getElementById('blob-hex').textContent=h.join(',')});</script></body></html>"
+    loop {
+        let .Some((conn, txt)) = move gate_accept_req(listener, 2048u64) else { break }
+        let path = gate_req_path(txt)
+        if path == "/binary-page" {
+            let bs: [u8] = page
+            gate_send_bin_resp(conn, 200u16, "text/html; charset=utf-8", bs)
+        } else if path == "/logo.png" {
+            gate_send_bin_resp(conn, 200u16, "image/png", png.view_of())
+        } else if path == "/asset.woff2" || path == "/font.woff2" {
+            gate_send_bin_resp(conn, 200u16, "font/woff2", blob.view_of())
+        } else if path == "/redir-img-rebind" {
+            let r = "HTTP/1.1 302 Found\r\nLocation: http://rebind.example.org:${probe_port}/logo.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let rbs: [u8] = r
+            let _ = try std.sys.Net.send(conn, rbs)
+        } else if path == "/redir-img-mapped" {
+            let r = "HTTP/1.1 302 Found\r\nLocation: http://[::ffff:127.0.0.1]:${probe_port}/logo.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let rbs: [u8] = r
+            let _ = try std.sys.Net.send(conn, rbs)
+        } else {
+            let nf: [u8] = "not found"
+            gate_send_bin_resp(conn, 404u16, "text/plain", nf)
+        }
+        std.sys.Net.close_quiet(move conn)
+        if path == "/shutdown" { break }
+    }
+}
+
+priv fn gate_run_bin_fence_checks(
+    td: str,
+    base: str,
+    probe: std.os.Fd,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { GateFail } {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("rebind.example.org", ["10.0.0.5"])
+        let sess = gate_connect_cdp(td, "fence-bin")?
+        defer bloodkit.browser.CdpSession.close(move sess)
+
+        let landed = match try sess.goto("${base}/binary-page") { .Ok(u) => u, .Err(e) => fail gate_fail(e.message) }
+        gate_assert(landed == "${base}/binary-page", "binary-page landed")?
+        let ok_dims = match try sess.eval_str("var i=document.getElementById('ok-img'); i.complete + ':' + i.naturalWidth + 'x' + i.naturalHeight") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+        gate_assert(ok_dims == "true:2x3", "png 2x3 dims")?
+        let hex_got = match try sess.eval_str("document.getElementById('blob-hex').textContent") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+        gate_assert(hex_got == "00,89,50,4e,47,80,ff,fe,c0,af,01,7f", "binary blob hex")?
+
+        let bad1 = match try sess.eval_str("String(document.getElementById('bad-img').naturalWidth)") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+        let bad2 = match try sess.eval_str("String(document.getElementById('bad-img-mapped').naturalWidth)") { .Ok(s) => s, .Err(e) => fail gate_fail(e.message) }
+        gate_assert(bad1 == "0" && bad2 == "0" && sess.fence.blocked >= 2u64, "bad img blocked")?
+        gate_assert(!gate_probe_leaked(probe), "bin probe leaked")?
+        "dims=${ok_dims} fetched=${sess.fence.fetched} blocked=${sess.fence.blocked}"
+    }
+}
+
+priv fn live_gate_case_cdp_fence_bin() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } fails { GateFail } {
+    let _ = gate_require_browser("cdp-fence-bin")?
+    let (listener, port) = gate_bind_loopback()?
+    defer std.sys.Net.close_quiet(move listener)
+    let (probe, probe_port) = gate_bind_probe()?
+    defer std.sys.Net.close_quiet(move probe)
+    let td = gate_mk_temp_dir("bk-gate-fence-bin-")?
+    defer { let _ = try std.sys.Fs.remove_tree(td) }
+
+    scope {
+        let srv = fork { gate_serve_bin_fence(listener, probe_port) }
+        let res = try gate_run_bin_fence_checks(td, "http://127.0.0.1:${port}", probe)
+        gate_signal_shutdown(port)
+        let _ = std.tasks.Task.join(move srv)
+        res?
+    }
+}

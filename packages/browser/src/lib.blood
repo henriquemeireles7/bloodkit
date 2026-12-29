@@ -249,7 +249,13 @@ pub fn low_memory_chromium_args(
     args.push("--disable-gpu")
     args.push("--disable-dev-shm-usage")
     args.push("--no-first-run")
+    args.push("--no-default-browser-check")
+    args.push("--mute-audio")
     args.push("--disable-extensions")
+    args.push("--disable-sync")
+    args.push("--disable-translate")
+    args.push("--disable-default-apps")
+    args.push("--disable-component-update")
     args.push("--disable-background-networking")
     args.push("--renderer-process-limit=2")
     args

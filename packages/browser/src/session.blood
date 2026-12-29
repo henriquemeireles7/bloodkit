@@ -91,6 +91,7 @@ priv fn poll_devtools_active_port(
 ) -> DevToolsPortInfo needs { std.sys.Fs, std.sys.Clock } fails { BrowserError } {
     let port_file = std.path.join(profile_dir, "DevToolsActivePort")
     let deadline = now_ms() + timeout_ms
+    let polls: u64 = 0u64
     while now_ms() < deadline {
         let txt_opt: Option<str> = try std.sys.Fs.read_text(port_file)
         if txt_opt is .Some(txt) {
@@ -98,7 +99,9 @@ priv fn poll_devtools_active_port(
                 return info
             }
         }
-        std.time.sleep(std.time.millis(15i64))
+        let step_ms = if polls < 25u64 { 2i64 } else { 10i64 }
+        std.time.sleep(std.time.millis(step_ms))
+        polls += 1u64
     }
     fail browser_err("launch_timeout", "timed out waiting for DevToolsActivePort in ${profile_dir}")
 }
@@ -442,7 +445,7 @@ priv fn attach_fresh_page_target(
     sess.target_id = tid
     sess.session_id = sid
     if !prev_tid.is_empty() {
-        let _closed = try cdp_send_and_wait(
+        let _closed = try cdp_send_only(
             mut sess,
             "",
             "Target.closeTarget",
@@ -450,11 +453,13 @@ priv fn attach_fresh_page_target(
         )
     }
     sess.paused.clear()
-    let _p = try cdp_send_and_wait(mut sess, sess.session_id, "Page.enable", "{}")
-    let _r = try cdp_send_and_wait(mut sess, sess.session_id, "Runtime.enable", "{}")
+    let _p = try cdp_send_only(mut sess, sess.session_id, "Page.enable", "{}")
     if sess.network is .Fenced {
+        let _r = try cdp_send_only(mut sess, sess.session_id, "Runtime.enable", "{}")
         // Fail closed: a fenced page that cannot intercept requests is never used.
         let _f = cdp_send_and_wait(mut sess, sess.session_id, "Fetch.enable", FENCE_FETCH_PATTERNS)?
+    } else {
+        let _r = try cdp_send_and_wait(mut sess, sess.session_id, "Runtime.enable", "{}")
     }
 }
 

@@ -7,6 +7,8 @@ Package {
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "bloodkit.sqlite", caps: [.Fs, .Clock, .Random, .Stdio] }
         Dep { name: "bloodkit.mcp", caps: [.Stdio] }
+        Dep { name: "bloodkit.browser", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
+        Dep { name: "bloodkit.visual", caps: [.Fs] }
         Dep { name: "bloodkit.crawl", caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler] }
     ]
 }

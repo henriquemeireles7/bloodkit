@@ -131,7 +131,9 @@
         "blood-toolchain.toml",
         "packages/http/",
         "packages/browser/",
-        "packages/crawl/"
+        "packages/visual/",
+        "packages/crawl/",
+        "packages/crawl-cli/"
       ],
       "timeout_s": 2700,
       "min_tests": 7
