@@ -1,0 +1,310 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Head-Guard & Deferred Async Response Handoff for Non-Blocking Poll Server
+// ---------------------------------------------------------------------------
+
+/// Stable handle for a deferred HTTP connection owned by `DeferredHub`.
+@derive(Copy, Eq, Show)
+pub struct DeferredId {
+    pub raw: u64
+}
+
+/// Dispatch decision returned by an async poll-loop handler.
+/// Return `.Reply(res)` to respond immediately, or `.Defer` to hold the
+/// connection open and resolve it later from `tick` via `DeferredHub`.
+@derive(Eq, Show)
+pub enum PollDispatch {
+    Reply(HttpResponse),
+    Defer,
+}
+
+priv struct DeferredEntry {
+    id: DeferredId
+    conn: ConnState
+    peer_eof: bool = false
+}
+
+priv struct ReadyReply {
+    conn: ConnState
+    res: HttpResponse
+}
+
+/// Controller passed to `tick` in `serve_poll_loop_ctx_async*` to resolve,
+/// abort, or monitor deferred connections without stalling other HTTP traffic.
+pub struct DeferredHub {
+    priv entries: Vec<DeferredEntry> = []
+    priv ready_replies: Vec<ReadyReply> = []
+    priv aborted: Vec<ConnState> = []
+    priv max_read: u64 = 0u64
+    priv next_tick_ms: i64 = 0i64
+    priv next_id: u64 = 1u64
+}
+
+priv fn deferred_index(list: [DeferredEntry], id: DeferredId) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < list.len {
+        if list[i].id.raw == id.raw { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn pop_deferred_at(mut list: Vec<DeferredEntry>, idx: u64) -> Option<DeferredEntry> {
+    let n = list.len()
+    if idx >= n { return .None }
+    let last_opt: Option<DeferredEntry> = try { .Some(list.pop()?) } catch { std.NotFound { .. } => .None }
+    let .Some(last) = move last_opt else { return .None }
+    if idx == n - 1u64 { return .Some(move last) }
+    .Some(std.mem.replace(mut list[idx], move last))
+}
+
+/// Returns the number of currently pending deferred connections.
+pub fn DeferredHub.active_count(h: DeferredHub) -> u64 {
+    h.entries.len()
+}
+
+/// Overrides the sleep budget before the next `tick` call (`ms > 0` sets a custom
+/// interval in milliseconds; `ms <= 0` reverts to the loop's default interval).
+pub fn DeferredHub.set_next_tick_ms(mut h: DeferredHub, ms: i64) {
+    h.next_tick_ms = if ms > 0i64 { ms } else { 0i64 }
+}
+
+/// Queues `res` to be flushed asynchronously onto deferred connection `id`
+/// using the poll engine's non-blocking writer (preserving keep-alive and
+/// any pipelined unread bytes). Returns `false` if `id` is unknown or already closed.
+pub fn DeferredHub.complete(mut h: DeferredHub, id: DeferredId, move res: HttpResponse) -> bool {
+    let .Some(idx) = deferred_index(h.entries.view_of(), id) else { return false }
+    let .Some(entry) = pop_deferred_at(mut h.entries, idx) else { return false }
+    h.ready_replies.push(ReadyReply { conn: move entry.conn, res: move res })
+    true
+}
+
+/// Closes deferred connection `id` cleanly without sending an HTTP response
+/// (for example when `is_peer_alive` reported that the client hung up).
+pub fn DeferredHub.abort(mut h: DeferredHub, id: DeferredId) -> bool {
+    let .Some(idx) = deferred_index(h.entries.view_of(), id) else { return false }
+    let .Some(entry) = pop_deferred_at(mut h.entries, idx) else { return false }
+    h.aborted.push(move entry.conn)
+    true
+}
+
+/// Non-blockingly probes whether deferred client `id` is still connected,
+/// buffering any pipelined bytes up to `max_read`.
+/// - For `Connection: close` clients, a clean EOF (write-side half-close) is
+///   treated as alive so the client can still receive its deferred response.
+/// - For keep-alive clients, EOF means the client hung up (`false`).
+/// - Socket errors/resets always return `false`.
+pub fn DeferredHub.is_peer_alive(mut h: DeferredHub, id: DeferredId) -> bool needs { std.sys.Net } {
+    let .Some(idx) = deferred_index(h.entries.view_of(), id) else { return false }
+    if h.entries[idx].peer_eof { return true }
+    if h.entries[idx].conn.buf_off > 0u64 {
+        let off = h.entries[idx].conn.buf_off
+        consume_prefix(mut h.entries[idx].conn.buf, off)
+        h.entries[idx].conn.buf_off = 0u64
+    }
+    let cur_len = h.entries[idx].conn.buf.len()
+    if cur_len >= h.max_read { return true }
+    let want = std.num.min(4_096u64, h.max_read - cur_len)
+    let raw = h.entries[idx].conn.raw
+    match recv_once_raw(raw, mut h.entries[idx].conn.buf, want) {
+        .Got { .. } => true
+        .WouldBlock => true
+        .Eof => {
+            if h.entries[idx].conn.last_req_keep_alive {
+                false
+            } else {
+                h.entries[idx].peer_eof = true
+                true
+            }
+        }
+        .Failed => false
+    }
+}
+
+@inline
+priv fn poll_engine_next_deferred_id(mut eng: PollEngine) -> DeferredId {
+    let id = eng.deferrals.next_id
+    eng.deferrals.next_id += 1u64
+    DeferredId { raw: id }
+}
+
+priv fn poll_engine_defer_conn(
+    mut eng: PollEngine,
+    move c: ConnState,
+    id: DeferredId,
+) needs { std.sys.Poll } {
+    if c.registered {
+        try { std.sys.Poll.deregister(mut eng.p, c.raw)? } catch { std.sys.IoError { .. } => () }
+        c.registered = false
+    }
+    c.has_ready_buffered = false
+    c.read_deadline_ms = 0i64
+    eng.deferrals.entries.push(DeferredEntry { id: id, conn: move c, peer_eof: false })
+    if eng.deferrals.next_tick_ms == 0i64 {
+        eng.deferrals.next_tick_ms = 1i64
+    }
+}
+
+priv fn poll_engine_drain_deferrals(mut eng: PollEngine) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if eng.deferrals.aborted.is_empty() && eng.deferrals.ready_replies.is_empty() { return }
+    eng.tick_now = mono_ms()
+    let aborted = std.mem.replace(mut eng.deferrals.aborted, [])
+    for c in move aborted {
+        close_conn_raw(mut eng.p, c.raw, c.registered)
+    }
+    let replies = std.mem.replace(mut eng.deferrals.ready_replies, [])
+    for rr in move replies {
+        let ReadyReply { conn, res } = move rr
+        conn.steps_left = MAX_READ_STEPS_PER_TICK
+        poll_engine_finish_response(mut eng, move conn, move res)
+    }
+}
+
+@inline
+priv fn poll_engine_effective_tick_ms(eng: PollEngine) -> i64 {
+    if eng.deferrals.next_tick_ms > 0i64 { return eng.deferrals.next_tick_ms }
+    if !eng.deferrals.entries.is_empty() {
+        return if eng.tick_ms > 0i64 { std.num.min(eng.tick_ms, 10i64) } else { 10i64 }
+    }
+    eng.tick_ms
+}
+
+priv fn close_all_deferred(mut p: std.sys.Poller, move hub: DeferredHub) needs { std.sys.Net, std.sys.Poll } {
+    for e in hub.entries.view_of() {
+        if e.conn.registered {
+            try { std.sys.Poll.deregister(mut p, e.conn.raw)? } catch { std.sys.IoError { .. } => () }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(e.conn.raw))
+    }
+    for rr in hub.ready_replies.view_of() {
+        if rr.conn.registered {
+            try { std.sys.Poll.deregister(mut p, rr.conn.raw)? } catch { std.sys.IoError { .. } => () }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(rr.conn.raw))
+    }
+    for c in hub.aborted.view_of() {
+        if c.registered {
+            try { std.sys.Poll.deregister(mut p, c.raw)? } catch { std.sys.IoError { .. } => () }
+        }
+        std.sys.Net.close_quiet(std.os.from_raw(c.raw))
+    }
+}
+
+/// Non-blocking std.sys.Poll server loop with a custom pre-body `head_guard` hook.
+/// Runs `is_safe_request_path` and size limits fail-closed, then invokes `head_guard`
+/// in place of the default Host/CSRF check before reading the body or sending `100 Continue`.
+/// Call `default_head_guard(head, cfg)` inside `head_guard` if standard Host/CSRF checks are desired.
+@inline
+pub fn serve_poll_loop_ctx_guarded_bounded<C>(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    max_requests: u64,
+    mut ctx: C,
+    head_guard: |C, HttpHead| -> HeadDecision from { head_guard },
+    handler: |mut C, move HttpRequest| -> HttpResponse from { handler },
+    tick: |mut C| -> () from { tick },
+    tick_ms: i64,
+) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(eng) = move poll_engine_open_opts(listener, cfg, max_requests, tick_ms, true) else {
+        return ServeStats {}
+    }
+    loop {
+        let ready: Option<(ConnState, HttpRequest)> = match move poll_engine_step(mut eng, listener) {
+            .GuardHead { conn } => {
+                let raw = conn.raw
+                let reg = conn.registered
+                match move head_guard(ctx, conn.head) {
+                    .Allow => poll_engine_allow_head_fast(mut eng, move conn)
+                    .Reject(err_res) => {
+                        poll_engine_reject_head_raw(mut eng, raw, reg, move err_res)
+                        .None
+                    }
+                }
+            }
+            .Dispatch { conn, req } => .Some((move conn, move req))
+            .Tick => { tick(mut ctx); .None }
+            .Done => break
+        }
+        if move ready is .Some((conn, req)) {
+            let res = handler(mut ctx, move req)
+            poll_engine_finish_response(mut eng, move conn, move res)
+        }
+    }
+    poll_engine_finish(move eng, listener)
+}
+
+/// Unbounded variant of `serve_poll_loop_ctx_guarded_bounded` (`max_requests == 0`).
+@inline
+pub fn serve_poll_loop_ctx_guarded<C>(
+    listener: std.os.Fd, cfg: ServerConfig, mut ctx: C,
+    head_guard: |C, HttpHead| -> HeadDecision from { head_guard },
+    handler: |mut C, move HttpRequest| -> HttpResponse from { handler },
+    tick: |mut C| -> () from { tick }, tick_ms: i64,
+) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    serve_poll_loop_ctx_guarded_bounded(listener, cfg, 0u64, mut ctx, head_guard, handler, tick, tick_ms)
+}
+
+/// Non-blocking std.sys.Poll server loop with both pre-body `head_guard` and
+/// deferred async response handoff via `DeferredHub`.
+/// Handlers receive a pre-assigned `DeferredId` and return `.Reply(res)` for
+/// immediate replies or `.Defer` to resolve later from `tick(mut ctx, mut hub)`.
+/// `head_guard` runs right after fail-closed framing/path/size validation (in place of
+/// the default Host/CSRF check) and before `100 Continue` or body reads.
+@inline
+pub fn serve_poll_loop_ctx_async_bounded<C>(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    max_requests: u64,
+    mut ctx: C,
+    head_guard: |C, HttpHead| -> HeadDecision from { head_guard },
+    handler: |mut C, move HttpRequest, DeferredId| -> PollDispatch from { handler },
+    tick: |mut C, mut DeferredHub| -> () from { tick },
+    tick_ms: i64,
+) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let .Some(eng) = move poll_engine_open_opts(listener, cfg, max_requests, tick_ms, true) else {
+        return ServeStats {}
+    }
+    loop {
+        let ready: Option<(ConnState, HttpRequest)> = match move poll_engine_step(mut eng, listener) {
+            .GuardHead { conn } => {
+                let raw = conn.raw
+                let reg = conn.registered
+                match move head_guard(ctx, conn.head) {
+                    .Allow => poll_engine_allow_head_fast(mut eng, move conn)
+                    .Reject(err_res) => {
+                        poll_engine_reject_head_raw(mut eng, raw, reg, move err_res)
+                        .None
+                    }
+                }
+            }
+            .Dispatch { conn, req } => .Some((move conn, move req))
+            .Tick => {
+                eng.deferrals.next_tick_ms = 0i64
+                tick(mut ctx, mut eng.deferrals)
+                poll_engine_drain_deferrals(mut eng)
+                .None
+            }
+            .Done => break
+        }
+        if move ready is .Some((conn, req)) {
+            let did = poll_engine_next_deferred_id(mut eng)
+            match move handler(mut ctx, move req, did) {
+                .Reply(res) => poll_engine_finish_response(mut eng, move conn, move res)
+                .Defer => poll_engine_defer_conn(mut eng, move conn, did)
+            }
+        }
+    }
+    poll_engine_finish(move eng, listener)
+}
+
+/// Unbounded variant of `serve_poll_loop_ctx_async_bounded` (`max_requests == 0`).
+@inline
+pub fn serve_poll_loop_ctx_async<C>(
+    listener: std.os.Fd, cfg: ServerConfig, mut ctx: C,
+    head_guard: |C, HttpHead| -> HeadDecision from { head_guard },
+    handler: |mut C, move HttpRequest, DeferredId| -> PollDispatch from { handler },
+    tick: |mut C, mut DeferredHub| -> () from { tick }, tick_ms: i64,
+) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    serve_poll_loop_ctx_async_bounded(listener, cfg, 0u64, mut ctx, head_guard, handler, tick, tick_ms)
+}

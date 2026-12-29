@@ -29,8 +29,9 @@ priv struct ConnState {
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
     buf_off: u64 = 0u64
     have_head: bool = false
+    head_guarded: bool = false
     hdr_end: u64 = 0u64
-    head: ParsedHead = ParsedHead {}
+    head: HttpHead = HttpHead {}
     scanned_to: u64 = 0u64
     has_ready_buffered: bool = false
     last_req_keep_alive: bool = false
@@ -187,7 +188,7 @@ priv fn try_parse_head_incremental(
     mut scanned_to: u64,
     max_hdr: u64,
     max_body: u64,
-) -> Result<Option<(u64, ParsedHead)>, HttpResponse> {
+) -> Result<Option<(u64, HttpHead)>, HttpResponse> {
     let start = if scanned_to >= 3u64 { scanned_to - 3u64 } else { 0u64 }
     if find_crlf_crlf_from(buf, start) is .Some(pos) {
         if pos > max_hdr { return .Err(error_response(431u16, "Request headers too large")) }
@@ -196,13 +197,21 @@ priv fn try_parse_head_incremental(
         if (head.method == "GET" || head.method == "HEAD" || head.method == "TRACE") && head.content_length > 0u64 {
             return .Err(error_response(400u16, "Rejected body on GET/HEAD/TRACE request"))
         }
-        return .Ok(.Some((pos + 4u64, move head)))
+        return .Ok(.Some((pos + 4u64, parsed_head_to_http_head(move head))))
     }
     scanned_to = buf.len
     if buf.len > sat_add_u64(max_hdr, 3u64) {
         return .Err(error_response(431u16, "Request headers too large"))
     }
     .Ok(.None)
+}
+
+priv fn send_continue_if_needed(raw: i32, expect_100: bool, need_more_body: bool) needs { std.sys.Net } {
+    if !expect_100 || !need_more_body { return }
+    let wire: [u8] = "HTTP/1.1 100 Continue\r\n\r\n"
+    let fd = std.os.from_raw(raw)
+    let _sent = try std.sys.Net.send(fd, wire)
+    let _ = std.os.into_raw(move fd)
 }
 
 priv fn watch_conn(mut p: std.sys.Poller, mut c: ConnState, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {

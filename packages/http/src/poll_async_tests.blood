@@ -1,0 +1,499 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Tests for Form-Urlencoded Encoder (cl-a40c) & Head-Guard / Async Poll (cl-7544)
+// ---------------------------------------------------------------------------
+
+test "cl-a40c: url_encode_form, push_url_encode_form, and encode_form_pairs exact round-trip" {
+    // Unreserved RFC 3986 bytes stay verbatim
+    let unres = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    assert url_encode_form(unres) == unres
+    assert url_encode_form("") == ""
+
+    // Reserved, whitespace, UTF-8, and control bytes use uppercase %XX
+    assert url_encode_form("hello world+100%&=") == "hello%20world%2B100%25%26%3D"
+    assert url_encode_form("line_items[0][price]") == "line_items%5B0%5D%5Bprice%5D"
+    assert url_encode_form("caf\u{00e9}") == "caf%C3%A9"
+    assert url_encode_form("a\r\n\t\x00b") == "a%0D%0A%09%00b"
+
+    // Direct push into pre-allocated Bytes buffer
+    let buf = std.bytes.Bytes.with_capacity(64u64)
+    buf.push_str("prefix=")
+    push_url_encode_form(mut buf, "a+b c&d=e")
+    assert std.bytes.Bytes.into_str_lossy(move buf) == "prefix=a%2Bb%20c%26d%3De"
+
+    // Empty slice and empty key/value edge cases
+    let empty_pairs: Vec<(str, str)> = []
+    assert encode_form_pairs(empty_pairs.view_of()) == ""
+    assert parse_form_urlencoded("").len() == 0u64
+
+    let blank_pair: Vec<(str, str)> = [("", "")]
+    let enc_blank = encode_form_pairs(blank_pair.view_of())
+    assert enc_blank == "="
+    assert parse_form_urlencoded(enc_blank) == blank_pair
+
+    let two_blanks: Vec<(str, str)> = [("", ""), ("", "")]
+    assert encode_form_pairs(two_blanks.view_of()) == "=&="
+    assert parse_form_urlencoded("=&=") == two_blanks
+
+    let half_blanks: Vec<(str, str)> = [("k", ""), ("", "v")]
+    assert encode_form_pairs(half_blanks.view_of()) == "k=&=v"
+    assert parse_form_urlencoded("k=&=v") == half_blanks
+
+    // Stripe-style nested keys + tricky UTF-8 / control / separator values
+    let stripe_pairs: Vec<(str, str)> = [
+        ("mode", "subscription"),
+        ("line_items[0][price]", "price_123"),
+        ("line_items[0][quantity]", "1"),
+        ("metadata[note]", "hello world & 100% + a=b"),
+        ("metadata[utf8]", "caf\u{00e9} \u{65e5}\u{672c}\u{8a9e}"),
+        ("metadata[ctl]", "x\r\n\t\x00y"),
+        ("k=1&k+2%3", "v=1&v+2%3"),
+    ]
+    let encoded = encode_form_pairs(stripe_pairs.view_of())
+    assert encoded.starts_with("mode=subscription&line_items%5B0%5D%5Bprice%5D=price_123&line_items%5B0%5D%5Bquantity%5D=1&")
+    assert parse_form_urlencoded(encoded) == stripe_pairs
+}
+
+priv struct GuardTestCtx {
+    allowed_token: str = "Bearer allow-me"
+    allowed_ts_host: str = "mybox.tail12345.ts.net"
+    handler_calls: u64 = 0u64
+    saw_tailscale_user: str = ""
+}
+
+test "cl-7544: head_guard rejects before body read and allows custom Host/Origin + Expect 100-continue" {
+    // Unit check default_head_guard
+    let unit_cfg = ServerConfig { bind_host: "127.0.0.1", port: 8080u16, api_token: "sec123" }
+    let bad_host = HttpHead { method: "POST", path: "/x", host: "evil.example" }
+    assert default_head_guard(bad_host, unit_cfg) is .Reject(_)
+    let ok_head = HttpHead { method: "POST", path: "/x", host: "127.0.0.1:8080", origin: "https://other.example", auth_header: "Bearer sec123" }
+    assert default_head_guard(ok_head, unit_cfg) == .Allow
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig {
+            bind_host: "127.0.0.1",
+            port: port,
+            read_timeout_ms: 5_000i64,
+        }
+        let addr = loopback_addr(port)
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let ctx = GuardTestCtx {}
+                    let st = serve_poll_loop_ctx_guarded_bounded(
+                        listener,
+                        cfg,
+                        2u64,
+                        mut ctx,
+                        |c, head| {
+                            if head.auth_header != c.allowed_token {
+                                return .Reject(error_response(401u16, "Unauthorized head"))
+                            }
+                            if head.host == c.allowed_ts_host {
+                                if get_head_header(head, "X-Tailscale-User").is_empty() {
+                                    return .Reject(error_response(403u16, "Missing Tailscale identity"))
+                                }
+                                return .Allow
+                            }
+                            if is_allowed_host(head.host, port, "127.0.0.1", "") {
+                                .Allow
+                            } else {
+                                .Reject(error_response(403u16, "Untrusted host"))
+                            }
+                        },
+                        |mut c, move req| {
+                            c.handler_calls += 1u64
+                            let ts_user = get_header(req, "X-Tailscale-User")
+                            if !ts_user.is_empty() { c.saw_tailscale_user = ts_user }
+                            json_response(200u16, "{\"path\":\"${req.path}\",\"body\":\"${req.body}\",\"host\":\"${req.host}\"}")
+                        },
+                        |mut _c| (),
+                        0i64,
+                    )
+                    (st, ctx)
+                }
+            }
+
+            // 1) Unauthorized POST with Content-Length: 1000000 + Expect: 100-continue, NO body sent:
+            //    must reject immediately with 401 and NO 100 Continue!
+            let t0 = mono_ms()
+            let bad = must_connect(addr)
+            defer std.sys.Net.close_quiet(move bad)
+            must_send_str(
+                bad,
+                "POST /upload HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nExpect: 100-continue\r\nContent-Length: 1000000\r\n\r\n",
+            )
+            let resp_401 = recv_all_str(bad)
+            assert mono_ms() - t0 < 500i64
+            assert !resp_401.contains("100 Continue")
+            assert resp_401.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+
+            // 2) Authorized POST with Expect: 100-continue + custom Tailscale Host/Origin:
+            //    client waits for 100 Continue, then sends body and receives 200 OK
+            let c100 = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c100)
+            must_send_str(
+                c100,
+                "POST /upload HTTP/1.1\r\nHost: mybox.tail12345.ts.net\r\nOrigin: https://mybox.tail12345.ts.net\r\nAuthorization: Bearer allow-me\r\nX-Tailscale-User: henry@example.com\r\nExpect: 100-continue\r\nContent-Length: 11\r\nConnection: close\r\n\r\n",
+            )
+            let cont_buf = std.bytes.Bytes.with_capacity(64u64)
+            while cont_buf.len() < 25u64 {
+                let n = try { std.sys.Net.recv_upto(c100, mut cont_buf, 64u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 { break }
+            }
+            let cont_str = std.text.from_utf8_lossy(cont_buf.view_of())
+            assert cont_str == "HTTP/1.1 100 Continue\r\n\r\n"
+            must_send_str(c100, "hello-world")
+            must_shutdown_write(c100)
+            let resp_ok = recv_all_str(c100)
+            assert resp_ok.starts_with("HTTP/1.1 200 OK\r\n")
+            assert resp_ok.contains("\"body\":\"hello-world\"")
+            assert resp_ok.contains("\"host\":\"mybox.tail12345.ts.net\"")
+
+            // 3) Expect: 100-continue when body arrives in same packet -> direct 200 without 100 Continue
+            let same_pkt = must_connect(addr)
+            defer std.sys.Net.close_quiet(move same_pkt)
+            must_send_str(
+                same_pkt,
+                "POST /inline HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer allow-me\r\nExpect: 100-continue\r\nContent-Length: 4\r\nConnection: close\r\n\r\nping",
+            )
+            must_shutdown_write(same_pkt)
+            let resp_inline = recv_all_str(same_pkt)
+            assert !resp_inline.contains("100 Continue")
+            assert resp_inline.starts_with("HTTP/1.1 200 OK\r\n")
+            assert resp_inline.contains("\"body\":\"ping\"")
+
+            let joined = std.tasks.Task.join(move srv)
+            assert joined is .Ok(_)
+            if joined is .Ok((st, ctx)) {
+                assert st.served == 2u64
+                assert ctx.handler_calls == 2u64
+                assert ctx.saw_tailscale_user == "henry@example.com"
+                assert st.final_pending_write_bytes == 0u64
+            }
+        }
+    }
+}
+
+test "cl-7544: standard serve_poll_loop_ctx_bounded also sends 100 Continue when body is pending" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port }
+        let addr = loopback_addr(port)
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let count = 0u64
+                    serve_poll_loop_ctx_bounded(
+                        listener,
+                        cfg,
+                        1u64,
+                        mut count,
+                        |mut n, move req| {
+                            n += 1u64
+                            text_response(200u16, "got:${req.body}")
+                        },
+                        |mut _n| (),
+                        0i64,
+                    )
+                }
+            }
+
+            let c = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c)
+            must_send_str(
+                c,
+                "POST /std100 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nExpect: 100-continue\r\nContent-Length: 5\r\nConnection: close\r\n\r\n",
+            )
+            let cont_buf = std.bytes.Bytes.with_capacity(64u64)
+            while cont_buf.len() < 25u64 {
+                let n = try { std.sys.Net.recv_upto(c, mut cont_buf, 64u64)? } catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0u64 { break }
+            }
+            assert std.text.from_utf8_lossy(cont_buf.view_of()) == "HTTP/1.1 100 Continue\r\n\r\n"
+            must_send_str(c, "12345")
+            must_shutdown_write(c)
+            let resp = recv_all_str(c)
+            assert resp.starts_with("HTTP/1.1 200 OK\r\n") && resp.ends_with("\r\n\r\ngot:12345")
+            assert std.tasks.Task.join(move srv) is .Ok(st) && st.served == 1u64
+        }
+    }
+}
+
+priv struct DeferredJob {
+    id: DeferredId
+    ticks_left: u64
+    tag: str
+}
+
+priv struct AsyncTestCtx {
+    jobs: Vec<DeferredJob> = []
+    health_count: u64 = 0u64
+    ticks: u64 = 0u64
+    aborted_count: u64 = 0u64
+    saw_half_close_alive: bool = false
+}
+
+test "cl-7544: deferred /run stays non-blocking while /health answers fast, then completes and keeps keep-alive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig {
+            bind_host: "127.0.0.1",
+            port: port,
+            max_keepalive_requests: 10u64,
+            read_timeout_ms: 80i64,
+            idle_timeout_ms: 5_000i64,
+        }
+        let addr = loopback_addr(port)
+        scope {
+            // 1 deferred /run + 5 /health + 1 keep-alive /after = 7 requests
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let ctx = AsyncTestCtx {}
+                    let st = serve_poll_loop_ctx_async_bounded(
+                        listener,
+                        cfg,
+                        7u64,
+                        mut ctx,
+                        |_c, head| default_head_guard(head, cfg),
+                        |mut c, move req, did| {
+                            if req.path == "/run" {
+                                c.jobs.push(DeferredJob { id: did, ticks_left: 4u64, tag: req.body.clone() })
+                                return .Defer
+                            }
+                            if req.path == "/health" {
+                                c.health_count += 1u64
+                                return .Reply(json_response(200u16, "{\"ok\":true,\"h\":${c.health_count}}"))
+                            }
+                            .Reply(json_response(200u16, "{\"path\":\"${req.path}\"}"))
+                        },
+                        |mut c, mut hub| {
+                            c.ticks += 1u64
+                            let i = c.jobs.len()
+                            while i > 0u64 {
+                                i -= 1u64
+                                if c.jobs[i].ticks_left > 1u64 {
+                                    c.jobs[i].ticks_left -= 1u64
+                                    // Verify deferred connection still alive while pending
+                                    assert DeferredHub.is_peer_alive(mut hub, c.jobs[i].id)
+                                } else {
+                                    let j = c.jobs[i].clone()
+                                    let _ = try c.jobs.remove(i)
+                                    assert DeferredHub.complete(mut hub, j.id, json_response(200u16, "{\"ran\":\"${j.tag}\",\"ticks\":${c.ticks}}"))
+                                }
+                            }
+                            if DeferredHub.active_count(hub) > 0u64 {
+                                DeferredHub.set_next_tick_ms(mut hub, 30i64)
+                            }
+                        },
+                        500i64,
+                    )
+                    (st, ctx)
+                }
+            }
+
+            // Client 1 sends /run (deferred across 4 ticks ~100ms, longer than read_timeout_ms=80!)
+            let c1 = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c1)
+            let c1_carry = std.bytes.Bytes.with_capacity(1024u64)
+            must_send_str(c1, "POST /run HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 4\r\n\r\necho")
+
+            // While /run is pending, Client 2 sends 5 /health requests and each must answer immediately!
+            let c2 = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c2)
+            let c2_carry = std.bytes.Bytes.with_capacity(1024u64)
+            let h: u64 = 0u64
+            while h < 5u64 {
+                let t_h = mono_ms()
+                let conn_hdr = if h == 4u64 { "Connection: close\r\n" } else { "" }
+                must_send_str(c2, "GET /health HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${conn_hdr}\r\n")
+                let r = recv_one_http_response(c2, mut c2_carry)
+                let dt = mono_ms() - t_h
+                assert r.starts_with("HTTP/1.1 200 OK\r\n") && r.contains("\"ok\":true")
+                assert dt < 50i64
+                h += 1u64
+            }
+
+            // Client 1 receives the deferred /run response
+            let r_run = recv_one_http_response(c1, mut c1_carry)
+            assert r_run.starts_with("HTTP/1.1 200 OK\r\n")
+            assert r_run.contains("\"ran\":\"echo\"")
+            assert r_run.contains("Connection: keep-alive\r\n")
+
+            // Client 1 reuses the same keep-alive socket for a follow-up request!
+            must_send_str(c1, "GET /after HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            let r_after = recv_one_http_response(c1, mut c1_carry)
+            assert r_after.starts_with("HTTP/1.1 200 OK\r\n")
+            assert r_after.contains("\"path\":\"/after\"")
+
+            let joined = std.tasks.Task.join(move srv)
+            assert joined is .Ok(_)
+            if joined is .Ok((st, ctx)) {
+                assert st.served == 7u64
+                assert st.rejected_408 == 0u64
+                assert st.final_pending_write_bytes == 0u64
+                assert ctx.health_count == 5u64
+                assert ctx.ticks >= 4u64
+            }
+        }
+    }
+}
+
+test "cl-7544: DeferredHub is_peer_alive handles keep-alive hangup abort, Connection:close half-close, and pipelining" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig {
+            bind_host: "127.0.0.1",
+            port: port,
+            max_keepalive_requests: 10u64,
+            idle_timeout_ms: 5_000i64,
+        }
+        let addr = loopback_addr(port)
+        scope {
+            // 1 aborted KA (does not count toward served) + 1 half-closed close-conn + 1 deferred pipelined + 1 follow-up pipelined = 3 served
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    let ctx = AsyncTestCtx {}
+                    let st = serve_poll_loop_ctx_async_bounded(
+                        listener,
+                        cfg,
+                        3u64,
+                        mut ctx,
+                        |_c, head| default_head_guard(head, cfg),
+                        |mut c, move req, did| {
+                            if req.path == "/hangup" {
+                                c.jobs.push(DeferredJob { id: did, ticks_left: 50u64, tag: "hangup" })
+                                return .Defer
+                            }
+                            if req.path == "/halfclose" {
+                                c.jobs.push(DeferredJob { id: did, ticks_left: 3u64, tag: "halfclose" })
+                                return .Defer
+                            }
+                            if req.path == "/pipe1" {
+                                c.jobs.push(DeferredJob { id: did, ticks_left: 3u64, tag: "pipe1" })
+                                return .Defer
+                            }
+                            .Reply(text_response(200u16, "sync:${req.path}"))
+                        },
+                        |mut c, mut hub| {
+                            let i = c.jobs.len()
+                            while i > 0u64 {
+                                i -= 1u64
+                                let id = c.jobs[i].id
+                                let alive = DeferredHub.is_peer_alive(mut hub, id)
+                                if !alive {
+                                    let _ = try c.jobs.remove(i)
+                                    assert DeferredHub.abort(mut hub, id)
+                                    // Second abort/complete must fail cleanly
+                                    assert !DeferredHub.abort(mut hub, id)
+                                    assert !DeferredHub.complete(mut hub, id, text_response(200u16, "late"))
+                                    c.aborted_count += 1u64
+                                    continue
+                                }
+                                if c.jobs[i].tag == "halfclose" {
+                                    c.saw_half_close_alive = true
+                                }
+                                if c.jobs[i].ticks_left > 1u64 {
+                                    c.jobs[i].ticks_left -= 1u64
+                                } else {
+                                    let j = c.jobs[i].clone()
+                                    let _ = try c.jobs.remove(i)
+                                    assert DeferredHub.complete(mut hub, j.id, text_response(200u16, "done:${j.tag}"))
+                                }
+                            }
+                            if DeferredHub.active_count(hub) > 0u64 {
+                                DeferredHub.set_next_tick_ms(mut hub, 10i64)
+                            }
+                        },
+                        20i64,
+                    )
+                    (st, ctx)
+                }
+            }
+
+            // 1) Keep-alive client sends /hangup and closes immediately -> is_peer_alive returns false -> abort!
+            {
+                let gone = must_connect(addr)
+                must_send_str(gone, "POST /hangup HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 0\r\n\r\n")
+                std.time.sleep(std.time.millis(15i64))
+                std.sys.Net.close_quiet(move gone)
+            }
+
+            // 2) Connection: close client sends /halfclose and shuts down write half -> stays alive and gets response!
+            let hc = must_connect(addr)
+            defer std.sys.Net.close_quiet(move hc)
+            must_send_str(hc, "POST /halfclose HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+            must_shutdown_write(hc)
+            let hc_resp = recv_all_str(hc)
+            assert hc_resp.starts_with("HTTP/1.1 200 OK\r\n") && hc_resp.ends_with("\r\n\r\ndone:halfclose")
+
+            // 3) Keep-alive client sends /pipe1, then pipelines /pipe2 while /pipe1 is still deferred!
+            let pipe = must_connect(addr)
+            defer std.sys.Net.close_quiet(move pipe)
+            let pipe_carry = std.bytes.Bytes.with_capacity(1024u64)
+            must_send_str(pipe, "POST /pipe1 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 0\r\n\r\n")
+            std.time.sleep(std.time.millis(5i64))
+            must_send_str(pipe, "GET /pipe2 HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            let r_p1 = recv_one_http_response(pipe, mut pipe_carry)
+            let r_p2 = recv_one_http_response(pipe, mut pipe_carry)
+            assert r_p1.starts_with("HTTP/1.1 200 OK\r\n") && r_p1.ends_with("\r\n\r\ndone:pipe1")
+            assert r_p2.starts_with("HTTP/1.1 200 OK\r\n") && r_p2.ends_with("\r\n\r\nsync:/pipe2")
+
+            let joined = std.tasks.Task.join(move srv)
+            assert joined is .Ok(_)
+            if joined is .Ok((st, ctx)) {
+                assert st.served == 3u64
+                assert st.final_pending_write_bytes == 0u64
+                assert ctx.aborted_count == 1u64
+                assert ctx.saw_half_close_alive
+            }
+        }
+    }
+}
+
+test "cl-7544: HTTP/1.0 ignores Expect 100-continue and unbounded wrappers exit cleanly on dead listener" {
+    // HTTP/1.0 request with Expect: 100-continue must NOT set expect_100
+    let raw10 = "POST /v10 HTTP/1.0\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\nhi"
+    let bs10: [u8] = raw10
+    if find_crlf_crlf_fast(bs10) is .Some(pos) {
+        let ph = parse_head_block_bytes(bs10, pos, 1024u64)
+        assert ph.err.is_none()
+        assert !ph.expect_100
+    } else {
+        assert false
+    }
+
+    // Unbounded wrappers return zero ServeStats cleanly when listener fd is already closed
+    provide { std.sys.Host } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        let raw = std.os.into_raw(move listener)
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+        let dead_fd = std.os.from_raw(raw)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port }
+        let c1 = 0u64
+        let st1 = provide { std.sys.Poll.Live } {
+            serve_poll_loop_ctx_guarded(
+                dead_fd, cfg, mut c1,
+                |_c, head| default_head_guard(head, cfg),
+                |mut n, move _req| { n += 1u64; json_response(200u16, "{}") },
+                |mut _n| (), 0i64,
+            )
+        }
+        let st2 = provide { std.sys.Poll.Live } {
+            serve_poll_loop_ctx_async(
+                dead_fd, cfg, mut c1,
+                |_c, head| default_head_guard(head, cfg),
+                |mut n, move _req, _did| { n += 1u64; .Reply(json_response(200u16, "{}")) },
+                |mut _n, mut _h| (), 0i64,
+            )
+        }
+        let _ = std.os.into_raw(move dead_fd)
+        assert st1 == ServeStats {} && st2 == ServeStats {} && c1 == 0u64
+    }
+}

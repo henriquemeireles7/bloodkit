@@ -234,24 +234,34 @@ pub fn is_mutating_method(method: str) -> bool {
     method != "GET" && method != "HEAD" && method != "OPTIONS"
 }
 
-priv fn check_csrf_after_host(req: HttpRequest, cfg: ServerConfig) -> bool {
-    if !req.fetch_site.is_empty() {
-        let fb: [u8] = req.fetch_site
+priv fn check_csrf_fields(
+    method: str,
+    fetch_site: str,
+    origin: str,
+    referer: str,
+    cfg: ServerConfig,
+) -> bool {
+    if !fetch_site.is_empty() {
+        let fb: [u8] = fetch_site
         let (fs, fe) = trim_ws_range(fb, 0u64, fb.len)
         if !eq_ci_range(fb, fs, fe, "same-origin") && !eq_ci_range(fb, fs, fe, "none") {
             return false
         }
     }
-    if !req.origin.is_empty() {
-        return origin_authority_matches(req.origin, cfg, .OriginExact)
+    if !origin.is_empty() {
+        return origin_authority_matches(origin, cfg, .OriginExact)
     }
-    if !req.referer.is_empty() {
-        return origin_authority_matches(req.referer, cfg, .RefererUrl)
+    if !referer.is_empty() {
+        return origin_authority_matches(referer, cfg, .RefererUrl)
     }
-    if is_mutating_method(req.method) && cfg.require_origin_for_mutations {
+    if is_mutating_method(method) && cfg.require_origin_for_mutations {
         return false
     }
     true
+}
+
+priv fn check_csrf_after_host(req: HttpRequest, cfg: ServerConfig) -> bool {
+    check_csrf_fields(req.method, req.fetch_site, req.origin, req.referer, cfg)
 }
 
 /// CSRF guard for mutating HTTP verbs using Bearer token, Sec-Fetch-Site, Origin & Referer.
@@ -290,12 +300,19 @@ pub fn check_host_header(host: str, cfg: ServerConfig) -> Option<HttpResponse> {
     .None
 }
 
-priv fn check_request_csrf(req: HttpRequest, cfg: ServerConfig) -> Option<HttpResponse> {
-    let mutating = is_mutating_method(req.method)
-    let has_origin = !req.origin.is_empty()
+priv fn check_csrf_guard(
+    method: str,
+    fetch_site: str,
+    origin: str,
+    referer: str,
+    auth_header: str,
+    cfg: ServerConfig,
+) -> Option<HttpResponse> {
+    let mutating = is_mutating_method(method)
+    let has_origin = !origin.is_empty()
     if mutating || has_origin {
-        let trusted = (!cfg.api_token.is_empty() && bearer_matches(req.auth_header, cfg.api_token))
-            || check_csrf_after_host(req, cfg)
+        let trusted = (!cfg.api_token.is_empty() && bearer_matches(auth_header, cfg.api_token))
+            || check_csrf_fields(method, fetch_site, origin, referer, cfg)
         if !trusted {
             return .Some(error_response(
                 403u16,
@@ -304,6 +321,23 @@ priv fn check_request_csrf(req: HttpRequest, cfg: ServerConfig) -> Option<HttpRe
         }
     }
     .None
+}
+
+priv fn check_request_csrf(req: HttpRequest, cfg: ServerConfig) -> Option<HttpResponse> {
+    check_csrf_guard(req.method, req.fetch_site, req.origin, req.referer, req.auth_header, cfg)
+}
+
+/// Default fail-closed Host + CSRF head guard for `serve_poll_loop_ctx_guarded` /
+/// `serve_poll_loop_ctx_async` callers that want standard `ServerConfig` protection
+/// evaluated before reading the request body.
+pub fn default_head_guard(head: HttpHead, cfg: ServerConfig) -> HeadDecision {
+    if check_host_header(head.host, cfg) is .Some(denied) {
+        return .Reject(denied)
+    }
+    if check_csrf_guard(head.method, head.fetch_site, head.origin, head.referer, head.auth_header, cfg) is .Some(denied) {
+        return .Reject(denied)
+    }
+    .Allow
 }
 
 pub fn check_request_security(req: HttpRequest, cfg: ServerConfig) -> Option<HttpResponse> {

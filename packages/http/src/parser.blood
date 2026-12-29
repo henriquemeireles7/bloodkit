@@ -4,6 +4,31 @@ namespace bloodkit.http
 // Hardened HTTP/1.1 Request Parser (Zero-Alloc Byte-Level Smuggling/CRLF Guard)
 // ---------------------------------------------------------------------------
 
+@derive(Eq, Show)
+pub struct HttpHead {
+    pub expect_100: bool = false
+    pub keep_alive: bool = true
+    pub content_length: u64 = 0u64
+    pub method: str = "GET"
+    pub path: str = "/"
+    pub query: str = ""
+    pub version: str = "HTTP/1.1"
+    pub host: str = ""
+    pub origin: str = ""
+    pub referer: str = ""
+    pub fetch_site: str = ""
+    pub auth_header: str = ""
+    pub cookie_header: str = ""
+    pub content_type: str = ""
+    pub headers: Vec<HttpHeader> = []
+}
+
+@derive(Eq, Show)
+pub enum HeadDecision {
+    Allow,
+    Reject(HttpResponse),
+}
+
 priv struct ParsedHead {
     method: str = ""
     path: str = ""
@@ -18,6 +43,7 @@ priv struct ParsedHead {
     content_type: str = ""
     conn_saw_close: bool = false
     conn_saw_ka: bool = false
+    expect_100: bool = false
     content_length: u64 = 0u64
     has_content_length: bool = false
     headers: Vec<HttpHeader> = []
@@ -107,6 +133,7 @@ priv fn intern_c_header_name(bs: [u8], s: u64, e: u64, len: u64) -> str {
 }
 
 priv fn intern_other_header_name(bs: [u8], s: u64, e: u64, len: u64, c0: u8) -> str {
+    if c0 == 'e' && len == 6u64 && eq_ci_range(bs, s, e, "expect") { return "expect" }
     if c0 == 'o' && len == 6u64 && eq_ci_range(bs, s, e, "origin") { return "origin" }
     if c0 == 'r' && len == 7u64 && eq_ci_range(bs, s, e, "referer") { return "referer" }
     if c0 == 't' && len == 17u64 && eq_ci_range(bs, s, e, "transfer-encoding") { return "transfer-encoding" }
@@ -236,7 +263,9 @@ priv fn set_unique_raw(mut seen: bool, mut dst: str, val: str, mut err: Option<P
 }
 
 priv fn apply_sec_header(mut h: ParsedHead, name: str, c0: u8, nlen: u64, bs: [u8], vs: u64, ve: u64, val: str) {
-    if c0 == 'o' && nlen == 6u64 && name == "origin" {
+    if c0 == 'e' && nlen == 6u64 && name == "expect" {
+        if h.version == "HTTP/1.1" && eq_ci_range(bs, vs, ve, "100-continue") { h.expect_100 = true }
+    } else if c0 == 'o' && nlen == 6u64 && name == "origin" {
         set_unique_lower(mut h.seen_origin, mut h.origin, val, bs, vs, ve, mut h.err)
     } else if c0 == 't' && nlen == 17u64 && name == "transfer-encoding" {
         h.err = .Some(.Smuggling)
@@ -364,9 +393,10 @@ priv fn connection_wants_keep_alive(version: str, saw_close: bool, saw_ka: bool)
     saw_ka
 }
 
-priv fn head_to_http_request(move h: ParsedHead, move body: str) -> HttpRequest {
+@inline
+priv fn parsed_head_to_http_head(move h: ParsedHead) -> HttpHead {
     let ka = connection_wants_keep_alive(h.version, h.conn_saw_close, h.conn_saw_ka)
-    HttpRequest {
+    HttpHead {
         method: h.method,
         path: h.path,
         query: h.query,
@@ -379,10 +409,49 @@ priv fn head_to_http_request(move h: ParsedHead, move body: str) -> HttpRequest 
         cookie_header: h.cookie,
         content_type: h.content_type,
         content_length: h.content_length,
+        expect_100: h.expect_100,
         keep_alive: ka,
+        headers: h.headers,
+    }
+}
+
+@inline
+priv fn http_head_to_request(move h: HttpHead, move body: str) -> HttpRequest {
+    HttpRequest {
+        method: h.method,
+        path: h.path,
+        query: h.query,
+        version: h.version,
+        host: h.host,
+        origin: h.origin,
+        referer: h.referer,
+        fetch_site: h.fetch_site,
+        auth_header: h.auth_header,
+        cookie_header: h.cookie_header,
+        content_type: h.content_type,
+        content_length: h.content_length,
+        keep_alive: h.keep_alive,
         headers: h.headers,
         body: body,
     }
+}
+
+priv fn head_to_http_request(move h: ParsedHead, move body: str) -> HttpRequest {
+    http_head_to_request(parsed_head_to_http_head(move h), move body)
+}
+
+/// Case-insensitive header lookup on a parsed `HttpHead` (for custom head guards).
+pub fn get_head_header(head: HttpHead, name: str) -> str {
+    let nb: [u8] = name
+    let (s, e) = trim_ws_range(nb, 0u64, nb.len)
+    let tlen = e - s
+    for h in head.headers {
+        let hb: [u8] = h.name
+        if hb.len == tlen && eq_ci_slices(hb, 0u64, tlen, nb, s, e) {
+            return h.value.clone()
+        }
+    }
+    ""
 }
 
 priv fn check_cl0_smuggling(h: ParsedHead, rem: u64) -> Option<ParseError> {

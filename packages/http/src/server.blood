@@ -285,6 +285,7 @@ pub fn serve_loop_with_stats_eff(
     }
     loop {
         match move poll_engine_step(mut eng, listener) {
+            .GuardHead { conn } => poll_engine_finish_head_guard(mut eng, move conn, .Allow)
             .Dispatch { conn, req } => {
                 let res = handler(req)
                 poll_engine_finish_response(mut eng, move conn, move res)
