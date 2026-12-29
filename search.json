@@ -1,0 +1,138 @@
+[
+  {
+    "id": "page-home",
+    "title": "bloodkit Overview",
+    "kind": "Page",
+    "href": "./",
+    "snippet": "Hardened Blood core runtime primitives: HTTP, SQLite WAL, MCP, Vault, Resilience, OTel, Proc, Browser, and Visual.",
+    "keywords": "bloodkit infra Apache-2.0 home overview"
+  },
+  {
+    "id": "page-playground",
+    "title": "bloodkit Interactive Playground",
+    "kind": "Playground",
+    "href": "playground/",
+    "snippet": "Zero-install browser playground to test bloodkit workflows live with zero network calls.",
+    "keywords": "playground interactive demo try browser live"
+  },
+  {
+    "id": "page-compare",
+    "title": "bloodkit vs Ad-hoc Stdlib Glue",
+    "kind": "Page",
+    "href": "compare/",
+    "snippet": "18 hardened, capability-scoped Layer 1 Blood runtime packages vs copy-pasted HTTP, SQLite, vault, and retry helpers across repos.",
+    "keywords": "compare vs alternatives tradeoffs Ad-hoc Stdlib Glue Unbounded Mega-Frameworks"
+  },
+  {
+    "id": "page-features",
+    "title": "bloodkit Features",
+    "kind": "Page",
+    "href": "features/",
+    "snippet": "17 Capability-Scoped Packages · Secure-by-Default Runtime Guards · First-Class MCP & OTel Primitives · Zero Framework Lock-In",
+    "keywords": "features capabilities layer"
+  },
+  {
+    "id": "page-use-cases",
+    "title": "bloodkit Use Cases",
+    "kind": "Page",
+    "href": "use-cases/",
+    "snippet": "Blood & Spine Builders · Open-Source Maintainers · Self-Hosted Engineering Fleets",
+    "keywords": "use cases audience workflows"
+  },
+  {
+    "id": "page-materials",
+    "title": "bloodkit Materials & Specs",
+    "kind": "Page",
+    "href": "materials/",
+    "snippet": "bloodkit Quickstart & Source README · Agent Context (/llms.txt & /llms-full.txt) · Honest Comparison & Trade-Offs",
+    "keywords": "materials specs llms architecture"
+  },
+  {
+    "id": "page-docs",
+    "title": "bloodkit Documentation & Quickstart",
+    "kind": "Page",
+    "href": "docs/",
+    "snippet": "Install, build, verify, and run bloodkit locally.",
+    "keywords": "docs quickstart install readme cli"
+  },
+  {
+    "id": "page-llms",
+    "title": "Agent Context (/llms.txt)",
+    "kind": "Page",
+    "href": "llms.txt",
+    "snippet": "Concise machine-readable index for AI coding agents consuming bloodkit.",
+    "keywords": "llms.txt ai agent skill context mcp"
+  },
+  {
+    "id": "cmd-0",
+    "title": "Quickstart Command",
+    "kind": "Command",
+    "href": "docs/#quickstart",
+    "snippet": "cd examples/quickstart && blood pkg lock && blood check && blood run | # Or from repo root:",
+    "keywords": "cd examples/quickstart && blood pkg lock && blood check && blood run\n# Or from repo root:\nblood check && blood test && sh scripts/check-layer-wall.sh cli shell command"
+  },
+  {
+    "id": "ex-0",
+    "title": "17 Capability-Scoped Packages",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Pick only what you need (http, sqlite, mcp, vault, resilience, otel-sink, proc, browser, visual, crawl, and more).",
+    "keywords": "17 Capability-Scoped Packages Pick only what you need (http, sqlite, mcp, vault, resilience, otel-sink, proc, browser, visual, crawl, and more)."
+  },
+  {
+    "id": "ex-1",
+    "title": "Secure-by-Default Runtime Guards",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Built-in SSRF IPv4/IPv6 blocking, WAL + busy_timeout SQLite, constant-time auth, and automatic secret redaction.",
+    "keywords": "Secure-by-Default Runtime Guards Built-in SSRF IPv4/IPv6 blocking, WAL + busy_timeout SQLite, constant-time auth, and automatic secret redaction."
+  },
+  {
+    "id": "ex-2",
+    "title": "First-Class MCP & OTel Primitives",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Ship compliant stdio JSON-RPC 2.0 MCP servers and rotating JSONL telemetry in dozens of lines.",
+    "keywords": "First-Class MCP & OTel Primitives Ship compliant stdio JSON-RPC 2.0 MCP servers and rotating JSONL telemetry in dozens of lines."
+  },
+  {
+    "id": "ex-3",
+    "title": "Zero Framework Lock-In",
+    "kind": "Example",
+    "href": "features/",
+    "snippet": "Permissive Apache-2.0 Layer 1 libraries with zero hidden runtime daemon or upward dependencies.",
+    "keywords": "Zero Framework Lock-In Permissive Apache-2.0 Layer 1 libraries with zero hidden runtime daemon or upward dependencies."
+  },
+  {
+    "id": "faq-0",
+    "title": "Is bloodkit free and open-source?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Yes. bloodkit is released under Apache-2.0 at github.com/henriquemeireles7/bloodkit with 100% of core functionality available for local and self-hosted use.",
+    "keywords": "Is bloodkit free and open-source? Yes. bloodkit is released under Apache-2.0 at github.com/henriquemeireles7/bloodkit with 100% of core functionality available for local and self-hosted use. faq help"
+  },
+  {
+    "id": "faq-1",
+    "title": "Does bloodkit collect telemetry or require an account?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "No. bloodkit ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in.",
+    "keywords": "Does bloodkit collect telemetry or require an account? No. bloodkit ships with zero background telemetry and runs completely locally without sign-ups or cloud lock-in. faq help"
+  },
+  {
+    "id": "faq-2",
+    "title": "What is the status of optional managed Cloud (bloodkit.getzeny.app)?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Self-hosting from GitHub is the primary supported path today. Optional managed hosting on bloodkit.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core.",
+    "keywords": "What is the status of optional managed Cloud (bloodkit.getzeny.app)? Self-hosting from GitHub is the primary supported path today. Optional managed hosting on bloodkit.getzeny.app is planned later for teams that want hands-off hosting while keeping the same open-source core. faq help"
+  },
+  {
+    "id": "faq-3",
+    "title": "How do AI coding agents learn bloodkit?",
+    "kind": "FAQ",
+    "href": "docs/#faq",
+    "snippet": "Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/bloodkit/SKILL.md in the repository.",
+    "keywords": "How do AI coding agents learn bloodkit? Point any agent at /llms.txt (concise index) or /llms-full.txt (full README + SKILL.md) on this site, or read skills/bloodkit/SKILL.md in the repository. faq help"
+  }
+]

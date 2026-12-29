@@ -1,0 +1,27 @@
+# bloodkit
+
+> Hardened Blood core runtime primitives: HTTP, SQLite WAL, MCP, Vault, Resilience, OTel, Proc, Browser, and Visual.
+
+- Kind: infra (Layer 1)
+- License: Apache-2.0
+- Stage: core
+- Repository: https://github.com/henriquemeireles7/bloodkit
+- Website: https://henriquemeireles7.github.io/bloodkit/
+- Telemetry: none (local-first, fail-closed defaults)
+
+## Documentation & Machine-Readable Endpoints
+
+- [Full Agent Context (README + SKILL)](https://henriquemeireles7.github.io/bloodkit/llms-full.txt): Complete single-file context for coding agents.
+- [Docs & Quickstart](https://henriquemeireles7.github.io/bloodkit/docs/): Build commands, local verification, and FAQs.
+- [Interactive Playground](https://henriquemeireles7.github.io/bloodkit/playground/): Zero-install browser simulator.
+- [Honest Comparison](https://henriquemeireles7.github.io/bloodkit/compare/): Side-by-side matrix and explicit trade-offs.
+- [Search Index JSON](https://henriquemeireles7.github.io/bloodkit/search.json): Structured page, command, and FAQ index.
+- [Repository Agent Skill](https://github.com/henriquemeireles7/bloodkit/blob/main/skills/bloodkit/SKILL.md): Canonical read-only-first workflow.
+
+## Quickstart
+
+```sh
+cd examples/quickstart && blood pkg lock && blood check && blood run
+# Or from repo root:
+blood check && blood test && sh scripts/check-layer-wall.sh
+```
