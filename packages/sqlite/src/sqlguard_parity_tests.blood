@@ -1,7 +1,7 @@
 namespace bloodkit.sqlite
 
-// Parity contract for the cl-e909 swap: bloodkit.sqlite.is_safe_ident now delegates to the
-// shared L0 clot.lib.sqlguard. Same inputs must give the same answer on both paths.
+// Contract tests for bloodkit.sqlite.is_safe_ident -> clot.lib.sqlguard.is_safe_ident
+// (fallback deleted in cl-c049 one release after cl-e909).
 
 priv fn ident_corpus() -> Vec<str> {
     [
@@ -18,44 +18,41 @@ priv fn long_ident(n: u64) -> str {
     out.finish()
 }
 
-test "parity: is_safe_ident shared clot.lib.sqlguard matches the local validator" {
-    for s in ident_corpus() {
-        assert local_is_safe_ident(s) == clot.lib.sqlguard.is_safe_ident(s)
-        assert is_safe_ident(s) == local_is_safe_ident(s)
+test "cl-c049: is_safe_ident delegates directly to clot.lib.sqlguard with exact boundary rules" {
+    let expected: [bool; 20] = [
+        true, true, true, true, true, true, false, false, false,
+        false, false, false, false, false, false, false,
+        false, false, true, true,
+    ]
+    let corpus = ident_corpus()
+    let i: u64 = 0u64
+    while i < corpus.len() {
+        let s = corpus[i]
+        assert is_safe_ident(s) == expected[i]
+        assert is_safe_ident(s) == clot.lib.sqlguard.is_safe_ident(s)
+        i += 1u64
     }
     let edge_128 = long_ident(128u64)
     let edge_129 = long_ident(129u64)
-    assert is_safe_ident(edge_128) && local_is_safe_ident(edge_128)
-    assert !is_safe_ident(edge_129) && !local_is_safe_ident(edge_129)
+    assert is_safe_ident(edge_128) && clot.lib.sqlguard.is_safe_ident(edge_128)
+    assert !is_safe_ident(edge_129) && !clot.lib.sqlguard.is_safe_ident(edge_129)
 }
 
-priv fn bench_ident(shared: bool, rounds: u64) -> u64 needs { std.sys.Clock } {
-    let corpus = ident_corpus()
-    let hits: u64 = 0u64
-    let t0 = std.sys.Clock.now()
-    let r: u64 = 0u64
-    while r < rounds {
-        for s in corpus.view_of() {
-            let ok = if shared { clot.lib.sqlguard.is_safe_ident(s) } else { local_is_safe_ident(s) }
-            if ok { hits += 1u64 }
-        }
-        r += 1u64
-    }
-    let dt = std.sys.Clock.now() - t0
-    assert hits == rounds * 8u64
-    dt
-}
-
-priv fn bench_ident_report() -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    let rounds: u64 = 20_000u64
-    let local_ns = bench_ident(false, rounds)
-    let shared_ns = bench_ident(true, rounds)
-    std.sys.Stdio.eprintln("BENCH is_safe_ident calls=${rounds * 20u64} local_ns=${local_ns} shared_ns=${shared_ns}")
-    shared_ns > 0u64
-}
-
-test "bench: is_safe_ident local vs shared" {
+test "bench: is_safe_ident shared clot.lib.sqlguard throughput" {
     provide { std.sys.Host } {
-        assert bench_ident_report()
+        let corpus = ident_corpus()
+        let rounds: u64 = 20_000u64
+        let hits: u64 = 0u64
+        let t0 = std.sys.Clock.now()
+        let r: u64 = 0u64
+        while r < rounds {
+            for s in corpus.view_of() {
+                if is_safe_ident(s) { hits += 1u64 }
+            }
+            r += 1u64
+        }
+        let dt = std.sys.Clock.now() - t0
+        assert hits == rounds * 8u64
+        std.sys.Stdio.eprintln("BENCH is_safe_ident calls=${rounds * 20u64} shared_ns=${dt}")
     }
 }

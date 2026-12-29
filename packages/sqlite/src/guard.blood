@@ -34,26 +34,11 @@ priv fn is_forbidden_ctrl(b: u8) -> bool {
     (b < 32u8 && !is_sql_space(b)) || b == 127u8
 }
 
-/// One-release fallback switch (cl-e909): `true` uses the shared L0 `clot.lib.sqlguard`;
-/// flip to `false` to restore the pre-adoption local validator. Delete with the local copy next release.
-const USE_SHARED_SQLGUARD_IDENT: bool = true
-
 /// Validates a strict unquoted SQL identifier (`[A-Za-z_][A-Za-z0-9_]*`, max 128 bytes).
-/// Delegates to `clot.lib.sqlguard.is_safe_ident` (exact parity, see sqlguard_parity_tests).
+/// Delegates directly to L0 `clot.lib.sqlguard.is_safe_ident` (cl-e909 / cl-c049).
+@inline
 pub fn is_safe_ident(name: str) -> bool {
-    if USE_SHARED_SQLGUARD_IDENT { clot.lib.sqlguard.is_safe_ident(name) } else { local_is_safe_ident(name) }
-}
-
-priv fn local_is_safe_ident(name: str) -> bool {
-    let bs: [u8] = name
-    if bs.len == 0u64 || bs.len > 128u64 { return false }
-    if !is_ident_start(bs[0u64]) { return false }
-    let i: u64 = 1u64
-    while i < bs.len {
-        if !is_ident_char(bs[i]) { return false }
-        i += 1u64
-    }
-    true
+    clot.lib.sqlguard.is_safe_ident(name)
 }
 
 priv fn skip_line_comment(bs: [u8], start: u64) -> u64 {

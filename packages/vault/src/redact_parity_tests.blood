@@ -1,8 +1,10 @@
 namespace bloodkit.vault
 
-// Parity contract with the shared L0 clot.lib.redact (audit 2026-12-28, swap card cl-9a29,
-// upstream gap clot:cl-cfd1). Both must detect every shared secret kind; bloodkit.vault keeps
-// PII (email) and Luhn cards, which clot.lib.redact does not yet cover.
+// Parity contract with the shared L0 clot.lib.redact (audit 2026-12-28, swap card cl-9a29).
+// clot:cl-cfd1 closed the email/Luhn-card/plain-marker/Whole-URL-userinfo gaps via redact_with;
+// remaining gaps blocking full delegation: x-key, ?key=, Authorization: Key scheme preservation,
+// [REDACTED_KIND] underscore markers, short sk-* tails (6..19), opt-out of keyed/entropy modes,
+// and 2.5x throughput delta (374 us vs 934 us on 200 KB log corpus).
 
 priv fn shared_secret_corpus() -> Vec<str> {
     let pk = "PRIVATE KEY"
@@ -53,9 +55,19 @@ test "parity: vault and clot.lib.redact both detect and scrub every shared secre
     }
 }
 
-test "parity: vault keeps PII and card coverage the shared redactor lacks (clot:cl-cfd1)" {
+test "parity: clot.lib.redact redact_with now matches vault on PII emails, Luhn cards, plain markers, and whole URL userinfo (clot:cl-cfd1)" {
+    let opts = clot.lib.redact.RedactOptions {
+        pii: true,
+        cards: true,
+        plain_marker: true,
+        url_userinfo: clot.lib.redact.UrlUserinfoMode.Whole,
+    }
     for s in vault_only_corpus() {
         assert needs_redaction(s)
-        assert redact_secrets(s) != s
+        assert clot.lib.redact.has_secret_with(s, opts)
+        assert redact_secrets(s) == clot.lib.redact.redact_with(s, opts)
     }
+    let url = "postgres://user:hunter2@db.example.com/app"
+    assert redact_secrets(url) == "postgres://[REDACTED]@db.example.com/app"
+    assert clot.lib.redact.redact_with(url, opts) == redact_secrets(url)
 }
