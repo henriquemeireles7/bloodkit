@@ -6,21 +6,21 @@ namespace bloodkit.http
 
 @derive(Eq, Show)
 pub struct HttpHead {
-    pub expect_100: bool = false
-    pub keep_alive: bool = true
-    pub content_length: u64 = 0u64
     pub method: str = "GET"
     pub path: str = "/"
     pub query: str = ""
     pub version: str = "HTTP/1.1"
+    pub content_length: u64 = 0u64
+    pub content_type: str = ""
+    pub expect_100: bool = false
+    pub keep_alive: bool = true
+    pub headers: Vec<HttpHeader> = []
     pub host: str = ""
     pub origin: str = ""
     pub referer: str = ""
     pub fetch_site: str = ""
     pub auth_header: str = ""
     pub cookie_header: str = ""
-    pub content_type: str = ""
-    pub headers: Vec<HttpHeader> = []
 }
 
 @derive(Eq, Show)

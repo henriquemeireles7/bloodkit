@@ -191,20 +191,33 @@ priv fn close_all_deferred(mut p: std.sys.Poller, move hub: DeferredHub) needs {
     }
 }
 
+@inline
+priv fn poll_engine_apply_head_decision(
+    mut eng: PollEngine,
+    move conn: ConnState,
+    move dec: HeadDecision,
+) -> Option<(ConnState, HttpRequest)> needs { std.sys.Net, std.sys.Poll } {
+    let raw = conn.raw
+    let reg = conn.registered
+    match move dec {
+        .Allow => poll_engine_allow_head_fast(mut eng, move conn)
+        .Reject(err_res) => {
+            poll_engine_reject_head_raw(mut eng, raw, reg, move err_res)
+            .None
+        }
+    }
+}
+
 /// Non-blocking std.sys.Poll server loop with a custom pre-body `head_guard` hook.
 /// Runs `is_safe_request_path` and size limits fail-closed, then invokes `head_guard`
 /// in place of the default Host/CSRF check before reading the body or sending `100 Continue`.
 /// Call `default_head_guard(head, cfg)` inside `head_guard` if standard Host/CSRF checks are desired.
 @inline
 pub fn serve_poll_loop_ctx_guarded_bounded<C>(
-    listener: std.os.Fd,
-    cfg: ServerConfig,
-    max_requests: u64,
-    mut ctx: C,
+    listener: std.os.Fd, cfg: ServerConfig, max_requests: u64, mut ctx: C,
     head_guard: |C, HttpHead| -> HeadDecision from { head_guard },
     handler: |mut C, move HttpRequest| -> HttpResponse from { handler },
-    tick: |mut C| -> () from { tick },
-    tick_ms: i64,
+    tick: |mut C| -> () from { tick }, tick_ms: i64,
 ) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let .Some(eng) = move poll_engine_open_opts(listener, cfg, max_requests, tick_ms, true) else {
         return ServeStats {}
@@ -212,15 +225,8 @@ pub fn serve_poll_loop_ctx_guarded_bounded<C>(
     loop {
         let ready: Option<(ConnState, HttpRequest)> = match move poll_engine_step(mut eng, listener) {
             .GuardHead { conn } => {
-                let raw = conn.raw
-                let reg = conn.registered
-                match move head_guard(ctx, conn.head) {
-                    .Allow => poll_engine_allow_head_fast(mut eng, move conn)
-                    .Reject(err_res) => {
-                        poll_engine_reject_head_raw(mut eng, raw, reg, move err_res)
-                        .None
-                    }
-                }
+                let dec = head_guard(ctx, conn.head)
+                poll_engine_apply_head_decision(mut eng, move conn, move dec)
             }
             .Dispatch { conn, req } => .Some((move conn, move req))
             .Tick => { tick(mut ctx); .None }
@@ -253,14 +259,10 @@ pub fn serve_poll_loop_ctx_guarded<C>(
 /// the default Host/CSRF check) and before `100 Continue` or body reads.
 @inline
 pub fn serve_poll_loop_ctx_async_bounded<C>(
-    listener: std.os.Fd,
-    cfg: ServerConfig,
-    max_requests: u64,
-    mut ctx: C,
+    listener: std.os.Fd, cfg: ServerConfig, max_requests: u64, mut ctx: C,
     head_guard: |C, HttpHead| -> HeadDecision from { head_guard },
     handler: |mut C, move HttpRequest, DeferredId| -> PollDispatch from { handler },
-    tick: |mut C, mut DeferredHub| -> () from { tick },
-    tick_ms: i64,
+    tick: |mut C, mut DeferredHub| -> () from { tick }, tick_ms: i64,
 ) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let .Some(eng) = move poll_engine_open_opts(listener, cfg, max_requests, tick_ms, true) else {
         return ServeStats {}
@@ -268,15 +270,8 @@ pub fn serve_poll_loop_ctx_async_bounded<C>(
     loop {
         let ready: Option<(ConnState, HttpRequest)> = match move poll_engine_step(mut eng, listener) {
             .GuardHead { conn } => {
-                let raw = conn.raw
-                let reg = conn.registered
-                match move head_guard(ctx, conn.head) {
-                    .Allow => poll_engine_allow_head_fast(mut eng, move conn)
-                    .Reject(err_res) => {
-                        poll_engine_reject_head_raw(mut eng, raw, reg, move err_res)
-                        .None
-                    }
-                }
+                let dec = head_guard(ctx, conn.head)
+                poll_engine_apply_head_decision(mut eng, move conn, move dec)
             }
             .Dispatch { conn, req } => .Some((move conn, move req))
             .Tick => {

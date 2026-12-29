@@ -73,7 +73,7 @@
         "packages/tz/"
       ],
       "timeout_s": 600,
-      "min_tests": 106
+      "min_tests": 118
     },
     {
       "id": "test-storage",
@@ -103,7 +103,7 @@
         "packages/extract/"
       ],
       "timeout_s": 600,
-      "min_tests": 121
+      "min_tests": 127
     },
     {
       "id": "test-crawl",
@@ -169,7 +169,7 @@
         "bandage",
         "clot-check"
       ],
-      "min_tests": 302
+      "min_tests": 320
     }
   ],
   "merge_queue": {

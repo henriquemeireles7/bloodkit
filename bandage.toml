@@ -9,6 +9,7 @@ public_packages = [
     "bloodkit.color",
     "bloodkit.tz",
     "bloodkit.visual",
+    "bloodkit.resilience_core",
     "bloodkit.resilience",
     "bloodkit.extract",
     "bloodkit.search",
