@@ -59,7 +59,7 @@
     },
     {
       "id": "test-core",
-      "cmd": "blood test packages/vault packages/otel-sink packages/proc packages/resilience packages/mcp",
+      "cmd": "blood test packages/vault packages/otel-sink packages/proc packages/resilience packages/mcp packages/tz",
       "inputs": [
         "workspace.blood",
         "package.lock",
@@ -68,7 +68,8 @@
         "packages/otel-sink/",
         "packages/proc/",
         "packages/resilience/",
-        "packages/mcp/"
+        "packages/mcp/",
+        "packages/tz/"
       ],
       "timeout_s": 600,
       "min_tests": 98

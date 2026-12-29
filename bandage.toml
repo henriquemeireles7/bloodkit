@@ -6,6 +6,8 @@ public_packages = [
     "bloodkit.vault",
     "bloodkit.otel_sink",
     "bloodkit.browser",
+    "bloodkit.color",
+    "bloodkit.tz",
     "bloodkit.visual",
     "bloodkit.resilience",
     "bloodkit.extract",

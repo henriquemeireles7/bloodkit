@@ -1,0 +1,171 @@
+namespace bloodkit.tz
+
+// Zero-alloc IEEE POSIX.1 TZ string parser (`STDoffset[DST[offset],start[/time],end[/time]]`).
+// Supports `<quoted>` and alpha abbreviations, signed H[:M[:S]] offsets (with POSIX
+// inverted sign convention), `Mm.w.d`, `Jn` (1..=365), `n` (0..=365), and signed
+// multi-day transition times (e.g., `-1`, `24`, `26`, `50`, `2:45`).
+
+@inline(always)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn skip_tz_name(bs: [u8], pos: u64, end: u64) -> Option<u64> {
+    if pos >= end { return .None }
+    if bs[pos] == '<' {
+        let i = pos + 1u64
+        while i < end && bs[i] != '>' {
+            let b = bs[i]
+            let ok = is_ascii_alpha(b) || is_ascii_digit(b) || b == '+' || b == '-'
+            if !ok { return .None }
+            i += 1u64
+        }
+        if i <= pos + 3u64 || i >= end || bs[i] != '>' { return .None }
+        return .Some(i + 1u64)
+    }
+    let i = pos
+    while i < end && is_ascii_alpha(bs[i]) { i += 1u64 }
+    if i - pos < 3u64 { return .None }
+    .Some(i)
+}
+
+priv fn parse_uint_bounded(bs: [u8], pos: u64, end: u64, max_digits: u64, max_val: i32) -> Option<(i32, u64)> {
+    let i = pos
+    let acc: i32 = 0i32
+    while i < end && is_ascii_digit(bs[i]) && (i - pos) < max_digits {
+        acc = acc * 10i32 + (bs[i] - '0').to_i32()
+        i += 1u64
+    }
+    if i == pos || acc > max_val { return .None }
+    .Some((acc, i))
+}
+
+priv fn parse_hms_signed(bs: [u8], pos: u64, end: u64, max_hours: i32) -> Option<(i32, u64)> {
+    if pos >= end { return .None }
+    let sign: i32 = 1i32
+    let p = pos
+    if bs[p] == '-' {
+        sign = -1i32
+        p += 1u64
+    } else if bs[p] == '+' {
+        p += 1u64
+    }
+    let (h, p1) = parse_uint_bounded(bs, p, end, 3u64, max_hours)?
+    let m: i32 = 0i32
+    let s: i32 = 0i32
+    let cur = p1
+    if cur < end && bs[cur] == ':' {
+        let (mv, p2) = parse_uint_bounded(bs, cur + 1u64, end, 2u64, 59i32)?
+        m = mv
+        cur = p2
+        if cur < end && bs[cur] == ':' {
+            let (sv, p3) = parse_uint_bounded(bs, cur + 1u64, end, 2u64, 59i32)?
+            s = sv
+            cur = p3
+        }
+    }
+    .Some((sign * (h * 3600i32 + m * 60i32 + s), cur))
+}
+
+priv fn parse_posix_transition_time(bs: [u8], pos: u64, end: u64) -> Option<(i32, u64)> {
+    if pos >= end || bs[pos] != '/' { return .Some((7200i32, pos)) }
+    parse_hms_signed(bs, pos + 1u64, end, 167i32)
+}
+
+priv fn parse_posix_mwd(bs: [u8], pos: u64, end: u64) -> Option<(DstTransition, u64)> {
+    let (month, p1) = parse_uint_bounded(bs, pos + 1u64, end, 2u64, 12i32)?
+    if month < 1i32 || p1 >= end || bs[p1] != '.' { return .None }
+    let (week, p2) = parse_uint_bounded(bs, p1 + 1u64, end, 1u64, 5i32)?
+    if week < 1i32 || p2 >= end || bs[p2] != '.' { return .None }
+    let (wday, p3) = parse_uint_bounded(bs, p2 + 1u64, end, 1u64, 6i32)?
+    let (at_sec, p4) = parse_posix_transition_time(bs, p3, end)?
+    .Some((DstTransition {
+        month: month.to_u8(),
+        week: week.to_u8(),
+        weekday: wday.to_u8(),
+        at_sec: at_sec,
+        day_of_year: 0u16,
+        kind: TRANS_KIND_MWD,
+    }, p4))
+}
+
+priv fn parse_posix_rule_date(bs: [u8], pos: u64, end: u64) -> Option<(DstTransition, u64)> {
+    if pos >= end { return .None }
+    if bs[pos] == 'M' {
+        return parse_posix_mwd(bs, pos, end)
+    }
+    if bs[pos] == 'J' {
+        let (d, p1) = parse_uint_bounded(bs, pos + 1u64, end, 3u64, 365i32)?
+        if d < 1i32 { return .None }
+        let (at_sec, p2) = parse_posix_transition_time(bs, p1, end)?
+        return .Some((DstTransition {
+            month: 0u8,
+            week: 0u8,
+            weekday: 0u8,
+            at_sec: at_sec,
+            day_of_year: d.to_u16(),
+            kind: TRANS_KIND_JULIAN,
+        }, p2))
+    }
+    let (d, p1) = parse_uint_bounded(bs, pos, end, 3u64, 365i32)?
+    let (at_sec, p2) = parse_posix_transition_time(bs, p1, end)?
+    .Some((DstTransition {
+        month: 0u8,
+        week: 0u8,
+        weekday: 0u8,
+        at_sec: at_sec,
+        day_of_year: d.to_u16(),
+        kind: TRANS_KIND_ZERO_DAY,
+    }, p2))
+}
+
+/// Parses an IEEE POSIX.1 TZ string (e.g. `EST5EDT,M3.2.0,M11.1.0`,
+/// `AEST-10AEDT,M10.1.0,M4.1.0/3`, `IST-1GMT0,M10.5.0,M3.5.0/1`, `<+0530>-5:30`).
+pub fn parse_posix_tz(spec: str) -> Option<TimeZone> {
+    let bs: [u8] = spec
+    let (s, e) = trim_ascii_bounds(bs)
+    if s >= e { return .None }
+    let p1 = skip_tz_name(bs, s, e)?
+    let (posix_std, p2) = parse_hms_signed(bs, p1, e, 24i32)?
+    let std_off_s = 0i32 - posix_std
+    if std_off_s < -86_400i32 || std_off_s > 86_400i32 { return .None }
+    if p2 == e {
+        return .Some(TimeZone {
+            rule: TzRule {
+                std_offset_s: std_off_s,
+                dst_offset_s: std_off_s,
+                has_dst: false,
+                dst_start: NO_TRANS,
+                dst_end: NO_TRANS,
+            },
+        })
+    }
+    let p3 = skip_tz_name(bs, p2, e)?
+    let (dst_off_s, p4) = if p3 < e && bs[p3] != ',' {
+        let (posix_dst, pn) = parse_hms_signed(bs, p3, e, 24i32)?
+        let d = 0i32 - posix_dst
+        if d < -86_400i32 || d > 86_400i32 { return .None }
+        (d, pn)
+    } else {
+        (std_off_s + 3600i32, p3)
+    }
+    if p4 >= e || bs[p4] != ',' { return .None }
+    let (r_start, p5) = parse_posix_rule_date(bs, p4 + 1u64, e)?
+    if p5 >= e || bs[p5] != ',' { return .None }
+    let (r_end, p6) = parse_posix_rule_date(bs, p5 + 1u64, e)?
+    if p6 != e { return .None }
+    .Some(TimeZone {
+        rule: TzRule {
+            std_offset_s: std_off_s,
+            dst_offset_s: dst_off_s,
+            has_dst: true,
+            dst_start: r_start,
+            dst_end: r_end,
+        },
+    })
+}

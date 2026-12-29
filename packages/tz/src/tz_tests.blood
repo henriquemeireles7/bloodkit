@@ -1,0 +1,269 @@
+namespace bloodkit.tz
+
+priv fn must_tz(spec: str) -> TimeZone {
+    match parse_tz(spec) {
+        .Some(z) => z
+        .None => {
+            assert false
+            UTC
+        }
+    }
+}
+
+priv fn wdt(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> WallDateTime {
+    WallDateTime { year, month, day, hour, minute, second }
+}
+
+test "IANA table invariant: 598 strictly sorted zones, all resolvable" {
+    assert package_name() == "bloodkit.tz"
+    assert iana_zone_count() == 598u64
+    let i: u64 = 0u64
+    while i < IANA_ZONE_COUNT {
+        let name = IANA_ZONE_NAMES[i]
+        assert lookup_iana(name).is_some()
+        assert IANA_ZONE_RULE_IDX[i].to_u64() < IANA_RULES.len
+        if i > 0u64 {
+            let prev: [u8] = IANA_ZONE_NAMES[i - 1u64]
+            let cur: [u8] = name
+            assert cmp_bytes_from(prev, 0u64, prev.len, cur, 0u64) < 0i32
+        }
+        i += 1u64
+    }
+}
+
+test "fixed offsets and UTC aliases parse accurately and reject malformed inputs" {
+    assert parse_fixed_offset_s("UTC") == .Some(0i32)
+    assert parse_fixed_offset_s("Z") == .Some(0i32)
+    assert parse_fixed_offset_s("GMT") == .Some(0i32)
+    assert parse_fixed_offset_s("Etc/UTC") == .Some(0i32)
+    assert parse_fixed_offset_s("+05:30") == .Some(19_800i32)
+    assert parse_fixed_offset_s("UTC-08:00") == .Some(-28_800i32)
+    assert parse_fixed_offset_s("GMT+02:00") == .Some(7200i32)
+    assert parse_fixed_offset_s("-0330") == .Some(-12_600i32)
+    assert parse_fixed_offset_s("+14:00") == .Some(50_400i32)
+    assert parse_fixed_offset_s("-14:00") == .Some(-50_400i32)
+    assert parse_fixed_offset_min("+05:45") == .Some(345i32)
+    assert parse_fixed_offset_s("+14:01").is_none()
+    assert parse_fixed_offset_s("+15:00").is_none()
+    assert parse_fixed_offset_s("+05:60").is_none()
+    assert parse_fixed_offset_s("").is_none()
+    assert parse_fixed_offset_s("America/New_York").is_none()
+    assert fixed_offset_tz(50_401i32).is_none()
+    assert fixed_offset_tz(-50_401i32).is_none()
+}
+
+test "Northern Hemisphere DST: New York and Berlin transitions, gaps, and overlaps" {
+    let ny = must_tz("America/New_York")
+    // 2026-03-08 02:00 EST -> 03:00 EDT (transition at 2026-03-08T07:00:00Z)
+    let ny_spring_utc = days_from_civil(2026i32, 3u8, 8u8) * DAY_SECS + 7i64 * 3600i64
+    assert offset_at_s(ny, ny_spring_utc - 1i64) == -18_000i32
+    assert !is_dst_at_s(ny, ny_spring_utc - 1i64)
+    assert offset_at_s(ny, ny_spring_utc) == -14_400i32
+    assert is_dst_at_s(ny, ny_spring_utc)
+
+    // Spring-forward gap: 2026-03-08 02:30:00 does not exist in New York
+    let gap_wall = wdt(2026i32, 3u8, 8u8, 2u8, 30u8, 0u8)
+    match resolve_local_s(ny, gap_wall) {
+        .Some(.Gap { before_utc_s, after_utc_s, skipped_s }) => {
+            assert skipped_s == 3600i32
+            let after_z = utc_to_local_s(ny, after_utc_s)
+            assert after_z.wall == wdt(2026i32, 3u8, 8u8, 3u8, 30u8, 0u8)
+            assert after_z.offset_s == -14_400i32
+            let before_z = utc_to_local_s(ny, before_utc_s)
+            assert before_z.wall == wdt(2026i32, 3u8, 8u8, 1u8, 30u8, 0u8)
+            assert before_z.offset_s == -18_000i32
+        }
+        _ => assert false
+    }
+    assert local_to_utc_s(ny, gap_wall, RESOLVE_STRICT).is_none()
+    assert local_to_utc_s(ny, gap_wall, RESOLVE_COMPATIBLE) == .Some(ny_spring_utc + 1800i64)
+    assert local_to_utc_s(ny, gap_wall, RESOLVE_EARLIER) == .Some(ny_spring_utc - 1800i64)
+
+    // Fall-back overlap: 2026-11-01 01:30:00 occurs twice in New York
+    let overlap_wall = wdt(2026i32, 11u8, 1u8, 1u8, 30u8, 0u8)
+    let ny_fall_utc = days_from_civil(2026i32, 11u8, 1u8) * DAY_SECS + 6i64 * 3600i64
+    match resolve_local_s(ny, overlap_wall) {
+        .Some(.Ambiguous { earlier_utc_s, earlier_offset_s, later_utc_s, later_offset_s }) => {
+            assert earlier_offset_s == -14_400i32
+            assert later_offset_s == -18_000i32
+            assert earlier_utc_s == ny_fall_utc - 1800i64
+            assert later_utc_s == ny_fall_utc + 1800i64
+        }
+        _ => assert false
+    }
+    assert local_to_utc_s(ny, overlap_wall, RESOLVE_STRICT).is_none()
+    assert local_to_utc_s(ny, overlap_wall, RESOLVE_COMPATIBLE) == .Some(ny_fall_utc - 1800i64)
+    assert local_to_utc_s(ny, overlap_wall, RESOLVE_LATER) == .Some(ny_fall_utc + 1800i64)
+
+    // Berlin EU DST: last Sunday of March (2026-03-29 01:00 UTC) to last Sunday of October (2026-10-25 01:00 UTC)
+    let berlin = must_tz("Europe/Berlin")
+    let eu_spring = days_from_civil(2026i32, 3u8, 29u8) * DAY_SECS + 3600i64
+    assert offset_at_s(berlin, eu_spring - 1i64) == 3600i32
+    assert offset_at_s(berlin, eu_spring) == 7200i32
+    let eu_fall = days_from_civil(2026i32, 10u8, 25u8) * DAY_SECS + 3600i64
+    assert offset_at_s(berlin, eu_fall - 1i64) == 7200i32
+    assert offset_at_s(berlin, eu_fall) == 3600i32
+}
+
+test "Southern Hemisphere DST: Sydney, Auckland, Santiago, Adelaide, Lord Howe, Chatham" {
+    let syd = must_tz("Australia/Sydney")
+    let jan15 = days_from_civil(2026i32, 1u8, 15u8) * DAY_SECS + 12i64 * 3600i64
+    let jul15 = days_from_civil(2026i32, 7u8, 15u8) * DAY_SECS + 12i64 * 3600i64
+    assert offset_at_s(syd, jan15) == 39_600i32
+    assert is_dst_at_s(syd, jan15)
+    assert offset_at_s(syd, jul15) == 36_000i32
+    assert !is_dst_at_s(syd, jul15)
+
+    // Sydney spring-forward gap: 2026-10-04 02:30 -> shifts forward to 03:30 AEDT
+    let syd_gap = wdt(2026i32, 10u8, 4u8, 2u8, 30u8, 0u8)
+    assert resolve_local_s(syd, syd_gap) is .Some(.Gap { skipped_s: 3600i32, .. })
+    let .Some(syd_fwd) = local_to_utc_s(syd, syd_gap, RESOLVE_COMPATIBLE) else { assert false; return }
+    assert utc_to_local_s(syd, syd_fwd).wall == wdt(2026i32, 10u8, 4u8, 3u8, 30u8, 0u8)
+
+    // Sydney fall-back overlap: 2026-04-05 02:30 occurs twice (+11:00 then +10:00)
+    let syd_ov = wdt(2026i32, 4u8, 5u8, 2u8, 30u8, 0u8)
+    match resolve_local_s(syd, syd_ov) {
+        .Some(.Ambiguous { earlier_offset_s, later_offset_s, .. }) => {
+            assert earlier_offset_s == 39_600i32
+            assert later_offset_s == 36_000i32
+        }
+        _ => assert false
+    }
+
+    // Pacific/Auckland (+12:00 NZST / +13:00 NZDT)
+    let akl = must_tz("Pacific/Auckland")
+    assert offset_at_s(akl, jan15) == 46_800i32
+    assert offset_at_s(akl, jul15) == 43_200i32
+
+    // America/Santiago (<-04>4<-03>,M9.1.6/24,M4.1.6/24)
+    let scl = must_tz("America/Santiago")
+    assert offset_at_s(scl, jan15) == -10_800i32
+    assert offset_at_s(scl, jul15) == -14_400i32
+
+    // Australia/Adelaide (+09:30 ACST / +10:30 ACDT)
+    let adl = must_tz("Australia/Adelaide")
+    assert offset_at_s(adl, jan15) == 37_800i32
+    assert offset_at_s(adl, jul15) == 34_200i32
+
+    // Australia/Lord_Howe (+10:30 / +11:00 — 30-minute DST!)
+    let lhi = must_tz("Australia/Lord_Howe")
+    assert offset_at_s(lhi, jan15) == 39_600i32
+    assert offset_at_s(lhi, jul15) == 37_800i32
+    match resolve_local_s(lhi, wdt(2026i32, 10u8, 4u8, 2u8, 15u8, 0u8)) {
+        .Some(.Gap { skipped_s, .. }) => assert skipped_s == 1800i32
+        _ => assert false
+    }
+
+    // Pacific/Chatham (+12:45 / +13:45 — 45-minute offset!)
+    let chat = must_tz("Pacific/Chatham")
+    assert offset_at_s(chat, jan15) == 49_500i32
+    assert offset_at_s(chat, jul15) == 45_900i32
+}
+
+test "Edge-case IANA zones: Dublin negative DST, Nuuk negative hour, Jerusalem >24h, Troll +2h, Asia/Kathmandu" {
+    let jan15 = days_from_civil(2026i32, 1u8, 15u8) * DAY_SECS + 12i64 * 3600i64
+    let jul15 = days_from_civil(2026i32, 7u8, 15u8) * DAY_SECS + 12i64 * 3600i64
+
+    // Europe/Dublin: negative DST (IST=+01:00 in summer, GMT=+00:00 in winter)
+    let dub = must_tz("Europe/Dublin")
+    assert offset_at_s(dub, jan15) == 0i32
+    assert !is_dst_at_s(dub, jan15)
+    assert offset_at_s(dub, jul15) == 3600i32
+    assert is_dst_at_s(dub, jul15)
+    assert resolve_local_s(dub, wdt(2026i32, 3u8, 29u8, 1u8, 30u8, 0u8)) is .Some(.Gap { skipped_s: 3600i32, .. })
+    assert resolve_local_s(dub, wdt(2026i32, 10u8, 25u8, 1u8, 30u8, 0u8)) is .Some(.Ambiguous { .. })
+
+    // America/Nuuk (<-02>2<-01>,M3.5.0/-1,M10.5.0/0 — negative transition hour!)
+    let nuuk = must_tz("America/Nuuk")
+    assert offset_at_s(nuuk, jan15) == -7200i32
+    assert offset_at_s(nuuk, jul15) == -3600i32
+
+    // Asia/Jerusalem (IST-2IDT,M3.4.4/26,M10.5.0 — 26:00 Thursday = 02:00 Friday!)
+    let jer = must_tz("Asia/Jerusalem")
+    assert offset_at_s(jer, jan15) == 7200i32
+    assert offset_at_s(jer, jul15) == 10_800i32
+
+    // Antarctica/Troll (+00:00 winter, +02:00 summer — 2-hour DST shift!)
+    let troll = must_tz("Antarctica/Troll")
+    assert offset_at_s(troll, jan15) == 0i32
+    assert offset_at_s(troll, jul15) == 7200i32
+    match resolve_local_s(troll, wdt(2026i32, 3u8, 29u8, 2u8, 0u8, 0u8)) {
+        .Some(.Gap { skipped_s, .. }) => assert skipped_s == 7200i32
+        _ => assert false
+    }
+
+    // Fixed non-hour offsets: India (+05:30), Nepal (+05:45), Brazil Sao Paulo (-03:00)
+    assert offset_at_s(must_tz("Asia/Kolkata"), jan15) == 19_800i32
+    assert offset_at_s(must_tz("Asia/Kathmandu"), jan15) == 20_700i32
+    assert offset_at_s(must_tz("America/Sao_Paulo"), jan15) == -10_800i32
+}
+
+test "POSIX TZ parser: M-rules, Julian Jn, zero-based n, boundary Jan/Dec, and rejection" {
+    let .Some(us) = parse_posix_tz("EST5EDT,M3.2.0,M11.1.0") else { assert false; return }
+    let ny = must_tz("America/New_York")
+    assert us == ny
+
+    // Julian Jn (J60 = Mar 1 in both leap and non-leap years)
+    let .Some(jul) = parse_posix_tz("TST0TDT,J60/2,J305/2") else { assert false; return }
+    let mar1_2024_utc = days_from_civil(2024i32, 3u8, 1u8) * DAY_SECS + 7200i64
+    assert offset_at_s(jul, mar1_2024_utc - 1i64) == 0i32
+    assert offset_at_s(jul, mar1_2024_utc) == 3600i32
+
+    // Zero-based n (59 in leap year 2024 is Feb 29)
+    let .Some(zb) = parse_posix_tz("TST0TDT,59/0,300/0") else { assert false; return }
+    let feb29_2024 = days_from_civil(2024i32, 2u8, 29u8) * DAY_SECS
+    assert offset_at_s(zb, feb29_2024 - 1i64) == 0i32
+    assert offset_at_s(zb, feb29_2024) == 3600i32
+
+    // Boundary year-edge rule (Jan/Dec transitions)
+    let .Some(edge) = parse_posix_tz("TST0TDT,M1.1.0/0,M12.5.0/26") else { assert false; return }
+    let mid = days_from_civil(2026i32, 6u8, 15u8) * DAY_SECS
+    assert offset_at_s(edge, mid) == 3600i32
+
+    // Malformed POSIX specs rejected fail-closed
+    assert parse_posix_tz("").is_none()
+    assert parse_posix_tz("AB5").is_none()
+    assert parse_posix_tz("EST5EDT").is_none()
+    assert parse_posix_tz("EST5EDT,M13.1.0,M11.1.0").is_none()
+    assert parse_posix_tz("EST5EDT,J0,J300").is_none()
+    assert parse_posix_tz("EST5EDT,M3.2.0,M11.1.0,extra").is_none()
+    assert !is_known_tz("Mars/Olympus_Mons")
+}
+
+test "ms helpers, local_day_minute_to_utc_ms, pre-1970 dates, invalid civil dates, and zero heap allocs" {
+    let syd = must_tz("Australia/Sydney")
+    let day_2026_01_15 = days_from_civil(2026i32, 1u8, 15u8)
+    let .Some(utc_ms) = local_day_minute_to_utc_ms(syd, day_2026_01_15, 9i64 * 60i64 + 30i64, RESOLVE_COMPATIBLE) else { assert false; return }
+    assert local_day_number_ms(syd, utc_ms) == day_2026_01_15
+    assert offset_min_at_ms(syd, utc_ms) == 660i32
+    let z = utc_to_local_ms(syd, utc_ms)
+    assert z.wall == wdt(2026i32, 1u8, 15u8, 9u8, 30u8, 0u8)
+    assert z.weekday == 4u8
+    assert mon_weekday_from_days(day_2026_01_15) == 3u8
+
+    // Pre-1970 negative timestamps (1969-12-31 23:30:00 UTC)
+    let pre = utc_to_local_s(UTC, -1800i64)
+    assert pre.wall == wdt(1969i32, 12u8, 31u8, 23u8, 30u8, 0u8)
+    assert pre.weekday == 3u8
+
+    // Invalid civil dates rejected
+    assert resolve_local_s(UTC, wdt(2025i32, 2u8, 29u8, 12u8, 0u8, 0u8)).is_none()
+    assert resolve_local_s(UTC, wdt(2024i32, 2u8, 29u8, 12u8, 0u8, 0u8)).is_some()
+    assert resolve_local_s(UTC, wdt(2026i32, 4u8, 31u8, 0u8, 0u8, 0u8)).is_none()
+    assert resolve_local_s(UTC, wdt(2026i32, 1u8, 1u8, 24u8, 0u8, 0u8)).is_none()
+    assert local_day_minute_to_utc_ms(UTC, day_2026_01_15, 1440i64, RESOLVE_COMPATIBLE).is_none()
+    assert local_day_minute_to_utc_ms(UTC, day_2026_01_15, -1i64, RESOLVE_COMPATIBLE).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_tz_probe() -> i64 {
+    let syd = lookup_iana("Australia/Sydney") ?? UTC
+    let ny = parse_tz("America/New_York") ?? UTC
+    let off = offset_at_s(syd, 1_780_000_000i64)
+    let utc = local_to_utc_s(ny, wdt(2026i32, 7u8, 15u8, 10u8, 0u8, 0u8), RESOLVE_COMPATIBLE) ?? 0i64
+    utc + off.to_i64()
+}
+
+test "zero heap allocation budget for IANA lookup, offset_at_s, and local_to_utc_s" {
+    assert zero_alloc_tz_probe() > 0i64
+}

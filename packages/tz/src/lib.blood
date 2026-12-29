@@ -1,0 +1,615 @@
+namespace bloodkit.tz
+
+// Pure zero-I/O (caps: [], deps: []) IANA timezone, fixed-offset, and POSIX TZ
+// conversion library for Blood apps (WASM32-safe, zero heap allocations).
+// Covers all 598 IANA zone names (Northern & Southern Hemisphere, half-hour and
+// 45-minute offsets, negative DST, multi-day/negative transition hours) plus
+// exact spring-forward gap and fall-back overlap resolution policies.
+
+pub const DAY_SECS: i64 = 86_400i64
+pub const DAY_MS: i64 = 86_400_000i64
+
+/// Rule kind for `DstTransition.kind`.
+priv const TRANS_KIND_MWD: u8 = 0u8
+priv const TRANS_KIND_JULIAN: u8 = 1u8
+priv const TRANS_KIND_ZERO_DAY: u8 = 2u8
+
+/// A repeating annual DST transition rule (`Mm.w.d[/time]`, `Jn[/time]`, or `n[/time]`).
+@derive(Copy, Eq, Show)
+pub struct DstTransition {
+    pub month: u8
+    pub week: u8
+    pub weekday: u8
+    pub at_sec: i32
+    pub day_of_year: u16 = 0u16
+    pub kind: u8 = 0u8
+}
+
+/// Annual standard/daylight offset rule (offsets in seconds east of UTC).
+@derive(Copy, Eq, Show)
+pub struct TzRule {
+    pub std_offset_s: i32
+    pub dst_offset_s: i32
+    pub has_dst: bool
+    pub dst_start: DstTransition
+    pub dst_end: DstTransition
+}
+
+/// Resolved timezone handle (`Copy`, zero heap allocations).
+@derive(Copy, Eq, Show)
+pub struct TimeZone {
+    pub rule: TzRule
+}
+
+/// Civil local wall-clock date and time components.
+@derive(Copy, Eq, Show)
+pub struct WallDateTime {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub hour: u8 = 0u8
+    pub minute: u8 = 0u8
+    pub second: u8 = 0u8
+}
+
+/// A UTC instant projected into a timezone (`weekday`: 0 = Sunday .. 6 = Saturday).
+@derive(Copy, Eq, Show)
+pub struct ZonedDateTime {
+    pub wall: WallDateTime
+    pub offset_s: i32
+    pub is_dst: bool
+    pub weekday: u8
+    pub epoch_s: i64
+}
+
+/// Exact classification of a local wall-clock time in a timezone.
+@derive(Copy, Eq, Show)
+pub enum LocalResolution {
+    Unique { utc_s: i64, offset_s: i32, is_dst: bool },
+    Ambiguous { earlier_utc_s: i64, earlier_offset_s: i32, later_utc_s: i64, later_offset_s: i32 },
+    Gap { before_utc_s: i64, after_utc_s: i64, skipped_s: i32 },
+}
+
+/// How to resolve repeated local wall times during a fall-back overlap.
+@derive(Copy, Eq, Show)
+pub enum AmbiguousPolicy {
+    Strict,
+    Earlier,
+    Later,
+}
+
+/// How to resolve nonexistent local wall times during a spring-forward gap.
+@derive(Copy, Eq, Show)
+pub enum GapPolicy {
+    Strict,
+    ShiftForward,
+    ShiftBackward,
+}
+
+/// Combined policy for converting local wall time to a single UTC instant.
+@derive(Copy, Eq, Show)
+pub struct ResolvePolicy {
+    pub ambiguous: AmbiguousPolicy = .Earlier
+    pub gap: GapPolicy = .ShiftForward
+}
+
+/// Fixed UTC timezone (`+00:00`, no DST).
+pub const UTC: TimeZone = TimeZone {
+    rule: TzRule {
+        std_offset_s: 0i32,
+        dst_offset_s: 0i32,
+        has_dst: false,
+        dst_start: NO_TRANS,
+        dst_end: NO_TRANS,
+    },
+}
+
+/// Rejects both gaps and overlaps (returns `.None`).
+pub const RESOLVE_STRICT: ResolvePolicy = ResolvePolicy {
+    ambiguous: .Strict,
+    gap: .Strict,
+}
+
+/// Temporal/IANA compatible default: earlier instant on overlap, shift forward across gap.
+pub const RESOLVE_COMPATIBLE: ResolvePolicy = ResolvePolicy {
+    ambiguous: .Earlier,
+    gap: .ShiftForward,
+}
+
+/// Earlier instant on overlap, shift backward before gap.
+pub const RESOLVE_EARLIER: ResolvePolicy = ResolvePolicy {
+    ambiguous: .Earlier,
+    gap: .ShiftBackward,
+}
+
+/// Later instant on overlap, shift forward across gap.
+pub const RESOLVE_LATER: ResolvePolicy = ResolvePolicy {
+    ambiguous: .Later,
+    gap: .ShiftForward,
+}
+
+pub fn package_name() -> str {
+    "bloodkit.tz"
+}
+
+pub fn iana_zone_count() -> u64 {
+    IANA_ZONE_COUNT
+}
+
+/// Constructs a fixed-offset `TimeZone` from seconds east of UTC (clamped/validated to +/-14h).
+pub fn fixed_offset_tz(offset_s: i32) -> Option<TimeZone> {
+    if offset_s < -50_400i32 || offset_s > 50_400i32 { return .None }
+    .Some(TimeZone {
+        rule: TzRule {
+            std_offset_s: offset_s,
+            dst_offset_s: offset_s,
+            has_dst: false,
+            dst_start: NO_TRANS,
+            dst_end: NO_TRANS,
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// O(1) Civil Calendar Math (Howard Hinnant's Algorithms)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let d = a / b
+    if a % b != 0i64 && a < 0i64 { d - 1i64 } else { d }
+}
+
+@inline(always)
+priv fn pos_mod(a: i64, m: i64) -> i64 {
+    let r = a % m
+    if r < 0i64 { r + m } else { r }
+}
+
+@inline(always)
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4i32 == 0i32 && year % 100i32 != 0i32) || year % 400i32 == 0i32
+}
+
+priv const DAYS_IN_MONTH_NORM: [u8; 13] = [
+    0u8, 31u8, 28u8, 31u8, 30u8, 31u8, 30u8, 31u8, 31u8, 30u8, 31u8, 30u8, 31u8,
+]
+
+@inline(always)
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    if month == 0u8 || month > 12u8 { return 0u8 }
+    if month == 2u8 { return if is_leap_year(year) { 29u8 } else { 28u8 } }
+    DAYS_IN_MONTH_NORM[month.to_u64()]
+}
+
+@inline
+pub fn is_valid_wall(w: WallDateTime) -> bool {
+    let dim = days_in_month(w.year, w.month)
+    dim != 0u8 && w.day >= 1u8 && w.day <= dim && w.hour < 24u8 && w.minute < 60u8 && w.second < 60u8
+}
+
+/// Signed days since 1970-01-01 for a valid civil date.
+@inline
+pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = if month <= 2u8 { year.to_i64() - 1i64 } else { year.to_i64() }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2u8 { month.to_i64() - 3i64 } else { month.to_i64() + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day.to_i64() - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146_097i64 + doe - 719_468i64
+}
+
+@inline(always)
+priv fn era_y_doy(days: i64) -> (i64, i64) {
+    let z = days + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    (y, doy)
+}
+
+/// Extracts only the civil year from signed days since 1970-01-01 (skips month/day math).
+@inline(always)
+priv fn year_from_days(days: i64) -> i32 {
+    let (y, doy) = era_y_doy(days)
+    (if doy >= 306i64 { y + 1i64 } else { y }).to_i32()
+}
+
+/// Converts signed days since 1970-01-01 to `(year, month, day)`.
+@inline
+pub fn civil_from_days(days: i64) -> (i32, u8, u8) {
+    let (y, doy) = era_y_doy(days)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = (doy - (153i64 * mp + 2i64) / 5i64 + 1i64).to_u8()
+    let month = (if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }).to_u8()
+    let year = (if month <= 2u8 { y + 1i64 } else { y }).to_i32()
+    (year, month, day)
+}
+
+/// Day of week (`0 = Sunday .. 6 = Saturday`) for days since 1970-01-01 (Thursday).
+@inline(always)
+pub fn weekday_from_days(days: i64) -> u8 {
+    pos_mod(days + 4i64, 7i64).to_u8()
+}
+
+/// ISO Monday-based weekday (`0 = Monday .. 6 = Sunday`) for days since 1970-01-01.
+@inline(always)
+pub fn mon_weekday_from_days(days: i64) -> u8 {
+    pos_mod(days + 3i64, 7i64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// IANA Zone Binary Search & Fixed-Offset Parsing (Zero Heap Allocations)
+// ---------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap)
+priv fn cmp_bytes_from(a: [u8], as_: u64, ae: u64, b: [u8], start_i: u64) -> i32 {
+    let alen = ae - as_
+    let blen = b.len
+    let n = if alen < blen { alen } else { blen }
+    let i = start_i
+    while i < n {
+        let ca = a[as_ + i]
+        let cb = b[i]
+        if ca != cb { return if ca < cb { -1i32 } else { 1i32 } }
+        i += 1u64
+    }
+    if alen < blen { -1i32 } else if alen > blen { 1i32 } else { 0i32 }
+}
+
+@inline(always)
+priv fn trim_ascii_bounds(bs: [u8]) -> (u64, u64) {
+    let n = bs.len
+    if n > 0u64 && bs[0u64] > 32u8 && bs[n - 1u64] > 32u8 {
+        return (0u64, n)
+    }
+    let s: u64 = 0u64
+    let e = n
+    while s < e && (bs[s] == 32u8 || (bs[s] >= 9u8 && bs[s] <= 13u8)) { s += 1u64 }
+    while e > s && (bs[e - 1u64] == 32u8 || (bs[e - 1u64] >= 9u8 && bs[e - 1u64] <= 13u8)) { e -= 1u64 }
+    (s, e)
+}
+
+/// Looks up any of the 598 embedded IANA timezone names (canonical & standard aliases) in O(log N).
+@overflow(wrap)
+pub fn lookup_iana(name: str) -> Option<TimeZone> {
+    let bs: [u8] = name
+    let (s, e) = trim_ascii_bounds(bs)
+    if s >= e { return .None }
+    let c0 = bs[s]
+    if c0 < 'A' || c0 > 'Z' { return .None }
+    let bidx = (c0 - 'A').to_u64()
+    let lo = IANA_ALPHA_START[bidx].to_u64()
+    let hi = IANA_ALPHA_START[bidx + 1u64].to_u64()
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1u64)
+        let entry: [u8] = IANA_ZONE_NAMES[mid]
+        let c = cmp_bytes_from(bs, s, e, entry, 1u64)
+        if c == 0i32 {
+            let ridx = IANA_ZONE_RULE_IDX[mid].to_u64()
+            return .Some(TimeZone { rule: IANA_RULES[ridx] })
+        }
+        if c < 0i32 { hi = mid } else { lo = mid + 1u64 }
+    }
+    .None
+}
+
+@inline(always)
+priv fn parse_2d_opt(bs: [u8], at: u64, end: u64) -> Option<i32> {
+    if at + 2u64 > end { return .None }
+    let a = bs[at]
+    let b = bs[at + 1u64]
+    if a < '0' || a > '9' || b < '0' || b > '9' { return .None }
+    .Some(((a - '0').to_i32() * 10i32) + (b - '0').to_i32())
+}
+
+@inline(always)
+priv fn span_eq(bs: [u8], s: u64, e: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    if e - s != lb.len { return false }
+    let i: u64 = 0u64
+    while i < lb.len {
+        if bs[s + i] != lb[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Parses fixed offsets (`UTC`, `Z`, `GMT`, `Etc/UTC`, `+HH`, `+HH:MM`, `+HHMM`,
+/// `UTC+05:30`, `UTC-08:00`, `GMT+02:00`) into seconds east of UTC in `[-50400, +50400]`.
+pub fn parse_fixed_offset_s(spec: str) -> Option<i32> {
+    let bs: [u8] = spec
+    let (s, e) = trim_ascii_bounds(bs)
+    let len = e - s
+    if len == 0u64 { return .None }
+    if span_eq(bs, s, e, "UTC") || span_eq(bs, s, e, "Z") || span_eq(bs, s, e, "GMT") || span_eq(bs, s, e, "Etc/UTC") {
+        return .Some(0i32)
+    }
+    let pos = s
+    if len >= 4u64 && (span_eq(bs, s, s + 3u64, "UTC") || span_eq(bs, s, s + 3u64, "GMT")) {
+        pos = s + 3u64
+    }
+    let rem = e - pos
+    if rem != 3u64 && rem != 5u64 && rem != 6u64 { return .None }
+    let sign_b = bs[pos]
+    if sign_b != '+' && sign_b != '-' { return .None }
+    let hh = parse_2d_opt(bs, pos + 1u64, e)?
+    let mm = if rem == 3u64 {
+        0i32
+    } else if rem == 5u64 {
+        parse_2d_opt(bs, pos + 3u64, e)?
+    } else {
+        if bs[pos + 3u64] != ':' { return .None }
+        parse_2d_opt(bs, pos + 4u64, e)?
+    }
+    if hh > 14i32 || mm > 59i32 || (hh == 14i32 && mm > 0i32) { return .None }
+    let secs = hh * 3600i32 + mm * 60i32
+    .Some(if sign_b == '-' { 0i32 - secs } else { secs })
+}
+
+/// Parses fixed offsets into signed minutes east of UTC.
+pub fn parse_fixed_offset_min(spec: str) -> Option<i32> {
+    match parse_fixed_offset_s(spec) {
+        .Some(s) => .Some(s / 60i32)
+        .None => .None
+    }
+}
+
+/// Unified timezone resolver: tries fixed offsets, then all 598 IANA names, then POSIX TZ strings.
+pub fn parse_tz(spec: str) -> Option<TimeZone> {
+    if parse_fixed_offset_s(spec) is .Some(off_s) {
+        return fixed_offset_tz(off_s)
+    }
+    if lookup_iana(spec) is .Some(tz) {
+        return .Some(tz)
+    }
+    parse_posix_tz(spec)
+}
+
+/// Returns true when `spec` resolves to a known fixed offset, IANA zone, or valid POSIX TZ rule.
+pub fn is_known_tz(spec: str) -> bool {
+    parse_tz(spec).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// DST Transition Evaluation & UTC <-> Local Wall Conversions
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn eval_mwd_utc_s(year: i32, tr: DstTransition, prev_off_s: i32) -> i64 {
+    let first = days_from_civil(year, tr.month, 1u8)
+    let first_dow = pos_mod(first + 4i64, 7i64)
+    let delta = pos_mod(tr.weekday.to_i64() - first_dow, 7i64)
+    let d = first + delta + (tr.week.to_i64() - 1i64) * 7i64
+    let day_num = if tr.week == 5u8 {
+        let next_first = first + days_in_month(year, tr.month).to_i64()
+        if d >= next_first { d - 7i64 } else { d }
+    } else {
+        d
+    }
+    day_num * DAY_SECS + tr.at_sec.to_i64() - prev_off_s.to_i64()
+}
+
+priv fn eval_transition_utc_s(year: i32, tr: DstTransition, prev_off_s: i32) -> i64 {
+    if tr.kind == TRANS_KIND_MWD {
+        return eval_mwd_utc_s(year, tr, prev_off_s)
+    }
+    let day_num = if tr.kind == TRANS_KIND_JULIAN {
+        let jan1 = days_from_civil(year, 1u8, 1u8)
+        let off = tr.day_of_year.to_i64() - 1i64
+        let adj = if is_leap_year(year) && tr.day_of_year >= 60u16 { off + 1i64 } else { off }
+        jan1 + adj
+    } else {
+        days_from_civil(year, 1u8, 1u8) + tr.day_of_year.to_i64()
+    }
+    day_num * DAY_SECS + tr.at_sec.to_i64() - prev_off_s.to_i64()
+}
+
+@inline(always)
+priv fn offset_from_pair(r: TzRule, utc_s: i64, t_start: i64, t_end: i64) -> i32 {
+    if t_start <= t_end {
+        if utc_s >= t_start && utc_s < t_end { r.dst_offset_s } else { r.std_offset_s }
+    } else {
+        if utc_s >= t_start || utc_s < t_end { r.dst_offset_s } else { r.std_offset_s }
+    }
+}
+
+@inline(always)
+priv fn rule_near_year_edge(r: TzRule) -> bool {
+    if r.dst_start.kind != TRANS_KIND_MWD || r.dst_end.kind != TRANS_KIND_MWD { return true }
+    r.dst_start.month == 1u8 || r.dst_start.month == 12u8 || r.dst_end.month == 1u8 || r.dst_end.month == 12u8
+}
+
+@cold
+priv fn offset_at_s_boundary(r: TzRule, utc_s: i64, year: i32) -> i32 {
+    let best_t: i64 = -9_223_372_036_854_775_807i64
+    let best_off: i32 = r.std_offset_s
+    let yr = year - 1i32
+    while yr <= year + 1i32 {
+        let ts = eval_transition_utc_s(yr, r.dst_start, r.std_offset_s)
+        if ts <= utc_s && ts >= best_t {
+            best_t = ts
+            best_off = r.dst_offset_s
+        }
+        let te = eval_transition_utc_s(yr, r.dst_end, r.dst_offset_s)
+        if te <= utc_s && te >= best_t {
+            best_t = te
+            best_off = r.std_offset_s
+        }
+        yr += 1i32
+    }
+    best_off
+}
+
+/// Returns the UTC offset in seconds east of UTC in `tz` at Unix timestamp `utc_s`.
+pub fn offset_at_s(tz: TimeZone, utc_s: i64) -> i32 {
+    let r = tz.rule
+    if !r.has_dst { return r.std_offset_s }
+    let year = year_from_days(floor_div(utc_s, DAY_SECS))
+    if rule_near_year_edge(r) {
+        return offset_at_s_boundary(r, utc_s, year)
+    }
+    let t_start = eval_mwd_utc_s(year, r.dst_start, r.std_offset_s)
+    let t_end = eval_mwd_utc_s(year, r.dst_end, r.dst_offset_s)
+    offset_from_pair(r, utc_s, t_start, t_end)
+}
+
+/// Returns the UTC offset in seconds east of UTC at Unix millisecond timestamp `utc_ms`.
+@inline
+pub fn offset_at_ms(tz: TimeZone, utc_ms: i64) -> i32 {
+    offset_at_s(tz, floor_div(utc_ms, 1000i64))
+}
+
+/// Returns the UTC offset in minutes east of UTC at Unix millisecond timestamp `utc_ms`.
+@inline
+pub fn offset_min_at_ms(tz: TimeZone, utc_ms: i64) -> i32 {
+    offset_at_s(tz, floor_div(utc_ms, 1000i64)) / 60i32
+}
+
+/// Returns true if daylight/summer time (the higher offset of a DST-observing zone) is active at `utc_s`.
+@inline
+pub fn is_dst_at_s(tz: TimeZone, utc_s: i64) -> bool {
+    let r = tz.rule
+    if !r.has_dst || r.std_offset_s == r.dst_offset_s { return false }
+    let hi = if r.dst_offset_s > r.std_offset_s { r.dst_offset_s } else { r.std_offset_s }
+    offset_at_s(tz, utc_s) == hi
+}
+
+/// Converts Unix epoch seconds to local `ZonedDateTime` in `tz`.
+pub fn utc_to_local_s(tz: TimeZone, utc_s: i64) -> ZonedDateTime {
+    let off_s = offset_at_s(tz, utc_s)
+    let local_s = utc_s + off_s.to_i64()
+    let days = floor_div(local_s, DAY_SECS)
+    let sec_of_day = pos_mod(local_s, DAY_SECS)
+    let (year, month, day) = civil_from_days(days)
+    let hour = (sec_of_day / 3600i64).to_u8()
+    let rem = sec_of_day - hour.to_i64() * 3600i64
+    let minute = (rem / 60i64).to_u8()
+    let second = (rem - minute.to_i64() * 60i64).to_u8()
+    let r = tz.rule
+    let hi = if r.dst_offset_s > r.std_offset_s { r.dst_offset_s } else { r.std_offset_s }
+    let is_dst = r.has_dst && r.std_offset_s != r.dst_offset_s && off_s == hi
+    ZonedDateTime {
+        wall: WallDateTime { year, month, day, hour, minute, second },
+        offset_s: off_s,
+        is_dst: is_dst,
+        weekday: weekday_from_days(days),
+        epoch_s: utc_s,
+    }
+}
+
+/// Converts Unix epoch milliseconds to local `ZonedDateTime` in `tz` (floored to whole seconds).
+pub fn utc_to_local_ms(tz: TimeZone, utc_ms: i64) -> ZonedDateTime {
+    utc_to_local_s(tz, floor_div(utc_ms, 1000i64))
+}
+
+/// Days since 1970-01-01 in local wall time of `tz` for Unix epoch milliseconds `utc_ms`.
+@inline
+pub fn local_day_number_ms(tz: TimeZone, utc_ms: i64) -> i64 {
+    let off_s = offset_at_ms(tz, utc_ms)
+    floor_div(utc_ms + off_s.to_i64() * 1000i64, DAY_MS)
+}
+
+/// Resolves a local wall-clock timestamp `wall` in `tz` to `.Unique`, `.Ambiguous` (overlap),
+/// or `.Gap` (spring-forward). Returns `.None` if `wall` is an invalid civil calendar date/time.
+pub fn resolve_local_s(tz: TimeZone, wall: WallDateTime) -> Option<LocalResolution> {
+    if !is_valid_wall(wall) { return .None }
+    let wall_s = days_from_civil(wall.year, wall.month, wall.day) * DAY_SECS
+        + wall.hour.to_i64() * 3600i64
+        + wall.minute.to_i64() * 60i64
+        + wall.second.to_i64()
+    let r = tz.rule
+    if !r.has_dst || r.std_offset_s == r.dst_offset_s {
+        return .Some(.Unique {
+            utc_s: wall_s - r.std_offset_s.to_i64(),
+            offset_s: r.std_offset_s,
+            is_dst: false,
+        })
+    }
+    let o_hi = if r.dst_offset_s > r.std_offset_s { r.dst_offset_s } else { r.std_offset_s }
+    let o_lo = if r.dst_offset_s > r.std_offset_s { r.std_offset_s } else { r.dst_offset_s }
+    let t1 = wall_s - o_hi.to_i64()
+    let t2 = wall_s - o_lo.to_i64()
+    let (ok1, ok2) = if !rule_near_year_edge(r) && wall.month >= 2u8 && wall.month <= 11u8 {
+        let t_start = eval_mwd_utc_s(wall.year, r.dst_start, r.std_offset_s)
+        let t_end = eval_mwd_utc_s(wall.year, r.dst_end, r.dst_offset_s)
+        (offset_from_pair(r, t1, t_start, t_end) == o_hi, offset_from_pair(r, t2, t_start, t_end) == o_lo)
+    } else {
+        (offset_at_s(tz, t1) == o_hi, offset_at_s(tz, t2) == o_lo)
+    }
+    if ok1 && ok2 {
+        return .Some(.Ambiguous {
+            earlier_utc_s: t1,
+            earlier_offset_s: o_hi,
+            later_utc_s: t2,
+            later_offset_s: o_lo,
+        })
+    }
+    if ok1 {
+        return .Some(.Unique { utc_s: t1, offset_s: o_hi, is_dst: true })
+    }
+    if ok2 {
+        return .Some(.Unique { utc_s: t2, offset_s: o_lo, is_dst: false })
+    }
+    .Some(.Gap {
+        before_utc_s: t1,
+        after_utc_s: t2,
+        skipped_s: o_hi - o_lo,
+    })
+}
+
+/// Applies `policy` to a `LocalResolution`, returning the resolved UTC seconds or `.None`.
+@inline
+pub fn apply_resolution_policy(res: LocalResolution, policy: ResolvePolicy) -> Option<i64> {
+    match res {
+        .Unique { utc_s, .. } => .Some(utc_s)
+        .Ambiguous { earlier_utc_s, later_utc_s, .. } => match policy.ambiguous {
+            .Strict => .None
+            .Earlier => .Some(earlier_utc_s)
+            .Later => .Some(later_utc_s)
+        }
+        .Gap { before_utc_s, after_utc_s, .. } => match policy.gap {
+            .Strict => .None
+            .ShiftForward => .Some(after_utc_s)
+            .ShiftBackward => .Some(before_utc_s)
+        }
+    }
+}
+
+/// Converts a local wall-clock datetime in `tz` to Unix epoch seconds under `policy`.
+pub fn local_to_utc_s(tz: TimeZone, wall: WallDateTime, policy: ResolvePolicy) -> Option<i64> {
+    let res = resolve_local_s(tz, wall)?
+    apply_resolution_policy(res, policy)
+}
+
+/// Converts a local wall-clock datetime in `tz` to Unix epoch milliseconds under `policy`.
+pub fn local_to_utc_ms(tz: TimeZone, wall: WallDateTime, policy: ResolvePolicy) -> Option<i64> {
+    match local_to_utc_s(tz, wall, policy) {
+        .Some(s) => .Some(s * 1000i64)
+        .None => .None
+    }
+}
+
+/// Converts a local civil day number (days since 1970-01-01) and `minute_of_day` (`0..1440`)
+/// to Unix epoch milliseconds under `policy`.
+pub fn local_day_minute_to_utc_ms(
+    tz: TimeZone,
+    local_day: i64,
+    minute_of_day: i64,
+    policy: ResolvePolicy,
+) -> Option<i64> {
+    if minute_of_day < 0i64 || minute_of_day >= 1440i64 { return .None }
+    let (year, month, day) = civil_from_days(local_day)
+    let wall = WallDateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: (minute_of_day / 60i64).to_u8(),
+        minute: (minute_of_day % 60i64).to_u8(),
+        second: 0u8,
+    }
+    local_to_utc_ms(tz, wall, policy)
+}

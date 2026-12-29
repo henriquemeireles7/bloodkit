@@ -8,6 +8,7 @@ Workspace {
         "packages/otel-sink",
         "packages/browser",
         "packages/color",
+        "packages/tz",
         "packages/visual",
         "packages/resilience",
         "packages/extract",
