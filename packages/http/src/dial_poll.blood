@@ -1,0 +1,224 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Non-Blocking Client Dial Step State Machine (`Connecting -> Sending -> Reading`)
+// ---------------------------------------------------------------------------
+
+priv const DIAL_DEFAULT_CONNECT_TIMEOUT_MS: i64 = 1_000i64
+priv const DIAL_DEFAULT_TOTAL_TIMEOUT_MS: i64 = 5_000i64
+priv const DIAL_MAX_SEND_STEPS_PER_TICK: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum DialPhase {
+    Connecting,
+    Sending,
+    Reading,
+}
+
+@derive(Eq, Show)
+pub enum DialStepResult {
+    Wait(std.sys.Interest),
+    Done(ClientResponse),
+    Failed(str),
+}
+
+pub struct DialStep {
+    pub phase: DialPhase
+    pub wire: std.bytes.Bytes
+    pub sent: u64 = 0u64
+    pub connect_deadline_ms: i64
+    pub call_deadline_ms: i64
+    pub deadline_ms: i64
+    pub max_response_bytes: u64
+    pub reader: ResponseReadBuf
+    pub final_url: str
+    pub resolved_ip: str
+    priv resolved_ip_v4: str = ""
+}
+
+@inline
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    let max_i64 = 9_223_372_036_854_775_807i64
+    if b > 0i64 && a > max_i64 - b { return max_i64 }
+    a + b
+}
+
+/// Returns the `std.sys.Interest` required by a `DialPhase` (`Writable` while Connecting/Sending,
+/// `Readable` while Reading).
+@inline
+pub fn dial_phase_interest(phase: DialPhase) -> std.sys.Interest {
+    if phase == .Reading { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+}
+
+/// Returns the `std.sys.Interest` to register or modify in `std.sys.Poll` for `step`.
+@inline
+pub fn DialStep.interest(step: DialStep) -> std.sys.Interest {
+    dial_phase_interest(step.phase)
+}
+
+/// Starts a non-blocking HTTP/1.1 client dial from an already SSRF-validated `ParsedClientUrl`.
+/// Rejects `https://` cleanly (non-blocking TLS handshakes are driven separately).
+pub fn start_dial_parsed(
+    method: str,
+    url: str,
+    parsed: ParsedClientUrl,
+    body: str,
+    opts: ClientOptions,
+    connect_timeout_ms: i64,
+    now_ms: i64,
+) -> Result<(std.os.Fd, DialStep), str> needs { std.sys.Net } {
+    if parsed.scheme != "http" {
+        return .Err("non-blocking dial only supports http:// URLs")
+    }
+    let clean_method = validate_client_method(method)?
+    let wire = build_client_request_wire_bytes(clean_method, parsed, body, opts)?
+    let candidates = collect_connect_candidates(parsed)
+    if candidates.is_empty() {
+        return .Err("no resolved IP address to connect")
+    }
+    let ip = candidates[0u64]
+    let addr = resolved_ip_to_socket_addr(ip, parsed.port)
+    let started: Result<std.os.TcpConnectStart, std.sys.IoError> = try {
+        .Ok(std.sys.Net.connect_start(addr)?)
+    } catch {
+        err => .Err(err)
+    }
+    let (fd, phase) = match move started {
+        .Ok(.Connected { fd }) => {
+            let _nb = try std.sys.Net.set_nonblocking(fd, true)
+            (move fd, DialPhase.Sending)
+        }
+        .Ok(.InProgress { fd }) => {
+            let _nb = try std.sys.Net.set_nonblocking(fd, true)
+            (move fd, DialPhase.Connecting)
+        }
+        .Err(_) => return .Err("TCP connect_start failed")
+    }
+    let total_ms = if opts.timeout_ms <= 0i64 { DIAL_DEFAULT_TOTAL_TIMEOUT_MS } else { opts.timeout_ms }
+    let conn_ms = if connect_timeout_ms <= 0i64 { DIAL_DEFAULT_CONNECT_TIMEOUT_MS } else { connect_timeout_ms }
+    let call_deadline = sat_add_i64(now_ms, total_ms)
+    let connect_deadline = std.num.min(call_deadline, sat_add_i64(now_ms, conn_ms))
+    let deadline = if phase == .Connecting { connect_deadline } else { call_deadline }
+    let max_resp = if opts.max_response_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { opts.max_response_bytes }
+    let reader = ResponseReadBuf.new()
+    reader.raw_bytes_only = opts.raw_bytes_only
+    reader.head_only = clean_method == "HEAD"
+    let resolved_v4 = match ip {
+        .V4(v4) => format_ipv4_dotted(v4)
+        .V6(_) => ""
+    }
+    let step = DialStep {
+        phase: phase,
+        wire: move wire,
+        sent: 0u64,
+        connect_deadline_ms: connect_deadline,
+        call_deadline_ms: call_deadline,
+        deadline_ms: deadline,
+        max_response_bytes: max_resp,
+        reader: move reader,
+        final_url: url.clone(),
+        resolved_ip: format_resolved_ip(ip),
+        resolved_ip_v4: resolved_v4,
+    }
+    .Ok((move fd, move step))
+}
+
+/// Validates `url` under `opts`'s SSRF `NetworkPolicy` (literal IPv4/IPv6/`localhost`, HTTP only)
+/// and starts a non-blocking TCP dial without blocking the event loop.
+pub fn start_dial(
+    method: str,
+    url: str,
+    body: str,
+    opts: ClientOptions,
+    connect_timeout_ms: i64,
+    now_ms: i64,
+) -> Result<(std.os.Fd, DialStep), str> needs { std.sys.Net } {
+    let policy = effective_network_policy(opts)
+    let parsed = validate_client_url_with_policy(url, policy)?
+    start_dial_parsed(method, url, parsed, body, opts, connect_timeout_ms, now_ms)
+}
+
+/// Convenience wrapper around `start_dial` using the default 1s connect timeout (clamped to `opts.timeout_ms`).
+pub fn start_dial_url(
+    url: str,
+    method: str,
+    body: str,
+    opts: ClientOptions,
+    now_ms: i64,
+) -> Result<(std.os.Fd, DialStep), str> needs { std.sys.Net } {
+    start_dial(method, url, body, opts, DIAL_DEFAULT_CONNECT_TIMEOUT_MS, now_ms)
+}
+
+priv fn step_dial_sending(fd: std.os.Fd, mut step: DialStep) -> Option<DialStepResult> needs { std.sys.Net } {
+    let ticks: u64 = 0u64
+    while ticks < DIAL_MAX_SEND_STEPS_PER_TICK && step.sent < step.wire.len() {
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.send_from(fd, step.wire, step.sent)?)
+        } catch {
+            err => .Err(err)
+        }
+        match got {
+            .Ok(0u64) => return .Some(.Failed("send failed"))
+            .Ok(n) => {
+                step.sent += n
+                ticks += 1u64
+            }
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    return .Some(.Wait(std.sys.Interest.of(.Writable)))
+                }
+                return .Some(.Failed("send failed"))
+            }
+        }
+    }
+    if step.sent < step.wire.len() {
+        return .Some(.Wait(std.sys.Interest.of(.Writable)))
+    }
+    step.phase = .Reading
+    step.wire = std.bytes.Bytes.new()
+    .None
+}
+
+priv fn step_dial_reading(fd: std.os.Fd, mut step: DialStep) -> DialStepResult needs { std.sys.Net } {
+    match step_response_read(fd, mut step.reader, step.max_response_bytes) {
+        .Pending => .Wait(std.sys.Interest.of(.Readable))
+        .Done(res) => {
+            res.final_url = std.mem.replace(mut step.final_url, "")
+            res.resolved_ip = std.mem.replace(mut step.resolved_ip, "")
+            res.resolved_ip_v4 = std.mem.replace(mut step.resolved_ip_v4, "")
+            .Done(move res)
+        }
+        .Failed(e) => .Failed(e)
+    }
+}
+
+/// Advances a non-blocking HTTP dial one poll tick (`Connecting -> Sending -> Reading`).
+/// When `.Connecting` completes, immediately falls through into `.Sending`.
+/// When `.Sending` drains the full request wire, transitions to `.Reading`, releases `step.wire`,
+/// and attempts one non-blocking read step (returning `.Done` if already ready or `.Wait(Readable)`).
+pub fn step_dial(
+    fd: std.os.Fd,
+    mut step: DialStep,
+    now_ms: i64,
+) -> DialStepResult needs { std.sys.Net } {
+    if now_ms >= step.deadline_ms {
+        return .Failed("dial timed out")
+    }
+    if step.phase == .Connecting {
+        let ok = try {
+            std.sys.Net.connect_finish(fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !ok { return .Failed("connect failed") }
+        step.phase = .Sending
+        step.deadline_ms = step.call_deadline_ms
+    }
+    if step.phase == .Sending {
+        if step_dial_sending(fd, mut step) is .Some(res) {
+            return move res
+        }
+    }
+    step_dial_reading(fd, mut step)
+}

@@ -14,6 +14,9 @@ pub const DEFAULT_MAX_CONNS: u64 = 256u64
 pub const DEFAULT_WRITE_TIMEOUT_MS: i64 = 5_000i64
 pub const DEFAULT_MAX_WRITE_BUF_BYTES: u64 = 16_777_216u64
 
+/// Common security headers prefix emitted before `Content-Security-Policy:`.
+priv const SEC_HEADERS_BEFORE_CSP: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: "
+
 /// Hardened default security headers (strict CSP with NO 'unsafe-inline' in script-src).
 pub const DEFAULT_SEC_HEADERS: str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\n"
 
@@ -56,6 +59,7 @@ pub struct HttpResponse {
     pub keep_alive: bool = false
     pub is_sse: bool = false
     pub use_sandbox_csp: bool = false
+    pub csp: str = ""
 }
 
 impl std.Show for HttpResponse {
@@ -85,6 +89,7 @@ impl std.Eq for HttpResponse {
             && a.keep_alive == b.keep_alive
             && a.is_sse == b.is_sse
             && a.use_sandbox_csp == b.use_sandbox_csp
+            && a.csp == b.csp
     }
 }
 
@@ -288,6 +293,31 @@ pub fn with_header(res: HttpResponse, name: str, value: str) -> Result<HttpRespo
     .Ok(out)
 }
 
+@inline
+priv fn is_valid_non_empty_header_value(value: str) -> bool {
+    let bs: [u8] = value
+    let n = bs.len
+    let has_non_ws = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if (b < 32u8 && b != '\t') || b == 127u8 { return false }
+        if b > 32u8 { has_non_ws = true }
+        i += 1u64
+    }
+    has_non_ws
+}
+
+/// Sets a per-response `Content-Security-Policy` override after rejecting empty or CRLF/CTL values.
+pub fn with_csp(res: HttpResponse, csp: str) -> Result<HttpResponse, str> {
+    if !is_valid_non_empty_header_value(csp) {
+        return .Err("empty or invalid Content-Security-Policy header value")
+    }
+    let out = res.clone()
+    out.csp = csp.clone()
+    .Ok(out)
+}
+
 pub fn json_response(status: u16, body_json: str) -> HttpResponse {
     HttpResponse {
         status: status,
@@ -412,12 +442,22 @@ pub fn sse_response(event_name: str, data: str, event_id: str) -> HttpResponse {
     }
 }
 
-priv fn push_safe_sec_headers(mut out: std.bytes.Bytes, use_sandbox_csp: bool) {
+priv fn push_safe_sec_headers(mut out: std.bytes.Bytes, use_sandbox_csp: bool, csp: str) {
+    if !csp.is_empty() {
+        if is_valid_non_empty_header_value(csp) {
+            out.push_str(SEC_HEADERS_BEFORE_CSP)
+            out.push_str(csp)
+            out.push_str("\r\n")
+        } else {
+            out.push_str(DEFAULT_SEC_HEADERS)
+        }
+        return
+    }
     if !use_sandbox_csp {
         out.push_str(DEFAULT_SEC_HEADERS)
         return
     }
-    out.push_str("X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: ")
+    out.push_str(SEC_HEADERS_BEFORE_CSP)
     out.push_str(SANDBOX_SITE_CSP)
     out.push_str("\r\n")
 }
@@ -442,10 +482,23 @@ priv fn response_body_len(res: HttpResponse) -> u64 {
 }
 
 priv const FAST_HDR_200_JSON_PREFIX: str = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: "
+priv const FAST_HDR_200_HTML_PREFIX: str = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
 priv const FAST_HDR_200_BIN_PREFIX: str = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: "
 priv const FAST_HDR_200_TEXT_PREFIX: str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: "
+priv const FAST_HDR_MID_CSP_PREFIX: str = "\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: "
+priv const FAST_HDR_CSP_TAIL_KA: str = "\r\nConnection: keep-alive\r\n\r\n"
+priv const FAST_HDR_CSP_TAIL_CLOSE: str = "\r\nConnection: close\r\n\r\n"
 priv const FAST_HDR_TAIL_KA: str = "\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: keep-alive\r\n\r\n"
 priv const FAST_HDR_TAIL_CLOSE: str = "\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
+
+@inline
+priv fn fast_200_content_type_prefix(content_type: str) -> str {
+    if content_type == "application/json; charset=utf-8" { return FAST_HDR_200_JSON_PREFIX }
+    if content_type == "text/html; charset=utf-8" { return FAST_HDR_200_HTML_PREFIX }
+    if content_type == "application/octet-stream" { return FAST_HDR_200_BIN_PREFIX }
+    if content_type == "text/plain; charset=utf-8" { return FAST_HDR_200_TEXT_PREFIX }
+    ""
+}
 
 @inline
 priv fn try_push_fast_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) -> bool {
@@ -455,18 +508,17 @@ priv fn try_push_fast_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) 
     if res.status_text != "OK" || res.cache_control != "no-cache" {
         return false
     }
-    let prefix = if res.content_type == "application/json; charset=utf-8" {
-        FAST_HDR_200_JSON_PREFIX
-    } else if res.content_type == "application/octet-stream" {
-        FAST_HDR_200_BIN_PREFIX
-    } else if res.content_type == "text/plain; charset=utf-8" {
-        FAST_HDR_200_TEXT_PREFIX
-    } else {
-        return false
-    }
+    let prefix = fast_200_content_type_prefix(res.content_type)
+    if prefix.is_empty() { return false }
     out.push_str(prefix)
     out.push_u64(response_body_len(res))
-    out.push_str(if res.keep_alive { FAST_HDR_TAIL_KA } else { FAST_HDR_TAIL_CLOSE })
+    if !res.csp.is_empty() && is_valid_non_empty_header_value(res.csp) {
+        out.push_str(FAST_HDR_MID_CSP_PREFIX)
+        out.push_str(res.csp)
+        out.push_str(if res.keep_alive { FAST_HDR_CSP_TAIL_KA } else { FAST_HDR_CSP_TAIL_CLOSE })
+    } else {
+        out.push_str(if res.keep_alive { FAST_HDR_TAIL_KA } else { FAST_HDR_TAIL_CLOSE })
+    }
     true
 }
 
@@ -497,7 +549,7 @@ priv fn push_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) {
         out.push_str("no-cache")
     }
     out.push_str("\r\n")
-    push_safe_sec_headers(mut out, res.use_sandbox_csp)
+    push_safe_sec_headers(mut out, res.use_sandbox_csp, res.csp)
     if !res.extra_headers.is_empty() {
         push_extra_headers(mut out, res.extra_headers.view_of())
     }
@@ -509,7 +561,8 @@ priv fn push_wire_headers(mut out: std.bytes.Bytes, res: HttpResponse) {
 }
 
 priv fn encode_headers_bytes(res: HttpResponse) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(420u64)
+    let cap = if res.csp.is_empty() { 420u64 } else { 288u64 + res.csp.len() }
+    let out = std.bytes.Bytes.with_capacity(cap)
     push_wire_headers(mut out, res)
     out
 }
@@ -520,7 +573,7 @@ pub fn encode_headers(res: HttpResponse) -> str {
 }
 
 pub fn encode_response_bytes(res: HttpResponse) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(response_body_len(res) + 420u64)
+    let out = std.bytes.Bytes.with_capacity(response_body_len(res) + 420u64 + res.csp.len())
     push_wire_headers(mut out, res)
     match res.body_bytes {
         .Some(bs) => out.push_bytes(bs.view_of())
@@ -550,214 +603,6 @@ pub fn get_header(req: HttpRequest, name: str) -> str {
             i += 1u64
         }
         if ok { return h.value.clone() }
-    }
-    ""
-}
-
-// ---------------------------------------------------------------------------
-// URL Decoding, Query, Form-Urlencoded & Cookie Parsing
-// ---------------------------------------------------------------------------
-
-@inline
-priv fn range_has_pct_or_plus_bytes(bs: [u8], start: u64, end: u64) -> bool {
-    let i = start
-    while i < end {
-        let b = bs[i]
-        if b == '%' || b == '+' { return true }
-        i += 1u64
-    }
-    false
-}
-
-priv fn url_decode_bytes_range(bs: [u8], start: u64, end: u64) -> str {
-    if !range_has_pct_or_plus_bytes(bs, start, end) {
-        return std.text.from_utf8_lossy(bs[start..end])
-    }
-    let out = std.bytes.Bytes.with_capacity(end - start)
-    let i = start
-    while i < end {
-        let b = bs[i]
-        if b == '+' {
-            out.push_byte(' ')
-            i += 1u64
-        } else if b == '%' && i + 2u64 < end {
-            let decoded = false
-            if std.enc.hex_nibble(bs[i + 1u64]) is .Some(hi) {
-                if std.enc.hex_nibble(bs[i + 2u64]) is .Some(lo) {
-                    out.push_byte((hi << 4u8) | lo)
-                    i += 3u64
-                    decoded = true
-                }
-            }
-            if !decoded { out.push_byte('%'); i += 1u64 }
-        } else {
-            out.push_byte(b)
-            i += 1u64
-        }
-    }
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
-priv fn url_decode_range(s: str, bs: [u8], start: u64, end: u64) -> str {
-    if !range_has_pct_or_plus_bytes(bs, start, end) {
-        return s[start..end].clone()
-    }
-    url_decode_bytes_range(bs, start, end)
-}
-
-pub fn url_decode(s: str) -> str {
-    let bs: [u8] = s
-    url_decode_range(s, bs, 0u64, bs.len)
-}
-
-// Bitmasks for RFC 3986 unreserved bytes: ALPHA / DIGIT / "-" / "." / "_" / "~"
-// ASCII 0..63: '-' (45), '.' (46), '0'..'9' (48..57)
-priv const URL_UNRESERVED_LO: u64 = 0x03ff_6000_0000_0000u64
-// ASCII 64..127: 'A'..'Z' (65..90), '_' (95), 'a'..'z' (97..122), '~' (126)
-priv const URL_UNRESERVED_HI: u64 = 0x47ff_fffe_87ff_fffeu64
-
-@inline
-priv fn is_url_unreserved(b: u8) -> bool {
-    if b < 64u8 {
-        ((URL_UNRESERVED_LO >> b.to_u64()) & 1u64) != 0u64
-    } else if b < 128u8 {
-        ((URL_UNRESERVED_HI >> (b - 64u8).to_u64()) & 1u64) != 0u64
-    } else {
-        false
-    }
-}
-
-@inline
-priv fn hex_upper_digit(nib: u8) -> u8 {
-    if nib < 10u8 { '0' + nib } else { 'A' + (nib - 10u8) }
-}
-
-/// Percent-encodes `s` per RFC 3986 (unreserved: `ALPHA / DIGIT / "-" / "." / "_" / "~"`),
-/// emitting uppercase `%XX` escapes for every other byte so `url_decode(url_encode(s)) == s`.
-pub fn url_encode(s: str) -> str {
-    let bs: [u8] = s
-    let n = bs.len
-    let first: u64 = 0u64
-    while first < n && is_url_unreserved(bs[first]) {
-        first += 1u64
-    }
-    if first == n { return s.clone() }
-    let rem = n - first
-    let est = n + std.num.min(rem * 2u64, rem / 2u64 + 32u64)
-    let out = std.bytes.Bytes.with_capacity(est)
-    if first > 0u64 {
-        out.push_bytes(bs[0u64..first])
-    }
-    let i = first
-    while i < n {
-        let b = bs[i]
-        out.push_byte('%')
-        out.push_byte(hex_upper_digit(b >> 4u8))
-        out.push_byte(hex_upper_digit(b & 0x0fu8))
-        i += 1u64
-        let run_start = i
-        while i < n && is_url_unreserved(bs[i]) {
-            i += 1u64
-        }
-        if i > run_start {
-            out.push_bytes(bs[run_start..i])
-        }
-    }
-    std.bytes.Bytes.into_str_lossy(move out)
-}
-
-pub fn parse_query(query: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let bs: [u8] = query
-    let n = bs.len
-    if n == 0u64 { return out }
-    let pos: u64 = 0u64
-    while pos < n {
-        let amp = pos
-        while amp < n && bs[amp] != '&' { amp += 1u64 }
-        if amp > pos {
-            let eq = pos
-            while eq < amp && bs[eq] != '=' { eq += 1u64 }
-            if eq < amp {
-                out.push((url_decode_range(query, bs, pos, eq), url_decode_range(query, bs, eq + 1u64, amp)))
-            } else {
-                out.push((url_decode_range(query, bs, pos, amp), ""))
-            }
-        }
-        pos = if amp < n { amp + 1u64 } else { n }
-    }
-    out
-}
-
-priv fn query_entry_key_matches(query: str, bs: [u8], pos: u64, eq: u64, key: str, kb: [u8]) -> bool {
-    if !range_has_pct_or_plus_bytes(bs, pos, eq) {
-        return eq - pos == kb.len && std.bytes.eq(bs[pos..eq], kb)
-    }
-    url_decode_range(query, bs, pos, eq) == key
-}
-
-pub fn query_param(query: str, key: str) -> str {
-    let bs: [u8] = query
-    let kb: [u8] = key
-    if bs.len == 0u64 || kb.len == 0u64 { return "" }
-    let n = bs.len
-    let pos: u64 = 0u64
-    while pos < n {
-        let amp = find_byte_range(bs, pos, n, '&')
-        if amp > pos {
-            let eq = find_byte_range(bs, pos, amp, '=')
-            if query_entry_key_matches(query, bs, pos, eq, key, kb) {
-                return if eq < amp { url_decode_range(query, bs, eq + 1u64, amp) } else { "" }
-            }
-        }
-        pos = if amp < n { amp + 1u64 } else { n }
-    }
-    ""
-}
-
-pub fn parse_form_urlencoded(body: str) -> Vec<(str, str)> {
-    parse_query(body)
-}
-
-priv fn split_cookie_pair(bs: [u8], pos: u64, semi: u64) -> Option<(u64, u64, u64, u64)> {
-    let (s, e) = trim_ws_range(bs, pos, semi)
-    let eq = find_byte_range(bs, s, e, '=')
-    if eq >= e { return .None }
-    let (_, ke) = trim_ws_range(bs, s, eq)
-    if ke <= s { return .None }
-    let (vs, _) = trim_ws_range(bs, eq + 1u64, e)
-    .Some((s, ke, vs, e))
-}
-
-pub fn parse_cookies(cookie_header: str) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let bs: [u8] = cookie_header
-    let n = bs.len
-    let pos: u64 = 0u64
-    while pos < n {
-        let semi = find_byte_range(bs, pos, n, ';')
-        if split_cookie_pair(bs, pos, semi) is .Some((ks, ke, vs, ve)) {
-            out.push((cookie_header[ks..ke].clone(), cookie_header[vs..ve].clone()))
-        }
-        pos = if semi < n { semi + 1u64 } else { n }
-    }
-    out
-}
-
-pub fn get_cookie(req: HttpRequest, name: str) -> str {
-    let nb: [u8] = name
-    let bs: [u8] = req.cookie_header
-    if nb.len == 0u64 || bs.len == 0u64 { return "" }
-    let n = bs.len
-    let pos: u64 = 0u64
-    while pos < n {
-        let semi = find_byte_range(bs, pos, n, ';')
-        if split_cookie_pair(bs, pos, semi) is .Some((ks, ke, vs, ve)) {
-            if ke - ks == nb.len && std.bytes.eq(bs[ks..ke], nb) {
-                return req.cookie_header[vs..ve].clone()
-            }
-        }
-        pos = if semi < n { semi + 1u64 } else { n }
     }
     ""
 }

@@ -1,0 +1,185 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Constant-Time Streaming HMAC-SHA256 Webhook Signing & Verification
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum WebhookError {
+    MissingSecret,
+    MissingSignature,
+    MalformedSignature,
+    MalformedTimestamp,
+    StaleTimestamp,
+    SignatureMismatch,
+}
+
+@inline
+priv fn hex_lower_digit(nib: u8) -> u8 {
+    if nib < 10u8 { '0' + nib } else { 'a' + (nib - 10u8) }
+}
+
+@inline
+priv fn hex_nibble_fast(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    let lo = b | 0x20u8
+    if lo >= 'a' && lo <= 'f' { return lo - 'a' + 10u8 }
+    0xffu8
+}
+
+@inline
+priv fn decode_hex_32(bs: [u8], start: u64, end: u64) -> Option<[u8; 32]> {
+    if end - start != 64u64 { return .None }
+    let h = bs[start..end]
+    let out: [u8; 32] = [0u8; 32]
+    let bad: u8 = 0u8
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < 32u64 {
+        let hi = hex_nibble_fast(h[j])
+        let lo = hex_nibble_fast(h[j + 1u64])
+        bad |= hi | lo
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+        j += 2u64
+    }
+    if bad >= 16u8 { return .None }
+    .Some(out)
+}
+
+@inline
+priv fn parse_strict_i64_range(bs: [u8], s: u64, e: u64) -> Option<i64> {
+    if s >= e { return .None }
+    let neg = bs[s] == '-'
+    let i = if neg { s + 1u64 } else { s }
+    if i >= e { return .None }
+    let max_div10: u64 = 922_337_203_685_477_580u64
+    let max_mod10: u64 = if neg { 8u64 } else { 7u64 }
+    let acc: u64 = 0u64
+    while i < e {
+        let b = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > max_div10 || (acc == max_div10 && d > max_mod10) { return .None }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            return .Some(-9_223_372_036_854_775_807i64 - 1i64)
+        }
+        return .Some(-(acc.to_i64()))
+    }
+    .Some(acc.to_i64())
+}
+
+@inline
+priv fn within_skew(now_s: i64, ts_s: i64, window_s: i64) -> bool {
+    if window_s < 0i64 { return false }
+    let ua = now_s.to_u64() ^ 0x8000_0000_0000_0000u64
+    let ub = ts_s.to_u64() ^ 0x8000_0000_0000_0000u64
+    let diff = if ua >= ub { ua - ub } else { ub - ua }
+    diff <= window_s.to_u64()
+}
+
+@inline
+priv fn compute_webhook_mac(
+    sec: [u8],
+    ts: [u8],
+    body: [u8],
+) -> [u8; 32] {
+    let mac = std.crypto.HmacSha256.new(sec)
+    let tlen = ts.len
+    if tlen > 0u64 {
+        if tlen < 32u64 {
+            let prefix: [u8; 32] = [0u8; 32]
+            let i: u64 = 0u64
+            while i < tlen {
+                prefix[i] = ts[i]
+                i += 1u64
+            }
+            prefix[tlen] = 46u8
+            mac.update(prefix[0u64..(tlen + 1u64)])
+        } else {
+            let dot: [u8; 1] = [46u8]
+            mac.update(ts)
+            mac.update(dot)
+        }
+    }
+    mac.update(body)
+    mac.finish()
+}
+
+/// Computes `"sha256=<64-lowercase-hex>"` over `"<trimmed_ts>.<body>"` when `ts_header` is non-empty,
+/// or raw `body` when `ts_header` is empty, matching `verify_hmac_webhook`.
+pub fn sign_hmac_webhook(secret: str, ts_header: str, body: str) -> str {
+    let sb: [u8] = secret
+    let (ss, se) = trim_ws_range(sb, 0u64, sb.len)
+    let tb: [u8] = ts_header
+    let (ts, te) = trim_ws_range(tb, 0u64, tb.len)
+    let bb: [u8] = body
+    let digest = compute_webhook_mac(sb[ss..se], tb[ts..te], bb)
+    let out = std.bytes.Bytes.with_capacity(71u64)
+    out.push_str("sha256=")
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b = digest[i]
+        out.push_byte(hex_lower_digit(b >> 4u8))
+        out.push_byte(hex_lower_digit(b & 0x0fu8))
+        i += 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Fail-closed, zero-allocation constant-time HMAC-SHA256 webhook signature verifier.
+///
+/// - Rejects empty/whitespace `secret` (`.MissingSecret`), empty `sig_header` (`.MissingSignature`),
+///   and negative `window_s` (`.StaleTimestamp`).
+/// - Accepts optional case-insensitive `sha256=` prefix and 64 case-insensitive hex chars.
+/// - When `ts_header` is non-empty (after trimming), strictly parses signed `i64` seconds,
+///   enforces `|now_s - ts_s| <= window_s` without integer overflow, and verifies streaming
+///   HMAC-SHA256 over `"<ts_trim>.<body>"`.
+/// - When `ts_header` is empty, verifies streaming HMAC-SHA256 over raw `body` (e.g. GitHub
+///   `X-Hub-Signature-256`).
+pub fn verify_hmac_webhook(
+    secret: str,
+    sig_header: str,
+    ts_header: str,
+    body: str,
+    now_s: i64,
+    window_s: i64,
+) -> Result<(), WebhookError> {
+    let sb: [u8] = secret
+    let (ss, se) = trim_ws_range(sb, 0u64, sb.len)
+    if ss >= se { return .Err(.MissingSecret) }
+
+    let hb: [u8] = sig_header
+    let (hs, he) = trim_ws_range(hb, 0u64, hb.len)
+    if hs >= he { return .Err(.MissingSignature) }
+    if he - hs >= 7u64 && eq_ci_range(hb, hs, hs + 7u64, "sha256=") {
+        hs += 7u64
+    }
+    let .Some(got) = decode_hex_32(hb, hs, he) else {
+        return .Err(.MalformedSignature)
+    }
+
+    if window_s < 0i64 { return .Err(.StaleTimestamp) }
+    let tb: [u8] = ts_header
+    let (ts, te) = trim_ws_range(tb, 0u64, tb.len)
+    if ts < te {
+        let .Some(ts_val) = parse_strict_i64_range(tb, ts, te) else {
+            return .Err(.MalformedTimestamp)
+        }
+        if !within_skew(now_s, ts_val, window_s) {
+            return .Err(.StaleTimestamp)
+        }
+    }
+
+    let bb: [u8] = body
+    let expected = compute_webhook_mac(sb[ss..se], tb[ts..te], bb)
+    if std.crypto.ct_eq(expected, got) {
+        .Ok(())
+    } else {
+        .Err(.SignatureMismatch)
+    }
+}

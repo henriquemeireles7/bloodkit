@@ -404,3 +404,124 @@ test "cl-0c44: serve_poll_loop_ctx clean exit on closed listener and fast-path w
         assert ctx == 0u64
     }
 }
+
+test "cl-e84e: per-response CSP override, with_csp validation, and CRLF injection fail-closed" {
+    let custom_csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'"
+
+    // 1. with_csp succeeds on valid policy and Eq tracks csp field
+    let base = json_response(200u16, "{\"ok\":true}")
+    let with_ok = with_csp(base, custom_csp)
+    assert with_ok is .Ok(_)
+    if with_ok is .Ok(r_csp) {
+        assert r_csp != base
+        assert r_csp.csp == custom_csp
+        // Must bypass fast wire header path and emit custom CSP with other default security headers
+        let hdr = encode_headers(r_csp)
+        assert hdr.contains("X-Content-Type-Options: nosniff\r\n")
+        assert hdr.contains("X-Frame-Options: DENY\r\n")
+        assert hdr.contains("Referrer-Policy: no-referrer\r\n")
+        assert hdr.contains("Content-Security-Policy: ${custom_csp}\r\n")
+        assert !hdr.contains("img-src 'self' data:")
+    }
+
+    // 2. Valid res.csp takes precedence over use_sandbox_csp
+    let sb_override = sandbox_html_response(200u16, "<p>ok</p>")
+    sb_override.csp = custom_csp.clone()
+    let sb_hdr = encode_headers(sb_override)
+    assert sb_hdr.contains("Content-Security-Policy: ${custom_csp}\r\n")
+    assert !sb_hdr.contains(SANDBOX_SITE_CSP)
+
+    // 3. Red-team: CRLF / LF / NUL / CTL / empty / whitespace-only CSP rejected by with_csp AND fail-closed on wire
+    let bad_csps: Vec<str> = [
+        "",
+        "   \t  ",
+        "default-src 'self'\r\nX-Injected: 1",
+        "default-src 'self'\nX-Injected: 1",
+        "default-src 'self'\0evil",
+        "default-src 'self'\x07bell",
+        "default-src 'self'\x7fdel",
+    ]
+    for bad in bad_csps {
+        assert with_csp(base, bad) is .Err(_)
+        let raw_res = html_response(200u16, "<h1>hi</h1>")
+        raw_res.csp = bad.clone()
+        let wire = encode_headers(raw_res)
+        assert wire.contains(DEFAULT_SEC_HEADERS)
+        assert !wire.contains("X-Injected")
+    }
+}
+
+test "cl-e84e: live loopback serve_loop_with_stats_eff & serve_loop_eff run std.sys.Fs handlers with custom CSP" {
+    let custom_csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'"
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp_path = "/tmp/bloodkit_http_e84e_${std.sys.Clock.now()}.html"
+        let html_body = "<!doctype html><main>eff-fs-ok</main>"
+        let html_bytes = std.bytes.of_str(html_body)
+        let wrote = try { std.sys.Fs.write(tmp_path, html_bytes)?; true } catch { std.sys.IoError { .. } => false }
+        assert wrote
+        defer { try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () } }
+
+        // 1. serve_loop_with_stats_eff with std.sys.Fs file read + custom res.csp
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig { bind_host: "127.0.0.1", port: port }
+        let addr = loopback_addr(port)
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    serve_loop_with_stats_eff(listener, cfg, 1u64, |req| {
+                        let content = try { std.sys.Fs.read_text(tmp_path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "missing" }
+                        let res = html_response(200u16, "${content}:${req.path}")
+                        res.csp = custom_csp.clone()
+                        res
+                    })
+                }
+            }
+
+            let c = must_connect(addr)
+            defer std.sys.Net.close_quiet(move c)
+            must_send_str(c, "GET /wasm HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: close\r\n\r\n")
+            must_shutdown_write(c)
+            let wire = recv_all_str(c)
+            assert wire.starts_with("HTTP/1.1 200 OK\r\n")
+            assert wire.contains("Content-Type: text/html; charset=utf-8\r\n")
+            assert wire.contains("X-Content-Type-Options: nosniff\r\n")
+            assert wire.contains("X-Frame-Options: DENY\r\n")
+            assert wire.contains("Referrer-Policy: no-referrer\r\n")
+            assert wire.contains("Content-Security-Policy: ${custom_csp}\r\n")
+            assert wire.ends_with("\r\n\r\n${html_body}:/wasm")
+
+            assert std.tasks.Task.join(move srv) is .Ok(st) && st.served == 1u64
+        }
+
+        // 2. serve_loop_eff returns served count cleanly
+        let (l2, p2) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move l2)
+        let cfg2 = ServerConfig { bind_host: "127.0.0.1", port: p2 }
+        let addr2 = loopback_addr(p2)
+        scope {
+            let srv2 = fork {
+                provide { std.sys.Poll.Live } {
+                    serve_loop_eff(l2, cfg2, 1u64, |_req| {
+                        let exists = (try std.sys.Fs.exists(tmp_path)) is .Ok(true)
+                        let r = text_response(200u16, if exists { "found" } else { "gone" })
+                        match with_csp(r, custom_csp) {
+                            .Ok(ok_r) => ok_r
+                            .Err(_) => r
+                        }
+                    })
+                }
+            }
+
+            let c2 = must_connect(addr2)
+            defer std.sys.Net.close_quiet(move c2)
+            must_send_str(c2, "GET /check HTTP/1.1\r\nHost: 127.0.0.1:${p2}\r\nConnection: close\r\n\r\n")
+            must_shutdown_write(c2)
+            let wire2 = recv_all_str(c2)
+            assert wire2.contains("Content-Security-Policy: ${custom_csp}\r\n")
+            assert wire2.ends_with("\r\n\r\nfound")
+
+            assert std.tasks.Task.join(move srv2) is .Ok(served) && served == 1u64
+        }
+    }
+}

@@ -1,0 +1,160 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// HMAC-SHA256 Webhook Verification & Signing Tests (`cl-3e9b`)
+// ---------------------------------------------------------------------------
+
+test "cl-3e9b: valid timestamped and raw-body (GitHub-style) webhook signatures + RFC vector" {
+    // Independent RFC 4231 / standard HMAC-SHA256 vector:
+    // HMAC-SHA256(key="key", msg="The quick brown fox jumps over the lazy dog")
+    // = f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8
+    let vec_sig = sign_hmac_webhook("key", "", "The quick brown fox jumps over the lazy dog")
+    assert vec_sig == "sha256=f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+    assert verify_hmac_webhook("key", vec_sig, "", "The quick brown fox jumps over the lazy dog", 1_700_000_000i64, 300i64) is .Ok(())
+
+    let secret = "whsec_test_9f8e7d6c5b4a"
+    let body = "{\"event\":\"invoice.paid\",\"id\":\"evt_123\"}"
+    let ts = "1700000100"
+
+    // 1. Valid with timestamp
+    let sig_ts = sign_hmac_webhook(secret, ts, body)
+    assert sig_ts.starts_with("sha256=") && sig_ts.len() == 71u64
+    assert verify_hmac_webhook(secret, sig_ts, ts, body, 1_700_000_100i64, 300i64) is .Ok(())
+    // Exact boundary: now_s - window_s and now_s + window_s both succeed
+    assert verify_hmac_webhook(secret, sig_ts, ts, body, 1_700_000_400i64, 300i64) is .Ok(())
+    assert verify_hmac_webhook(secret, sig_ts, ts, body, 1_699_999_800i64, 300i64) is .Ok(())
+    // window_s == 0 accepts exact timestamp only
+    assert verify_hmac_webhook(secret, sig_ts, ts, body, 1_700_000_100i64, 0i64) is .Ok(())
+    assert verify_hmac_webhook(secret, sig_ts, ts, body, 1_700_000_101i64, 0i64) is .Err(.StaleTimestamp)
+
+    // 2. Valid without timestamp (GitHub X-Hub-Signature-256 style)
+    let sig_raw = sign_hmac_webhook(secret, "", body)
+    assert sig_raw != sig_ts
+    assert verify_hmac_webhook(secret, sig_raw, "", body, 1_700_000_100i64, 300i64) is .Ok(())
+    assert verify_hmac_webhook(secret, sig_raw, "   ", body, 1_700_000_100i64, 0i64) is .Ok(())
+
+    // 3. Uppercase / mixed-case hex, SHA256= prefix, raw 64-hex without prefix, and trimming
+    let raw_hex = sig_ts[7u64..71u64].clone()
+    assert verify_hmac_webhook("  ${secret}  ", "  ${raw_hex}  ", " ${ts} ", body, 1_700_000_100i64, 300i64) is .Ok(())
+    let upper_hex = std.text.ascii_upper_str(raw_hex)
+    assert verify_hmac_webhook(secret, "SHA256=${upper_hex}", ts, body, 1_700_000_100i64, 300i64) is .Ok(())
+    let mixed_sig = "ShA256=${upper_hex[0u64..32u64]}${raw_hex[32u64..64u64]}"
+    assert verify_hmac_webhook(secret, mixed_sig, ts, body, 1_700_000_100i64, 300i64) is .Ok(())
+}
+
+test "cl-3e9b: fail-closed rejections for missing/malformed inputs, stale/overflow timestamps, and tampering" {
+    let secret = "whsec_redteam_01"
+    let body = "{\"amount\":4200}"
+    let ts = "1700000000"
+    let valid_sig = sign_hmac_webhook(secret, ts, body)
+
+    // Missing secret ALWAYS fails closed (never Ok!)
+    assert verify_hmac_webhook("", valid_sig, ts, body, 1_700_000_000i64, 300i64) is .Err(.MissingSecret)
+    assert verify_hmac_webhook("   \t\r\n", valid_sig, ts, body, 1_700_000_000i64, 300i64) is .Err(.MissingSecret)
+
+    // Missing signature
+    assert verify_hmac_webhook(secret, "", ts, body, 1_700_000_000i64, 300i64) is .Err(.MissingSignature)
+    assert verify_hmac_webhook(secret, "   ", ts, body, 1_700_000_000i64, 300i64) is .Err(.MissingSignature)
+
+    // Malformed signature (empty prefix, truncated, 65 chars, non-hex, wrong algo prefix)
+    let bad_sigs: Vec<str> = [
+        "sha256=",
+        "sha256=deadbeef",
+        valid_sig[0u64..70u64].clone(),
+        "${valid_sig}0",
+        "sha256=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        "sha1=${valid_sig[7u64..71u64]}",
+        "sha256=${valid_sig[7u64..70u64]}g",
+    ]
+    for bs in bad_sigs {
+        assert verify_hmac_webhook(secret, bs, ts, body, 1_700_000_000i64, 300i64) is .Err(.MalformedSignature)
+    }
+
+    // Negative window_s fails closed
+    assert verify_hmac_webhook(secret, valid_sig, ts, body, 1_700_000_000i64, -1i64) is .Err(.StaleTimestamp)
+    let raw_sig = sign_hmac_webhook(secret, "", body)
+    assert verify_hmac_webhook(secret, raw_sig, "", body, 1_700_000_000i64, -1i64) is .Err(.StaleTimestamp)
+
+    // Malformed / overflow timestamps
+    let bad_ts: Vec<str> = [
+        "not-a-number",
+        "1700000000.5",
+        "+1700000000",
+        "-",
+        "--10",
+        "17000 00000",
+        "9223372036854775808",
+        "-9223372036854775809",
+        "999999999999999999999999",
+    ]
+    for bt in bad_ts {
+        assert verify_hmac_webhook(secret, valid_sig, bt, body, 1_700_000_000i64, 300i64) is .Err(.MalformedTimestamp)
+    }
+
+    // Stale past and stale future beyond window_s
+    assert verify_hmac_webhook(secret, valid_sig, ts, body, 1_700_000_301i64, 300i64) is .Err(.StaleTimestamp)
+    assert verify_hmac_webhook(secret, valid_sig, ts, body, 1_699_999_699i64, 300i64) is .Err(.StaleTimestamp)
+
+    // i64::MIN / i64::MAX overflow safety (zero signed overflow!)
+    let i64_max = 9_223_372_036_854_775_807i64
+    let i64_min = -9_223_372_036_854_775_807i64 - 1i64
+    let sig_min = sign_hmac_webhook(secret, "-9223372036854775808", body)
+    let sig_max = sign_hmac_webhook(secret, "9223372036854775807", body)
+    assert verify_hmac_webhook(secret, sig_min, "-9223372036854775808", body, i64_max, 300i64) is .Err(.StaleTimestamp)
+    assert verify_hmac_webhook(secret, sig_max, "9223372036854775807", body, i64_min, 300i64) is .Err(.StaleTimestamp)
+    assert verify_hmac_webhook(secret, sig_min, "-9223372036854775808", body, i64_min, 0i64) is .Ok(())
+    assert verify_hmac_webhook(secret, sig_max, "9223372036854775807", body, i64_max, 0i64) is .Ok(())
+    assert verify_hmac_webhook(secret, sig_min, "-9223372036854775808", body, i64_max, i64_max) is .Err(.StaleTimestamp)
+    let sig_neg = sign_hmac_webhook(secret, "-5", body)
+    assert verify_hmac_webhook(secret, sig_neg, "-5", body, 10i64, 15i64) is .Ok(())
+    assert verify_hmac_webhook(secret, sig_neg, "-5", body, 10i64, 14i64) is .Err(.StaleTimestamp)
+
+    // Tampered body, timestamp, secret, and 1-bit flipped signature -> SignatureMismatch
+    assert verify_hmac_webhook(secret, valid_sig, ts, "{\"amount\":4201}", 1_700_000_000i64, 300i64) is .Err(.SignatureMismatch)
+    assert verify_hmac_webhook(secret, valid_sig, "1700000001", body, 1_700_000_000i64, 300i64) is .Err(.SignatureMismatch)
+    assert verify_hmac_webhook("whsec_redteam_02", valid_sig, ts, body, 1_700_000_000i64, 300i64) is .Err(.SignatureMismatch)
+    let last_ch = valid_sig[70u64..71u64].clone()
+    let flipped = if last_ch == "0" { "${valid_sig[0u64..70u64]}1" } else { "${valid_sig[0u64..70u64]}0" }
+    assert verify_hmac_webhook(secret, flipped, ts, body, 1_700_000_000i64, 300i64) is .Err(.SignatureMismatch)
+}
+
+priv fn bench_http_p1_report() -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let secret = "whsec_bench_9f8e7d6c5b4a3210"
+    let ts = "1700000100"
+    let body = "{\"event\":\"invoice.paid\",\"id\":\"evt_1234567890\",\"amount\":4900,\"currency\":\"usd\"}"
+    let sig = sign_hmac_webhook(secret, ts, body)
+    let wh_rounds: u64 = 100_000u64
+    let wh_ok: u64 = 0u64
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < wh_rounds {
+        if verify_hmac_webhook(secret, sig, ts, body, 1_700_000_120i64, 300i64) is .Ok(()) {
+            wh_ok += 1u64
+        }
+        i += 1u64
+    }
+    let wh_ns = std.sys.Clock.now() - t0
+
+    let csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'"
+    let res = html_response(200u16, "<!doctype html><h1>hello</h1>")
+    res.csp = csp
+    let hdr_rounds: u64 = 200_000u64
+    let hdr_bytes: u64 = 0u64
+    let t1 = std.sys.Clock.now()
+    let j: u64 = 0u64
+    while j < hdr_rounds {
+        let h = encode_headers(res)
+        hdr_bytes += h.len()
+        j += 1u64
+    }
+    let hdr_ns = std.sys.Clock.now() - t1
+
+    std.sys.Stdio.eprintln("BENCH http_p1 verify_hmac_webhook calls=${wh_rounds} total_ns=${wh_ns} ns_per_op=${wh_ns / wh_rounds} | encode_headers_csp calls=${hdr_rounds} total_ns=${hdr_ns} ns_per_op=${hdr_ns / hdr_rounds}")
+    wh_ok == wh_rounds && hdr_bytes > 0u64
+}
+
+test "bench: http_p1 webhook verify and custom CSP header encoding" {
+    provide { std.sys.Host } {
+        assert bench_http_p1_report()
+    }
+}

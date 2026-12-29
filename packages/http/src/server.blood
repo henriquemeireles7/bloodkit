@@ -270,13 +270,15 @@ pub fn serve_once(
     }
 }
 
-/// Non-blocking std.sys.Poll TCP server loop with full ServeStats telemetry.
+/// Effect-polymorphic non-blocking std.sys.Poll TCP server loop with full ServeStats telemetry.
+/// Allows handlers to declare additional effects (e.g. `std.sys.Fs`) without threading a dummy `ctx`.
 /// Pass `max_requests == 0` to run indefinitely, or `> 0` for bounded serving/testing.
-pub fn serve_loop_with_stats(
+@inline
+pub fn serve_loop_with_stats_eff(
     listener: std.os.Fd,
     cfg: ServerConfig,
     max_requests: u64,
-    handler: (HttpRequest) -> HttpResponse,
+    handler: |HttpRequest| -> HttpResponse from { handler },
 ) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let .Some(eng) = move poll_engine_open(listener, cfg, max_requests, 0i64) else {
         return ServeStats {}
@@ -292,6 +294,29 @@ pub fn serve_loop_with_stats(
         }
     }
     poll_engine_finish(move eng, listener)
+}
+
+/// Effect-polymorphic non-blocking std.sys.Poll TCP server loop returning served request count.
+/// Pass `max_requests == 0` to run indefinitely, or `> 0` for bounded serving/testing.
+@inline
+pub fn serve_loop_eff(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    max_requests: u64,
+    handler: |HttpRequest| -> HttpResponse from { handler },
+) -> u64 needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    serve_loop_with_stats_eff(listener, cfg, max_requests, handler).served
+}
+
+/// Non-blocking std.sys.Poll TCP server loop with full ServeStats telemetry.
+/// Pass `max_requests == 0` to run indefinitely, or `> 0` for bounded serving/testing.
+pub fn serve_loop_with_stats(
+    listener: std.os.Fd,
+    cfg: ServerConfig,
+    max_requests: u64,
+    handler: (HttpRequest) -> HttpResponse,
+) -> ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    serve_loop_with_stats_eff(listener, cfg, max_requests, |req| handler(req))
 }
 
 /// Non-blocking std.sys.Poll TCP server loop with HTTP/1.1 Keep-Alive connection reuse.

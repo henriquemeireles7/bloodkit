@@ -1,0 +1,255 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Non-Blocking Client Dial Step (`DialStep` / `start_dial` / `step_dial`) Tests
+// ---------------------------------------------------------------------------
+
+priv fn drive_dial_over_poll(
+    move fd: std.os.Fd,
+    move step: DialStep,
+    max_wait_ms: i64,
+) -> (DialStepResult, u64) needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let p = match move try std.sys.Poll.open() {
+        .Ok(poller) => move poller
+        .Err(_) => return (.Failed("poll open failed"), 0u64)
+    }
+    defer {
+        try { std.sys.Poll.deregister(mut p, raw)? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Poll.close(mut p)? } catch { std.sys.IoError { .. } => () }
+    }
+    let tok = std.sys.Token { raw: 7u64 }
+    let cur_interest = DialStep.interest(step)
+    let reg_ok = try {
+        std.sys.Poll.register(mut p, raw, tok, cur_interest)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg_ok { return (.Failed("poll register failed"), 0u64) }
+
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(8u64)
+    let wait_ticks: u64 = 0u64
+    let loop_deadline = mono_ms() + max_wait_ms
+    loop {
+        let now = mono_ms()
+        if now >= loop_deadline {
+            return (.Failed("test poll driver timed out"), wait_ticks)
+        }
+        evs.clear()
+        let _ = try { std.sys.Poll.wait(mut p, mut evs, .Some(25_000_000u64))? } catch { std.sys.IoError { .. } => 0u64 }
+        let res = step_dial(fd, mut step, mono_ms())
+        match move res {
+            .Wait(next_interest) => {
+                wait_ticks += 1u64
+                if next_interest != cur_interest {
+                    cur_interest = next_interest
+                    let _ = try { std.sys.Poll.modify(mut p, raw, tok, cur_interest)? } catch { std.sys.IoError { .. } => () }
+                }
+            }
+            .Done(resp) => return (.Done(move resp), wait_ticks)
+            .Failed(msg) => return (.Failed(msg), wait_ticks)
+        }
+    }
+}
+
+priv fn dial_test_echo_handler(req: HttpRequest) -> HttpResponse {
+    if req.path == "/echo" {
+        return json_response(200u16, "{\"method\":\"${req.method}\",\"len\":${req.body.len()},\"body\":\"${req.body}\"}")
+    }
+    if req.path == "/big" {
+        return json_response(200u16, "{\"method\":\"${req.method}\",\"bytes\":${req.body.len()}}")
+    }
+    if req.path == "/head" {
+        let r = text_response(200u16, "0123456789")
+        return r
+    }
+    json_response(200u16, "{\"ok\":true,\"path\":\"${req.path}\"}")
+}
+
+priv fn expect_dial_err(move r: Result<(std.os.Fd, DialStep), str>) -> Option<str> needs { std.sys.Net } {
+    match move r {
+        .Ok((fd, _)) => {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        }
+        .Err(msg) => .Some(msg)
+    }
+}
+
+test "cl-c3fd: dial_phase_interest and SSRF/scheme validation fail closed" {
+    assert dial_phase_interest(.Connecting) == std.sys.Interest.of(.Writable)
+    assert dial_phase_interest(.Sending) == std.sys.Interest.of(.Writable)
+    assert dial_phase_interest(.Reading) == std.sys.Interest.of(.Readable)
+
+    provide { std.sys.Host } {
+        let now = mono_ms()
+        let pub_opts = ClientOptions {}
+        let lo_opts = ClientOptions { network_policy: .Loopback }
+
+        // Metadata IP blocked even under PrivateLan / Loopback
+        let lan_opts = ClientOptions { network_policy: .PrivateLan }
+        assert expect_dial_err(start_dial("GET", "http://169.254.169.254/latest/meta-data/", "", lan_opts, 500i64, now)) is .Some(_)
+        assert expect_dial_err(start_dial("GET", "http://169.254.169.254/", "", lo_opts, 500i64, now)) is .Some(_)
+
+        // Loopback blocked under default PublicOnly
+        assert expect_dial_err(start_dial("GET", "http://127.0.0.1:8080/health", "", pub_opts, 500i64, now)) is .Some(_)
+
+        // HTTPS rejected cleanly with clear error (TLS handshake is separate)
+        let https_err = expect_dial_err(start_dial("GET", "https://127.0.0.1:8443/health", "", lo_opts, 500i64, now))
+        assert https_err is .Some(he) && he.contains("http://")
+
+        // Unresolved DNS hostname rejected without blocking on DNS
+        assert expect_dial_err(start_dial("GET", "http://example.com/", "", pub_opts, 500i64, now)) is .Some(_)
+
+        // Invalid / CRLF-injected method rejected fail-closed
+        assert expect_dial_err(start_dial("BAD\r\n", "http://127.0.0.1:8080/", "", lo_opts, 500i64, now)) is .Some(_)
+        assert expect_dial_err(start_dial("GET\r\nX-Evil: 1", "http://127.0.0.1:8080/", "", lo_opts, 500i64, now)) is .Some(_)
+        assert expect_dial_err(start_dial("", "http://127.0.0.1:8080/", "", lo_opts, 500i64, now)) is .Some(_)
+    }
+}
+
+test "cl-c3fd: live Poll non-blocking GET, POST, and large multi-chunk request send" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = ServerConfig {
+            bind_host: "127.0.0.1",
+            port: port,
+            max_body_bytes: 1_048_576u64,
+        }
+        scope {
+            let srv = fork {
+                provide { std.sys.Poll.Live } {
+                    serve_loop_with_stats(listener, cfg, 3u64, dial_test_echo_handler)
+                }
+            }
+
+            let opts = ClientOptions {
+                network_policy: .Loopback,
+                timeout_ms: 4_000i64,
+                headers: [HttpHeader { name: "X-Dial-Test", value: "yes" }],
+            }
+
+            // 1. GET via start_dial_url + Poll
+            let url_get = "http://127.0.0.1:${port}/ping"
+            match move start_dial_url(url_get, "GET", "", opts, mono_ms()) {
+                .Ok((fd1, st1)) => {
+                    let (r1, _) = provide { std.sys.Poll.Live } { drive_dial_over_poll(move fd1, move st1, 4_000i64) }
+                    assert r1 is .Done(resp1)
+                        && resp1.status == 200u16
+                        && resp1.body == "{\"ok\":true,\"path\":\"/ping\"}"
+                        && resp1.final_url == url_get
+                        && resp1.resolved_ip == "127.0.0.1"
+                        && resp1.resolved_ip_v4 == "127.0.0.1"
+                }
+                .Err(_) => { assert false }
+            }
+
+            // 2. POST with JSON body via start_dial + Poll
+            let url_post = "http://127.0.0.1:${port}/echo"
+            match move start_dial("POST", url_post, "hello-poll", opts, 1_000i64, mono_ms()) {
+                .Ok((fd2, st2)) => {
+                    let (r2, _) = provide { std.sys.Poll.Live } { drive_dial_over_poll(move fd2, move st2, 4_000i64) }
+                    assert r2 is .Done(resp2)
+                        && resp2.status == 200u16
+                        && resp2.body == "{\"method\":\"POST\",\"len\":10,\"body\":\"hello-poll\"}"
+                        && resp2.final_url == url_post
+                }
+                .Err(_) => { assert false }
+            }
+
+            // 3. Large 262,144-byte POST body exercising multi-chunk send_from + Poll
+            let big_body = repeat_byte_str('Z', 262_144u64)
+            let url_big = "http://127.0.0.1:${port}/big"
+            match move start_dial("POST", url_big, big_body, opts, 1_000i64, mono_ms()) {
+                .Ok((fd3, st3)) => {
+                    let (r3, _) = provide { std.sys.Poll.Live } { drive_dial_over_poll(move fd3, move st3, 4_000i64) }
+                    assert r3 is .Done(resp3)
+                        && resp3.status == 200u16
+                        && resp3.body == "{\"method\":\"POST\",\"bytes\":262144}"
+                }
+                .Err(_) => { assert false }
+            }
+
+            let joined = std.tasks.Task.join(move srv)
+            assert joined is .Ok(st) && st.served == 3u64
+        }
+    }
+}
+
+test "cl-c3fd: live Poll chunked response, refused port SO_ERROR, and deadline expiration" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Bind and immediately close a listener to get a guaranteed refused port
+        let (dead_listener, refused_port) = bind_listener("127.0.0.1", 0u16)?
+        std.sys.Net.close_quiet(move dead_listener)
+
+        let opts = ClientOptions { network_policy: .Loopback, timeout_ms: 2_000i64 }
+
+        // 1. Refused port either fails at connect_start or fails in step_dial via SO_ERROR
+        let ref_url = "http://127.0.0.1:${refused_port}/nope"
+        match move start_dial("GET", ref_url, "", opts, 1_000i64, mono_ms()) {
+            .Err(_) => ()
+            .Ok((rfd, rstep)) => {
+                let (rres, _) = provide { std.sys.Poll.Live } { drive_dial_over_poll(move rfd, move rstep, 2_000i64) }
+                assert rres is .Failed(_)
+            }
+        }
+
+        // 2. Live chunked response + 3. Deadline expiration on silent peer
+        let (listener, port) = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let srv = fork {
+                // Connection 0: trickle chunked response
+                if move (try std.sys.Net.accept(listener)) is .Ok(c0) {
+                    let _ = try std.sys.Net.set_nonblocking(c0, false)
+                    let req_buf = std.bytes.Bytes.with_capacity(512u64)
+                    let _ = try std.sys.Net.recv_upto(c0, mut req_buf, 512u64)
+                    let p1: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\nchunk-"
+                    let p2: [u8] = "\r\n4\r\ndone\r\n0\r\n\r\n"
+                    let _ = try std.sys.Net.send(c0, p1)
+                    std.time.sleep(std.time.millis(10i64))
+                    let _ = try std.sys.Net.send(c0, p2)
+                    std.time.sleep(std.time.millis(15i64))
+                    std.sys.Net.close_quiet(move c0)
+                }
+                // Connection 1: accept and stay silent so client deadline fires
+                if move (try std.sys.Net.accept(listener)) is .Ok(c1) {
+                    std.time.sleep(std.time.millis(80i64))
+                    std.sys.Net.close_quiet(move c1)
+                }
+            }
+
+            // Chunked response via Poll
+            let url_ch = "http://127.0.0.1:${port}/chunked"
+            match move start_dial("GET", url_ch, "", opts, 1_000i64, mono_ms()) {
+                .Ok((fdc, stc)) => {
+                    let (rc, ticks) = provide { std.sys.Poll.Live } { drive_dial_over_poll(move fdc, move stc, 3_000i64) }
+                    assert rc is .Done(respc)
+                        && respc.status == 200u16
+                        && respc.body == "chunk-done"
+                        && respc.final_url == url_ch
+                        && ticks >= 1u64
+                }
+                .Err(_) => { assert false }
+            }
+
+            // Deadline expiration: deterministic check when now_ms >= deadline_ms
+            let url_to = "http://127.0.0.1:${port}/slow"
+            let t0 = mono_ms()
+            match move start_dial("GET", url_to, "", ClientOptions { network_policy: .Loopback, timeout_ms: 50i64 }, 25i64, t0) {
+                .Ok((fdt, stt)) => {
+                    defer std.sys.Net.close_quiet(move fdt)
+                    assert stt.connect_deadline_ms == t0 + 25i64
+                    assert stt.call_deadline_ms == t0 + 50i64
+                    // Immediate step with now_ms == deadline_ms must fail closed with "dial timed out"
+                    let expired = step_dial(fdt, mut stt, stt.deadline_ms)
+                    assert expired is .Failed(emsg) && emsg == "dial timed out"
+                }
+                .Err(_) => { assert false }
+            }
+
+            let _ = std.tasks.Task.join(move srv)
+        }
+    }
+}

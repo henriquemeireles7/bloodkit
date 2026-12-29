@@ -1,0 +1,209 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// URL Decoding, Query, Form-Urlencoded & Cookie Parsing
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn range_has_pct_or_plus_bytes(bs: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let b = bs[i]
+        if b == '%' || b == '+' { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn url_decode_bytes_range(bs: [u8], start: u64, end: u64) -> str {
+    if !range_has_pct_or_plus_bytes(bs, start, end) {
+        return std.text.from_utf8_lossy(bs[start..end])
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let b = bs[i]
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < end {
+            let decoded = false
+            if std.enc.hex_nibble(bs[i + 1u64]) is .Some(hi) {
+                if std.enc.hex_nibble(bs[i + 2u64]) is .Some(lo) {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                    decoded = true
+                }
+            }
+            if !decoded { out.push_byte('%'); i += 1u64 }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn url_decode_range(s: str, bs: [u8], start: u64, end: u64) -> str {
+    if !range_has_pct_or_plus_bytes(bs, start, end) {
+        return s[start..end].clone()
+    }
+    url_decode_bytes_range(bs, start, end)
+}
+
+pub fn url_decode(s: str) -> str {
+    let bs: [u8] = s
+    url_decode_range(s, bs, 0u64, bs.len)
+}
+
+// Bitmasks for RFC 3986 unreserved bytes: ALPHA / DIGIT / "-" / "." / "_" / "~"
+// ASCII 0..63: '-' (45), '.' (46), '0'..'9' (48..57)
+priv const URL_UNRESERVED_LO: u64 = 0x03ff_6000_0000_0000u64
+// ASCII 64..127: 'A'..'Z' (65..90), '_' (95), 'a'..'z' (97..122), '~' (126)
+priv const URL_UNRESERVED_HI: u64 = 0x47ff_fffe_87ff_fffeu64
+
+@inline
+priv fn is_url_unreserved(b: u8) -> bool {
+    if b < 64u8 {
+        ((URL_UNRESERVED_LO >> b.to_u64()) & 1u64) != 0u64
+    } else if b < 128u8 {
+        ((URL_UNRESERVED_HI >> (b - 64u8).to_u64()) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn hex_upper_digit(nib: u8) -> u8 {
+    if nib < 10u8 { '0' + nib } else { 'A' + (nib - 10u8) }
+}
+
+/// Percent-encodes `s` per RFC 3986 (unreserved: `ALPHA / DIGIT / "-" / "." / "_" / "~"`),
+/// emitting uppercase `%XX` escapes for every other byte so `url_decode(url_encode(s)) == s`.
+pub fn url_encode(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len
+    let first: u64 = 0u64
+    while first < n && is_url_unreserved(bs[first]) {
+        first += 1u64
+    }
+    if first == n { return s.clone() }
+    let rem = n - first
+    let est = n + std.num.min(rem * 2u64, rem / 2u64 + 32u64)
+    let out = std.bytes.Bytes.with_capacity(est)
+    if first > 0u64 {
+        out.push_bytes(bs[0u64..first])
+    }
+    let i = first
+    while i < n {
+        let b = bs[i]
+        out.push_byte('%')
+        out.push_byte(hex_upper_digit(b >> 4u8))
+        out.push_byte(hex_upper_digit(b & 0x0fu8))
+        i += 1u64
+        let run_start = i
+        while i < n && is_url_unreserved(bs[i]) {
+            i += 1u64
+        }
+        if i > run_start {
+            out.push_bytes(bs[run_start..i])
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn parse_query(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let bs: [u8] = query
+    let n = bs.len
+    if n == 0u64 { return out }
+    let pos: u64 = 0u64
+    while pos < n {
+        let amp = pos
+        while amp < n && bs[amp] != '&' { amp += 1u64 }
+        if amp > pos {
+            let eq = pos
+            while eq < amp && bs[eq] != '=' { eq += 1u64 }
+            if eq < amp {
+                out.push((url_decode_range(query, bs, pos, eq), url_decode_range(query, bs, eq + 1u64, amp)))
+            } else {
+                out.push((url_decode_range(query, bs, pos, amp), ""))
+            }
+        }
+        pos = if amp < n { amp + 1u64 } else { n }
+    }
+    out
+}
+
+priv fn query_entry_key_matches(query: str, bs: [u8], pos: u64, eq: u64, key: str, kb: [u8]) -> bool {
+    if !range_has_pct_or_plus_bytes(bs, pos, eq) {
+        return eq - pos == kb.len && std.bytes.eq(bs[pos..eq], kb)
+    }
+    url_decode_range(query, bs, pos, eq) == key
+}
+
+pub fn query_param(query: str, key: str) -> str {
+    let bs: [u8] = query
+    let kb: [u8] = key
+    if bs.len == 0u64 || kb.len == 0u64 { return "" }
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let amp = find_byte_range(bs, pos, n, '&')
+        if amp > pos {
+            let eq = find_byte_range(bs, pos, amp, '=')
+            if query_entry_key_matches(query, bs, pos, eq, key, kb) {
+                return if eq < amp { url_decode_range(query, bs, eq + 1u64, amp) } else { "" }
+            }
+        }
+        pos = if amp < n { amp + 1u64 } else { n }
+    }
+    ""
+}
+
+pub fn parse_form_urlencoded(body: str) -> Vec<(str, str)> {
+    parse_query(body)
+}
+
+priv fn split_cookie_pair(bs: [u8], pos: u64, semi: u64) -> Option<(u64, u64, u64, u64)> {
+    let (s, e) = trim_ws_range(bs, pos, semi)
+    let eq = find_byte_range(bs, s, e, '=')
+    if eq >= e { return .None }
+    let (_, ke) = trim_ws_range(bs, s, eq)
+    if ke <= s { return .None }
+    let (vs, _) = trim_ws_range(bs, eq + 1u64, e)
+    .Some((s, ke, vs, e))
+}
+
+pub fn parse_cookies(cookie_header: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let bs: [u8] = cookie_header
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let semi = find_byte_range(bs, pos, n, ';')
+        if split_cookie_pair(bs, pos, semi) is .Some((ks, ke, vs, ve)) {
+            out.push((cookie_header[ks..ke].clone(), cookie_header[vs..ve].clone()))
+        }
+        pos = if semi < n { semi + 1u64 } else { n }
+    }
+    out
+}
+
+pub fn get_cookie(req: HttpRequest, name: str) -> str {
+    let nb: [u8] = name
+    let bs: [u8] = req.cookie_header
+    if nb.len == 0u64 || bs.len == 0u64 { return "" }
+    let n = bs.len
+    let pos: u64 = 0u64
+    while pos < n {
+        let semi = find_byte_range(bs, pos, n, ';')
+        if split_cookie_pair(bs, pos, semi) is .Some((ks, ke, vs, ve)) {
+            if ke - ks == nb.len && std.bytes.eq(bs[ks..ke], nb) {
+                return req.cookie_header[vs..ve].clone()
+            }
+        }
+        pos = if semi < n { semi + 1u64 } else { n }
+    }
+    ""
+}

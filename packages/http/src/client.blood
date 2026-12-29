@@ -19,6 +19,9 @@ pub fn response_header(res: ClientResponse, lower_name: str) -> str {
 }
 
 priv fn validate_client_method(method: str) -> Result<str, str> {
+    if has_crlf_or_nul(method) {
+        return .Err("invalid HTTP request method")
+    }
     let m = method.trim()
     let bs: [u8] = m
     if !range_is_upper_alpha(bs, 0u64, bs.len) {
@@ -45,12 +48,12 @@ priv fn is_forbidden_client_header(name: str) -> bool {
     bs.len == 4u64 && eq_ci_range(bs, 0u64, 4u64, "host")
 }
 
-pub fn build_client_request_wire(
+priv fn build_client_request_wire_bytes(
     method: str,
     parsed: ParsedClientUrl,
     body: str,
     opts: ClientOptions,
-) -> Result<str, str> {
+) -> Result<std.bytes.Bytes, str> {
     let clean_method = validate_client_method(method)?
     if !is_valid_wire_path(parsed.path) {
         return .Err("rejected invalid or CRLF-injected client request path")
@@ -92,6 +95,16 @@ pub fn build_client_request_wire(
     }
     out.push_str("\r\n")
     if !body.is_empty() { out.push_str(body) }
+    .Ok(move out)
+}
+
+pub fn build_client_request_wire(
+    method: str,
+    parsed: ParsedClientUrl,
+    body: str,
+    opts: ClientOptions,
+) -> Result<str, str> {
+    let out = build_client_request_wire_bytes(method, parsed, body, opts)?
     .Ok(std.bytes.Bytes.into_str_lossy(move out))
 }
 
