@@ -1,0 +1,225 @@
+namespace bloodkit.proc
+
+// ---------------------------------------------------------------------------
+// Workspace Path Jail (cl-cb0a) Unit, Red-Team & Performance Tests
+// ---------------------------------------------------------------------------
+
+test "cl-cb0a: has_dotdot_segment detects '..' segments without false positives" {
+    assert has_dotdot_segment("..")
+    assert has_dotdot_segment("../a")
+    assert has_dotdot_segment("a/..")
+    assert has_dotdot_segment("a/../b")
+    assert has_dotdot_segment("/a/b/../../etc/passwd")
+    assert has_dotdot_segment("a//..//b")
+
+    assert !has_dotdot_segment("")
+    assert !has_dotdot_segment(".")
+    assert !has_dotdot_segment("./a/b")
+    assert !has_dotdot_segment("..hidden")
+    assert !has_dotdot_segment("hidden..")
+    assert !has_dotdot_segment("a..b/c...d")
+    assert !has_dotdot_segment("...")
+    assert !has_dotdot_segment("/tmp/ws/file.txt")
+}
+
+test "cl-cb0a: resolve_in_root accepts valid relative, in-root absolute, dot, trailing-slash, and non-existent targets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-jail-ok-")?
+        defer std.test.TempDir.close_quiet(move td)
+
+        let ws = std.path.join(td.path(), "ws")
+        let sub = std.path.join(ws, "src/nested")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.Fs.write(std.path.join(sub, "ok.txt"), std.bytes.of_str("ok"))?
+
+        // Relative paths & normalization
+        assert resolve_in_root(ws, ".") == .Ok(ws.clone())
+        assert resolve_in_root(ws, "./") == .Ok(ws.clone())
+        assert resolve_in_root(ws, "././.") == .Ok(ws.clone())
+        assert resolve_in_root(ws, "src/nested/ok.txt") == .Ok("${ws}/src/nested/ok.txt")
+        assert resolve_in_root(ws, "./src/./nested//ok.txt") == .Ok("${ws}/src/nested/ok.txt")
+        assert resolve_in_root(ws, "src/nested/") == .Ok("${ws}/src/nested")
+        assert resolve_in_root("${ws}///", "src/nested/ok.txt") == .Ok("${ws}/src/nested/ok.txt")
+
+        // In-root absolute paths (exact root, trailing slashes, nested file)
+        assert resolve_in_root(ws, ws) == .Ok(ws.clone())
+        assert resolve_in_root(ws, "${ws}/") == .Ok(ws.clone())
+        assert resolve_in_root(ws, "${ws}///") == .Ok(ws.clone())
+        assert resolve_in_root(ws, "${ws}/src/nested/ok.txt") == .Ok("${ws}/src/nested/ok.txt")
+        assert resolve_in_root("${ws}/", "${ws}/src/./nested//ok.txt") == .Ok("${ws}/src/nested/ok.txt")
+
+        // Valid non-existent target inside existing and non-existent subdirs
+        assert resolve_in_root(ws, "src/nested/new_file.txt") == .Ok("${ws}/src/nested/new_file.txt")
+        assert resolve_in_root(ws, "future/dir/brand_new.txt") == .Ok("${ws}/future/dir/brand_new.txt")
+
+        // Valid dot-adjacent filenames that are NOT '..'
+        assert resolve_in_root(ws, ".hidden") == .Ok("${ws}/.hidden")
+        assert resolve_in_root(ws, "..hidden") == .Ok("${ws}/..hidden")
+        assert resolve_in_root(ws, "a..b/c...d") == .Ok("${ws}/a..b/c...d")
+        assert resolve_in_root(ws, "my file.txt") == .Ok("${ws}/my file.txt")
+    }
+}
+
+test "cl-cb0a redteam: rejects traversal, bad roots, prefix confusion, control/NUL/backslash, symlinks, and ENOTDIR" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("bk-jail-rt-")?
+        defer std.test.TempDir.close_quiet(move base)
+
+        let ws = std.path.join(base.path(), "ws")
+        let sibling = "${ws}2"
+        let nested = std.path.join(ws, "sub")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.make_dir_all(sibling)?
+
+        let outside_file = std.path.join(base.path(), "outside.txt")
+        let sibling_file = std.path.join(sibling, "secret.txt")
+        let inside_file = std.path.join(ws, "plain.txt")
+        std.sys.Fs.write(outside_file, std.bytes.of_str("outside"))?
+        std.sys.Fs.write(sibling_file, std.bytes.of_str("sibling"))?
+        std.sys.Fs.write(inside_file, std.bytes.of_str("inside"))?
+
+        // Real OS symlinks: file symlink, dir symlink, nested escaping symlink, broken symlink, symlinked root
+        std.sys.Fs.symlink(outside_file, std.path.join(ws, "sym_file.txt"))?
+        std.sys.Fs.symlink(sibling, std.path.join(ws, "sym_dir"))?
+        std.sys.Fs.symlink("/etc", std.path.join(nested, "etc_link"))?
+        std.sys.Fs.symlink(std.path.join(base.path(), "does_not_exist"), std.path.join(ws, "broken_sym"))?
+        let sym_root = std.path.join(base.path(), "ws_root_link")
+        std.sys.Fs.symlink(ws, sym_root)?
+        let broken_root = std.path.join(base.path(), "broken_root_link")
+        std.sys.Fs.symlink(std.path.join(base.path(), "missing_root"), broken_root)?
+
+        // 1. Bad roots rejected fail-closed
+        let nul_str = std.text.from_utf8_lossy([97u8, 0u8, 98u8])
+        let del_str = std.text.from_utf8_lossy([97u8, 127u8, 98u8])
+        assert resolve_in_root("", "a.txt") is .Err(_)
+        assert resolve_in_root("   ", "a.txt") is .Err(_)
+        assert resolve_in_root(" ${ws}", "a.txt") is .Err(_)
+        assert resolve_in_root("${ws} ", "a.txt") is .Err(_)
+        assert resolve_in_root("/", "etc/passwd") is .Err(_)
+        assert resolve_in_root("///", "etc/passwd") is .Err(_)
+        assert resolve_in_root("${ws}/../ws", "a.txt") is .Err(_)
+        assert resolve_in_root("${ws}\\evil", "a.txt") is .Err(_)
+        assert resolve_in_root("${ws}/${nul_str}", "a.txt") is .Err(_)
+        assert resolve_in_root("${ws}/${del_str}", "a.txt") is .Err(_)
+        assert resolve_in_root("${ws}\n", "a.txt") is .Err(_)
+        assert resolve_in_root("${ws}\t", "a.txt") is .Err(_)
+        assert resolve_in_root(sym_root, "plain.txt") is .Err(_)
+        assert resolve_in_root(sym_root, ".") is .Err(_)
+        assert resolve_in_root(broken_root, "a.txt") is .Err(_)
+
+        // 2. Traversal, out-of-root absolute, prefix confusion, control/NUL/backslash rejected
+        let attacks: Vec<str> = [
+            "",
+            "   ",
+            "\t\n",
+            "..",
+            "../outside.txt",
+            "../etc/passwd",
+            "a/../../etc/passwd",
+            "sub/../../outside.txt",
+            "${ws}/../outside.txt",
+            "${ws}/sub/../../outside.txt",
+            "/etc/passwd",
+            "/tmp/escape",
+            sibling.clone(),
+            sibling_file.clone(),
+            "${ws}-evil/x",
+            "..\\..\\secret",
+            "sub\\ok.txt",
+            nul_str.clone(),
+            "sub/${nul_str}",
+            del_str.clone(),
+            "a\nb.txt",
+            "a\rb.txt",
+            "a\tb.txt",
+            "a\x1bb.txt",
+        ]
+        for atk in attacks {
+            assert resolve_in_root(ws, atk) is .Err(_)
+        }
+
+        // 3. Symlink attacks rejected (direct, directory traversal, nested escape to /etc, broken symlink)
+        assert resolve_in_root(ws, "sym_file.txt") is .Err(_)
+        assert resolve_in_root(ws, "${ws}/sym_file.txt") is .Err(_)
+        assert resolve_in_root(ws, "sym_dir") is .Err(_)
+        assert resolve_in_root(ws, "sym_dir/secret.txt") is .Err(_)
+        assert resolve_in_root(ws, "sym_dir/nonexistent.txt") is .Err(_)
+        assert resolve_in_root(ws, "sub/etc_link") is .Err(_)
+        assert resolve_in_root(ws, "sub/etc_link/passwd") is .Err(_)
+        assert resolve_in_root(ws, "broken_sym") is .Err(_)
+        assert resolve_in_root(ws, "broken_sym/child.txt") is .Err(_)
+
+        // 4. Unexpected IoError (ENOTDIR when traversing through a regular file) & file-as-root fail closed!
+        assert resolve_in_root(ws, "plain.txt/child.txt") is .Err(_)
+        assert resolve_in_root(inside_file, "child.txt") is .Err(_)
+        assert resolve_in_root(inside_file, ".") is .Err(_)
+        assert resolve_in_root(ws, "/") is .Err(_)
+
+        // 5. Exhaustive 0..255 byte parity for is_forbidden_path_byte
+        let bi: u64 = 0u64
+        while bi < 256u64 {
+            let b = bi.to_u8()
+            let want = b < 32u8 || b == 127u8 || b == '\\'
+            assert is_forbidden_path_byte(b) == want
+            bi += 1u64
+        }
+    }
+}
+
+test "cl-cb0a bench: resolve_in_root throughput" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-jail-bench-")?
+        defer std.test.TempDir.close_quiet(move td)
+        let ws = std.path.join(td.path(), "ws")
+        let deep = std.path.join(ws, "a/b/c")
+        std.sys.Fs.make_dir_all(deep)?
+        std.sys.Fs.write(std.path.join(deep, "target.txt"), std.bytes.of_str("x"))?
+
+        let abs_target = "${ws}/a/b/c/target.txt"
+        let iters: u64 = 5_000u64
+        let best_mix_ns: u64 = 18_446_744_073_709_551_615u64
+        let best_rej_ns: u64 = 18_446_744_073_709_551_615u64
+        let best_new_ns: u64 = 18_446_744_073_709_551_615u64
+        let trial: u64 = 0u64
+        while trial < 3u64 {
+            let t0 = std.sys.Clock.now()
+            let ok_count: u64 = 0u64
+            let i: u64 = 0u64
+            while i < iters {
+                if resolve_in_root(ws, "a/b/c/target.txt") is .Ok(_) { ok_count += 1u64 }
+                if resolve_in_root(ws, abs_target) is .Ok(_) { ok_count += 1u64 }
+                if resolve_in_root(ws, "a/b/../../../etc/passwd") is .Err(_) { ok_count += 1u64 }
+                i += 1u64
+            }
+            let mix_ns = std.sys.Clock.now() - t0
+            assert ok_count == iters * 3u64
+            if mix_ns < best_mix_ns { best_mix_ns = mix_ns }
+
+            let t1 = std.sys.Clock.now()
+            let r_cnt: u64 = 0u64
+            let j: u64 = 0u64
+            while j < iters {
+                if resolve_in_root(ws, "a/b/../../../etc/passwd") is .Err(_) { r_cnt += 1u64 }
+                j += 1u64
+            }
+            let rej_ns = std.sys.Clock.now() - t1
+            assert r_cnt == iters
+            if rej_ns < best_rej_ns { best_rej_ns = rej_ns }
+
+            let t2 = std.sys.Clock.now()
+            let n_cnt: u64 = 0u64
+            let k: u64 = 0u64
+            while k < iters {
+                if resolve_in_root(ws, "new_dir/sub1/sub2/sub3/file.txt") is .Ok(_) { n_cnt += 1u64 }
+                k += 1u64
+            }
+            let new_ns = std.sys.Clock.now() - t2
+            assert n_cnt == iters
+            if new_ns < best_new_ns { best_new_ns = new_ns }
+            trial += 1u64
+        }
+        std.sys.Stdio.eprintln(
+            "BENCH_RESOLVE_IN_ROOT mix_ns=${best_mix_ns / (iters * 3u64)} reject_ns=${best_rej_ns / iters} deep_new_ns=${best_new_ns / iters}",
+        )
+    }
+}
