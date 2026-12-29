@@ -1,0 +1,210 @@
+namespace bloodkit.color
+
+priv fn approx_eq(a: f64, b: f64, eps: f64) -> bool {
+    let diff = if a >= b { a - b } else { b - a }
+    diff <= eps
+}
+
+priv fn malformed_at(input: str) -> u64 {
+    try {
+        let _ = parse_hex_rgb(input)?
+        999_999u64
+    } catch {
+        std.Malformed { at } => at
+    }
+}
+
+test "bootstrap bloodkit.color package_name" {
+    assert package_name() == "bloodkit.color"
+}
+
+test "parse_hex_rgb accepts #RGB, RGB, #RRGGBB, RRGGBB, mixed case, and whitespace" {
+    assert parse_hex_rgb("#000")? == Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    assert parse_hex_rgb("000")? == Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    assert parse_hex_rgb("#FFF")? == Rgb { r: 255u8, g: 255u8, b: 255u8 }
+    assert parse_hex_rgb("fff")? == Rgb { r: 255u8, g: 255u8, b: 255u8 }
+    assert parse_hex_rgb("#f0A")? == Rgb { r: 0xFFu8, g: 0x00u8, b: 0xAAu8 }
+    assert parse_hex_rgb("1aC")? == Rgb { r: 0x11u8, g: 0xAAu8, b: 0xCCu8 }
+
+    assert parse_hex_rgb("#000000")? == Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    assert parse_hex_rgb("#FFFFFF")? == Rgb { r: 255u8, g: 255u8, b: 255u8 }
+    assert parse_hex_rgb("#0f172A")? == Rgb { r: 0x0Fu8, g: 0x17u8, b: 0x2Au8 }
+    assert parse_hex_rgb("aBcDeF")? == Rgb { r: 0xABu8, g: 0xCDu8, b: 0xEFu8 }
+    assert parse_hex_rgb("767676")? == Rgb { r: 0x76u8, g: 0x76u8, b: 0x76u8 }
+
+    // Whitespace padding (spaces, tabs, CR, LF, VT, FF)
+    assert parse_hex_rgb("  #FFF  ")? == Rgb { r: 255u8, g: 255u8, b: 255u8 }
+    assert parse_hex_rgb("\t\r\n #123456 \n\r\t")? == Rgb { r: 0x12u8, g: 0x34u8, b: 0x56u8 }
+    assert parse_hex_rgb("  abc  ")? == Rgb { r: 0xAAu8, g: 0xBBu8, b: 0xCCu8 }
+    assert parse_hex_rgb("\x0b\x0c#0aB\x0c\x0b")? == Rgb { r: 0x00u8, g: 0xAAu8, b: 0xBBu8 }
+
+    // 7-byte and 6-byte inputs with whitespace that trim to valid 3-hex
+    assert parse_hex_rgb("#123   ")? == Rgb { r: 0x11u8, g: 0x22u8, b: 0x33u8 }
+    assert parse_hex_rgb("   #123")? == Rgb { r: 0x11u8, g: 0x22u8, b: 0x33u8 }
+    assert parse_hex_rgb(" 123  ")? == Rgb { r: 0x11u8, g: 0x22u8, b: 0x33u8 }
+}
+
+test "red-team parse_hex_rgb rejects invalid lengths with exact Malformed offsets" {
+    // Length 0 (empty, whitespace-only, bare #)
+    assert malformed_at("") == 0u64
+    assert malformed_at("   ") == 3u64
+    assert malformed_at("#") == 1u64
+    assert malformed_at("  #  ") == 3u64
+
+    // Lengths 1, 2, 4, 5, 7, 8 (with and without '#')
+    assert malformed_at("a") == 0u64
+    assert malformed_at("#a") == 1u64
+    assert malformed_at("ab") == 0u64
+    assert malformed_at("#ab") == 1u64
+    assert malformed_at("abcd") == 0u64
+    assert malformed_at("#abcd") == 1u64
+    assert malformed_at("abcde") == 0u64
+    assert malformed_at("#abcde") == 1u64
+    assert malformed_at("abcdef1") == 0u64
+    assert malformed_at("#abcdef1") == 1u64
+    assert malformed_at("abcdef12") == 0u64
+    assert malformed_at("#abcdef12") == 1u64
+
+    // Double hash -> remaining length 7
+    assert malformed_at("##FFFFFF") == 1u64
+}
+
+test "red-team parse_hex_rgb rejects invalid hex bytes, non-ASCII, NUL, and control chars with exact offsets" {
+    assert malformed_at("#GGGGGG") == 1u64
+    assert malformed_at("12345z") == 5u64
+    assert malformed_at("  #12345z  ") == 8u64
+    assert malformed_at("#12g") == 3u64
+    assert malformed_at("g12") == 0u64
+    assert malformed_at("1g2") == 1u64
+
+    // ASCII boundary neighbors of '0'-'9', 'A'-'F', 'a'-'f'
+    assert malformed_at("#12/456") == 3u64 // 0x2F ('/' < '0')
+    assert malformed_at("#12:456") == 3u64 // 0x3A (':' > '9')
+    assert malformed_at("#12@456") == 3u64 // 0x40 ('@' < 'A')
+    assert malformed_at("#12G456") == 3u64 // 0x47 ('G' > 'F')
+    assert malformed_at("#12`456") == 3u64 // 0x60 ('`' < 'a')
+    assert malformed_at("#12g456") == 3u64 // 0x67 ('g' > 'f')
+    assert malformed_at("#12 456") == 3u64 // interior whitespace
+
+    // Non-ASCII UTF-8 bytes
+    assert malformed_at("#12é56") == 3u64 // 'é' is 2 bytes (0xC3 0xA9), total 6 bytes after '#'
+    assert malformed_at("#é1") == 1u64    // 'é' is 2 bytes + '1' = 3 bytes after '#'
+
+    // NUL bytes (interior, leading, and trailing MUST fail, never silently trimmed)
+    assert malformed_at("#12\x00456") == 3u64
+    assert malformed_at("#1\x003") == 2u64
+    assert malformed_at("12\x00456") == 2u64
+    assert malformed_at("\x0012345") == 0u64
+    assert malformed_at("12345\x00") == 5u64
+    assert malformed_at("#12345\x00") == 6u64
+    assert (try parse_hex_rgb("\x00#FFF")).is_err()
+    assert (try parse_hex_rgb("#FFF\x00")).is_err()
+
+    // Non-whitespace ASCII control bytes
+    assert malformed_at("#12\x01456") == 3u64
+    assert malformed_at("#12\x1f456") == 3u64
+    assert malformed_at("#12\x7f456") == 3u64
+}
+
+test "srgb_channel_linear and relative_luminance match exact WCAG 2.2 spec" {
+    assert srgb_channel_linear(0u8) == 0.0
+    assert srgb_channel_linear(255u8) == 1.0
+    // Linear segment (10/255 <= 0.04045) vs gamma segment (11/255 > 0.04045)
+    assert approx_eq(srgb_channel_linear(10u8), 0.0030352698354883748, 1.0e-15)
+    assert approx_eq(srgb_channel_linear(11u8), 0.0033465357638991608, 1.0e-15)
+
+    // Strictly monotonic across all 256 sRGB channel values
+    let i: u64 = 0u64
+    while i < 255u64 {
+        assert srgb_channel_linear(i.to_u8()) < srgb_channel_linear((i + 1u64).to_u8())
+        i += 1u64
+    }
+
+    let black = Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    let white = Rgb { r: 255u8, g: 255u8, b: 255u8 }
+    let red = Rgb { r: 255u8, g: 0u8, b: 0u8 }
+    let green = Rgb { r: 0u8, g: 255u8, b: 0u8 }
+    let blue = Rgb { r: 0u8, g: 0u8, b: 255u8 }
+    let mid_gray = parse_hex_rgb("#767676")?
+
+    assert relative_luminance(black) == 0.0
+    assert relative_luminance(white) == 1.0
+    assert approx_eq(relative_luminance(red), 0.2126, 1.0e-15)
+    assert approx_eq(relative_luminance(green), 0.7152, 1.0e-15)
+    assert approx_eq(relative_luminance(blue), 0.0722, 1.0e-15)
+    assert approx_eq(relative_luminance(mid_gray), 0.18116424424986022, 1.0e-15)
+}
+
+test "red-team WCAG 2.2 contrast ratios, strict no-round-up boundaries, and symmetry" {
+    let black = Rgb { r: 0u8, g: 0u8, b: 0u8 }
+    let white = Rgb { r: 255u8, g: 255u8, b: 255u8 }
+
+    // Extremes & identity
+    assert approx_eq(contrast_ratio(black, white), 21.0, 1.0e-12)
+    assert contrast_ratio_x100(black, white) == 2100u64
+    assert contrast_ratio(black, black) == 1.0
+    assert contrast_ratio(white, white) == 1.0
+    assert contrast_ratio_x100(black, black) == 100u64
+    assert contrast_ratio_x100(white, white) == 100u64
+    assert passes_wcag_aa(black, white, false)
+    assert passes_wcag_aaa(black, white, false)
+    assert !passes_wcag_aa(black, black, true)
+    assert !passes_wcag_aaa(white, white, true)
+
+    // Exact 4.5:1 boundary: #767776 on #FFFFFF has ratio ~4.49617 (< 4.5) even though x100 rounds to 450!
+    let below_45 = parse_hex_rgb("#767776")?
+    let above_45 = parse_hex_rgb("#757776")?
+    assert contrast_ratio_x100(below_45, white) == 450u64
+    assert contrast_ratio(below_45, white) < 4.5
+    assert !passes_wcag_aa(below_45, white, false)
+    assert !passes_wcag_aaa(below_45, white, true)
+    assert passes_wcag_aa(below_45, white, true)
+    assert contrast_ratio(above_45, white) >= 4.5
+    assert passes_wcag_aa(above_45, white, false)
+    assert passes_wcag_aaa(above_45, white, true)
+
+    // Exact 3.0:1 boundary: #959594 on #FFFFFF has ratio ~2.99806 (< 3.0) even though x100 rounds to 300!
+    let below_30 = parse_hex_rgb("#959594")?
+    let above_30 = parse_hex_rgb("#949595")?
+    assert contrast_ratio_x100(below_30, white) == 300u64
+    assert contrast_ratio(below_30, white) < 3.0
+    assert !passes_wcag_aa(below_30, white, true)
+    assert contrast_ratio(above_30, white) >= 3.0
+    assert passes_wcag_aa(above_30, white, true)
+    assert !passes_wcag_aa(above_30, white, false)
+
+    // Exact 7.0:1 AAA normal boundary: #595959 on #FFFFFF (~7.0005) vs #59595A (~6.9949)
+    let pass_aaa = parse_hex_rgb("#595959")?
+    let fail_aaa = parse_hex_rgb("#59595A")?
+    assert contrast_ratio(pass_aaa, white) >= 7.0
+    assert passes_wcag_aaa(pass_aaa, white, false)
+    assert contrast_ratio(fail_aaa, white) < 7.0
+    assert !passes_wcag_aaa(fail_aaa, white, false)
+    assert passes_wcag_aa(fail_aaa, white, false)
+
+    // Symmetry: contrast_ratio(a, b) == contrast_ratio(b, a)
+    let slate = parse_hex_rgb("#0F172A")?
+    let cream = parse_hex_rgb("#F8FAFC")?
+    let brand = parse_hex_rgb("#2563EB")?
+    assert contrast_ratio(black, white) == contrast_ratio(white, black)
+    assert contrast_ratio(below_45, white) == contrast_ratio(white, below_45)
+    assert contrast_ratio(slate, cream) == contrast_ratio(cream, slate)
+    assert contrast_ratio(brand, cream) == contrast_ratio(cream, brand)
+    assert contrast_ratio_x100(brand, slate) == contrast_ratio_x100(slate, brand)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_path() -> u64 {
+    let a = match try parse_hex_rgb("#0F172A") { .Ok(v) => v, .Err(_) => Rgb { r: 0u8, g: 0u8, b: 0u8 } }
+    let b = match try parse_hex_rgb("  #FFF  ") { .Ok(v) => v, .Err(_) => Rgb { r: 0u8, g: 0u8, b: 0u8 } }
+    let c = match try parse_hex_rgb("767676") { .Ok(v) => v, .Err(_) => Rgb { r: 0u8, g: 0u8, b: 0u8 } }
+    let d = match try parse_hex_rgb("abc") { .Ok(v) => v, .Err(_) => Rgb { r: 0u8, g: 0u8, b: 0u8 } }
+    let bad = match try parse_hex_rgb("#GGGGGG") { .Ok(_) => 0u64, .Err(_) => 1u64 }
+    let ok = if passes_wcag_aa(a, b, false) && passes_wcag_aaa(a, b, false) { 1u64 } else { 0u64 }
+    contrast_ratio_x100(a, b) + contrast_ratio_x100(c, d) + bad + ok
+}
+
+test "bloodkit.color hot path performs zero heap allocations" {
+    let acc = zero_alloc_hot_path()
+    assert acc > 1700u64
+}

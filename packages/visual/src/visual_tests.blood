@@ -40,6 +40,7 @@ priv fn make_test_png(width: u32, height: u32, pad_bytes: u64) -> Vec<u8> {
 
 test "bootstrap bloodkit.visual package_name" {
     assert package_name() == "bloodkit.visual"
+    assert bloodkit.color.package_name() == "bloodkit.color"
 }
 
 test "crc32_ieee and PNG signature/IHDR/CRC validation" {
@@ -103,6 +104,9 @@ test "WCAG 2.2 AA and AAA contrast engine" {
     let mid_fail = parse_hex_rgb("#888888")?
 
     assert contrast_ratio_x100(black, white) == 2100u64
+    assert contrast_ratio(black, white) >= 20.999
+    assert srgb_channel_linear(0u8) == 0.0
+    assert srgb_channel_linear(255u8) == 1.0
     assert passes_wcag_aa(black, white, false)
     assert passes_wcag_aaa(black, white, false)
 

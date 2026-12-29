@@ -3,5 +3,7 @@ Package {
     version: "0.1.0"
     caps: [.Fs]
     test_caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]
-    deps: []
+    deps: [
+        Dep { name: "bloodkit.color", source: .Workspace, caps: [] }
+    ]
 }

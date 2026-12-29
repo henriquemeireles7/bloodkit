@@ -89,7 +89,7 @@
     },
     {
       "id": "test-web",
-      "cmd": "blood test packages/http packages/browser packages/visual packages/extract",
+      "cmd": "blood test packages/http packages/browser packages/visual packages/color packages/extract",
       "inputs": [
         "workspace.blood",
         "package.lock",
@@ -97,6 +97,7 @@
         "packages/http/",
         "packages/browser/",
         "packages/visual/",
+        "packages/color/",
         "packages/extract/"
       ],
       "timeout_s": 600,
