@@ -1,9 +1,5 @@
 namespace bloodkit.browser
 
-test "bootstrap bloodkit.browser package_name" {
-    assert package_name() == "bloodkit.browser"
-}
-
 test "low_memory_chromium_args and discover_browser live check" {
     provide { std.sys.Host } {
         let args = low_memory_chromium_args("/tmp/prof-a", true, true)

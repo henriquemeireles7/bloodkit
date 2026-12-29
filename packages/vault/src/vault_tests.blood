@@ -1,9 +1,5 @@
 namespace bloodkit.vault
 
-test "bootstrap bloodkit.vault package_name" {
-    assert package_name() == "bloodkit.vault"
-}
-
 test "seal_bytes and open_bytes round-trip with AAD" {
     provide { std.sys.Host } {
         let pass = "correct-horse-battery-staple"

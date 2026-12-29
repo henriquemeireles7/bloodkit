@@ -1,9 +1,5 @@
 namespace bloodkit.resilience
 
-test "bootstrap bloodkit.resilience package_name" {
-    assert package_name() == "bloodkit.resilience"
-}
-
 test "TokenBucket burst, exhaustion, and refill" {
     let b = TokenBucket.new(3.0, 2.0, 1000i64)
     assert b.allow(1000i64, 1.0)

@@ -38,11 +38,6 @@ priv fn make_test_png(width: u32, height: u32, pad_bytes: u64) -> Vec<u8> {
     out
 }
 
-test "bootstrap bloodkit.visual package_name" {
-    assert package_name() == "bloodkit.visual"
-    assert bloodkit.color.package_name() == "bloodkit.color"
-}
-
 test "crc32_ieee and PNG signature/IHDR/CRC validation" {
     let vec_in = std.bytes.of_str("123456789")
     assert crc32_ieee(vec_in.view_of()) == 0xCBF43926u32

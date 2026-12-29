@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bloodkit.getzeny.app/schemas/capabilities.schema.json",
+  "title": "bloodkit Layer 1 Capability Manifest",
+  "description": "Schema describing bloodkit package capability declarations and Layer 1 pure/I-O invariants.",
+  "type": "object",
+  "required": ["layer", "toolchain", "packages"],
+  "additionalProperties": false,
+  "properties": {
+    "layer": {
+      "type": "integer",
+      "const": 1,
+      "description": "bloodkit sits strictly at Layer 1 of the Blood stack."
+    },
+    "toolchain": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "examples": ["0.0.23"]
+    },
+    "packages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/PackageCapabilities"
+      }
+    }
+  },
+  "$defs": {
+    "BloodCapability": {
+      "type": "string",
+      "enum": [
+        "Fs",
+        "Env",
+        "Stdio",
+        "Clock",
+        "Process",
+        "Net",
+        "Random",
+        "Scheduler",
+        "Dns",
+        "TlsRoots"
+      ]
+    },
+    "PackageCapabilities": {
+      "type": "object",
+      "required": ["name", "path", "caps", "pure"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^bloodkit\\.[a-z][a-z0-9_]*$",
+          "examples": ["bloodkit.http", "bloodkit.sqlite", "bloodkit.mcp", "bloodkit.color"]
+        },
+        "path": {
+          "type": "string",
+          "pattern": "^packages/[a-z0-9-]+$"
+        },
+        "caps": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/BloodCapability"
+          }
+        },
+        "pure": {
+          "type": "boolean",
+          "description": "True when the package declares caps: [] (zero host I/O)."
+        },
+        "transitive_grants": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["via", "caps"],
+            "additionalProperties": false,
+            "properties": {
+              "via": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string" }
+              },
+              "caps": {
+                "type": "array",
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/BloodCapability" }
+              }
+            }
+          }
+        },
+        "scope": {
+          "type": "string"
+        }
+      },
+      "if": {
+        "properties": { "pure": { "const": true } }
+      },
+      "then": {
+        "properties": { "caps": { "maxItems": 0 } }
+      }
+    }
+  }
+}

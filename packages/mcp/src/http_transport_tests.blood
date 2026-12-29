@@ -84,22 +84,22 @@ test "http_transport: is_allowed_mcp_origin enforces strict allowlist and empty 
     assert is_allowed_mcp_origin("   ", empty.view_of())
     assert !is_allowed_mcp_origin("https://evil.example", empty.view_of())
 
-    let allowed: Vec<str> = ["https://app.getzeny.com", "http://localhost:3000"]
+    let allowed: Vec<str> = ["https://app.getzeny.app", "http://localhost:3000"]
     assert is_allowed_mcp_origin("", allowed.view_of())
-    assert is_allowed_mcp_origin("https://app.getzeny.com", allowed.view_of())
-    assert is_allowed_mcp_origin("HTTPS://APP.GETZENY.COM", allowed.view_of())
+    assert is_allowed_mcp_origin("https://app.getzeny.app", allowed.view_of())
+    assert is_allowed_mcp_origin("HTTPS://APP.GETZENY.APP", allowed.view_of())
     assert is_allowed_mcp_origin("  http://localhost:3000  ", allowed.view_of())
 
     for bad in [
-        "https://app.getzeny.com/",
-        "https://app.getzeny.com.evil.com",
+        "https://app.getzeny.app/",
+        "https://app.getzeny.app.evil.com",
         "http://localhost:3001",
         "http://evil.localhost:3000",
         "null",
         "*",
-        "https://app.getzeny.com extra",
-        "https://app.getzeny.com\r\nX-Evil: 1",
-        "https://app.getzeny.com\x00",
+        "https://app.getzeny.app extra",
+        "https://app.getzeny.app\r\nX-Evil: 1",
+        "https://app.getzeny.app\x00",
     ] {
         assert !is_allowed_mcp_origin(bad, allowed.view_of())
     }
@@ -330,7 +330,7 @@ priv fn demo_auth_hook(tok: Option<str>) -> McpAuthDecision {
 
 test "http_transport: handle_http_request enforces method, Origin, Bearer auth hook, Content-Type, and MCP-Protocol-Version" {
     let srv = http_test_server()
-    let allowed: Vec<str> = ["https://app.getzeny.com"]
+    let allowed: Vec<str> = ["https://app.getzeny.app"]
     let ping_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
 
     // Wrong HTTP method -> 405 + Allow: POST
@@ -342,7 +342,7 @@ test "http_transport: handle_http_request enforces method, Origin, Bearer auth h
     assert s403 == 403u16
 
     // Missing Bearer -> 401 + WWW-Authenticate
-    let (s401, _, h401) = handle_http_request(srv, McpHttpRequest { origin: "https://app.getzeny.com", body: ping_body.clone() }, allowed.view_of(), demo_auth_hook, allow_all_tools, http_test_handler)
+    let (s401, _, h401) = handle_http_request(srv, McpHttpRequest { origin: "https://app.getzeny.app", body: ping_body.clone() }, allowed.view_of(), demo_auth_hook, allow_all_tools, http_test_handler)
     assert s401 == 401u16 && find_header(h401.view_of(), "WWW-Authenticate") is .Some(v) && v == "Bearer realm=\"mcp\""
 
     // Rate-limited token -> 429 + Retry-After
@@ -361,7 +361,7 @@ test "http_transport: handle_http_request enforces method, Origin, Bearer auth h
     let (s200, b200, h200) = handle_http_request(
         srv,
         McpHttpRequest {
-            origin: "HTTPS://APP.GETZENY.COM",
+            origin: "HTTPS://APP.GETZENY.APP",
             authorization: "bearer secret-good-token",
             content_type: "application/json; charset=utf-8",
             mcp_protocol_version: "2025-06-18",

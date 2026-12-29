@@ -16,9 +16,13 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#architecture">Architecture</a> ·
+  <a href="docs/INTEGRATIONS.md">Integrations</a> ·
+  <a href="schemas/capabilities.schema.json">Schema</a> ·
   <a href="#agent-skill">Agent Skill</a> ·
   <a href="#contributing">Contributing</a>
 </p>
+
+<img src="assets/demo-animated.svg" alt="bloodkit animated capabilities demo" width="840">
 
 </div>
 
@@ -176,6 +180,8 @@ pub fn run_mcp() needs { std.sys.Stdio } {
 | [`workspace.blood`](workspace.blood) | Workspace manifest pinning all 18 member packages and Blood `0.0.23` |
 | `packages/` | 18 independent `bloodkit.*` packages (each with its own `package.blood` and unit tests) |
 | [`examples/`](examples/README.md) | Standalone runnable examples with zero monorepo relative paths |
+| [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md) | Copy-paste setup for `spine`, Claude Code, Codex, Cursor, GitHub Actions, `clot`, and `bloodbot` |
+| [`schemas/capabilities.schema.json`](schemas/capabilities.schema.json) | Draft 2020-12 JSON Schema for Layer 1 package capability declarations |
 | [`skills/bloodkit/SKILL.md`](skills/bloodkit/SKILL.md) | Reusable AI agent skill (package selection, imports, Layer 1 invariants) |
 | [`scripts/check-layer-wall.sh`](scripts/check-layer-wall.sh) | Mechanical Layer 1 dependency-wall check |
 | [`AGENTS.md`](AGENTS.md) / [`CLAUDE.md`](CLAUDE.md) | Agent contract and build/verify commands |

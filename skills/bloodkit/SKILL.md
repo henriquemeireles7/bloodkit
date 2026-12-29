@@ -85,3 +85,8 @@ If `clot` is installed locally, also run:
 clot check . --strict --format json
 clot secrets . --format json
 ```
+
+## Integrations & Schemas
+
+- Copy-paste setup for `spine`, Claude Code, Codex, Cursor, GitHub Actions, `clot`, and `bloodbot`: [`docs/INTEGRATIONS.md`](../../docs/INTEGRATIONS.md)
+- Layer 1 capability manifest JSON Schema: [`schemas/capabilities.schema.json`](../../schemas/capabilities.schema.json)

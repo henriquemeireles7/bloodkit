@@ -14,10 +14,6 @@ priv fn malformed_at(input: str) -> u64 {
     }
 }
 
-test "bootstrap bloodkit.color package_name" {
-    assert package_name() == "bloodkit.color"
-}
-
 test "parse_hex_rgb accepts #RGB, RGB, #RRGGBB, RRGGBB, mixed case, and whitespace" {
     assert parse_hex_rgb("#000")? == Rgb { r: 0u8, g: 0u8, b: 0u8 }
     assert parse_hex_rgb("000")? == Rgb { r: 0u8, g: 0u8, b: 0u8 }

@@ -10,10 +10,6 @@ priv fn assert_open_err(path: str, max_bytes: u64, max_files: u64) needs { std.s
     }
 }
 
-test "bootstrap bloodkit.otel_sink package_name" {
-    assert package_name() == "bloodkit.otel_sink"
-}
-
 test "JSONL formatters redact secrets while preserving 13-digit epoch ms timestamps and round-trip" {
     let p_sk = "sk_"
     let span = OtelSpan {

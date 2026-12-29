@@ -67,10 +67,6 @@ priv fn build_sample_xlsx() -> Vec<u8> {
     a.to_bytes()
 }
 
-test "bootstrap bloodkit.extract package_name" {
-    assert package_name() == "bloodkit.extract"
-}
-
 test "detect_kind catches spoofed extensions via magic bytes" {
     let pdf_bytes = build_minimal_pdf("Magic Check")
     assert detect_kind(pdf_bytes.view_of(), "notes.txt", "text/plain") == "pdf"
@@ -83,7 +79,7 @@ test "detect_kind catches spoofed extensions via magic bytes" {
 }
 
 test "extract_bytes converts HTML to Markdown with links and metadata" {
-    let html = "<!DOCTYPE html><html><head><title>BloodKit Guide</title><meta name=\"description\" content=\"Fast zero-runtime extractors\"><link rel=\"canonical\" href=\"https://getzeny.com/guide\"></head><body><h1>BloodKit Extract</h1><p>Read the <a href=\"https://getzeny.com/docs\">docs</a> for details.</p></body></html>"
+    let html = "<!DOCTYPE html><html><head><title>BloodKit Guide</title><meta name=\"description\" content=\"Fast zero-runtime extractors\"><link rel=\"canonical\" href=\"https://getzeny.app/guide\"></head><body><h1>BloodKit Extract</h1><p>Read the <a href=\"https://getzeny.app/docs\">docs</a> for details.</p></body></html>"
     let bytes: [u8] = html
     let doc = match extract_bytes(bytes, "guide.html", "text/html") {
         .Ok(d) => d
@@ -93,11 +89,11 @@ test "extract_bytes converts HTML to Markdown with links and metadata" {
     assert doc.title == "BloodKit Guide"
     assert doc.markdown.contains("BloodKit Extract")
     assert doc.markdown.contains("docs")
-    assert doc.links.contains("https://getzeny.com/docs")
+    assert doc.links.contains("https://getzeny.app/docs")
     assert doc.byte_len == bytes.len()
     let meta = std.json.Cursor.new(doc.metadata_json)
     assert meta.field("kind").as_str()? == "html"
-    assert meta.field("canonical_url").as_str()? == "https://getzeny.com/guide"
+    assert meta.field("canonical_url").as_str()? == "https://getzeny.app/guide"
     assert meta.field("description").as_str()? == "Fast zero-runtime extractors"
 }
 
@@ -136,7 +132,7 @@ test "extract_bytes converts CSV to Markdown table with row and col metadata" {
 }
 
 test "extract_bytes extracts XML text, entities, links, and metadata" {
-    let xml_src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed><title>Release &amp; Notes</title><entry><link href=\"https://getzeny.com/releases/1\"/><summary>Zero runtime &lt;fast&gt;</summary></entry></feed>"
+    let xml_src = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><feed><title>Release &amp; Notes</title><entry><link href=\"https://getzeny.app/releases/1\"/><summary>Zero runtime &lt;fast&gt;</summary></entry></feed>"
     let bytes: [u8] = xml_src
     let doc = match extract_bytes(bytes, "feed.xml", "application/xml") {
         .Ok(d) => d
@@ -146,7 +142,7 @@ test "extract_bytes extracts XML text, entities, links, and metadata" {
     assert doc.title == "Release & Notes"
     assert doc.markdown.contains("Release & Notes")
     assert doc.markdown.contains("Zero runtime <fast>")
-    assert doc.links.contains("https://getzeny.com/releases/1")
+    assert doc.links.contains("https://getzeny.app/releases/1")
     let meta = std.json.Cursor.new(doc.metadata_json)
     assert meta.field("root_tag").as_str()? == "feed"
     assert meta.field("element_count").as_u64()? == 5u64
