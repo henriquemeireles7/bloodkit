@@ -1,7 +1,8 @@
 namespace bloodkit.sqlite
 
-// Contract tests for bloodkit.sqlite.is_safe_ident -> clot.lib.sqlguard.is_safe_ident
-// (fallback deleted in cl-c049 one release after cl-e909).
+// Contract & parity tests for bloodkit.sqlite -> clot.lib.sqlguard delegation:
+// - is_safe_ident -> clot.lib.sqlguard.is_safe_ident (cl-e909 / cl-c049)
+// - validate_readonly_sql / is_safe_readonly_sql -> clot.lib.sqlguard.is_safe_readonly_sql_with (cl-1e9d)
 
 priv fn ident_corpus() -> Vec<str> {
     [
@@ -16,6 +17,24 @@ priv fn long_ident(n: u64) -> str {
     let i: u64 = 0u64
     while i < n { out.push_byte('a'); i += 1u64 }
     out.finish()
+}
+
+priv fn assert_all_safe(queries: [str]) {
+    let opts = clot.lib.sqlguard.SqlGuardOptions.sqlite_readonly()
+    for q in queries {
+        assert is_safe_readonly_sql(q)
+        assert validate_readonly_sql(q) is .Ok(true)
+        assert clot.lib.sqlguard.is_safe_readonly_sql_with(q, opts)
+    }
+}
+
+priv fn assert_all_blocked(queries: [str]) {
+    let opts = clot.lib.sqlguard.SqlGuardOptions.sqlite_readonly()
+    for q in queries {
+        assert !is_safe_readonly_sql(q)
+        assert validate_readonly_sql(q) is .Err(_)
+        assert !clot.lib.sqlguard.is_safe_readonly_sql_with(q, opts)
+    }
 }
 
 test "cl-c049: is_safe_ident delegates directly to clot.lib.sqlguard with exact boundary rules" {
@@ -38,6 +57,105 @@ test "cl-c049: is_safe_ident delegates directly to clot.lib.sqlguard with exact 
     assert !is_safe_ident(edge_129) && !clot.lib.sqlguard.is_safe_ident(edge_129)
 }
 
+test "cl-1e9d: readonly SQL accepts SELECT, WITH, VALUES, trailing semicolon, and comments" {
+    let preset = clot.lib.sqlguard.SqlGuardOptions.sqlite_readonly()
+    assert SQLITE_READONLY_OPTS.allow_values == preset.allow_values
+    assert SQLITE_READONLY_OPTS.allow_trailing_semicolon == preset.allow_trailing_semicolon
+    assert SQLITE_READONLY_OPTS.allow_comments == preset.allow_comments
+    assert SQLITE_READONLY_OPTS.allow_explain == preset.allow_explain
+    assert SQLITE_READONLY_OPTS.block_sqlite_catalog == preset.block_sqlite_catalog
+    let allowed: Vec<str> = [
+        "SELECT 1",
+        "  \t\r\n SELECT id, title FROM docs WHERE id = ?1;",
+        "-- leading line comment\nSELECT id FROM docs -- trailing comment",
+        "/* leading block comment */ WITH cte AS (SELECT 1 AS x) SELECT x FROM cte; /* trailing */",
+        "VALUES (1, 2), (3, 'it''s fine; DELETE FROM x')",
+        "VALUES (1, 'ok');",
+        "SELECT \"a\"\"b\", `col`, [name] FROM docs WHERE body = 'INTO COPY GRANT MERGE TRUNCATE EXECUTE'",
+        "SELECT 1 + 2 * 3 - 4 / 2",
+    ]
+    assert_all_safe(allowed.view_of())
+}
+
+test "cl-1e9d: readonly SQL rejects union-blocked SQL keywords bare and quoted" {
+    let union_blocked: Vec<str> = [
+        "SELECT * INTO temp_tbl FROM docs",
+        "SELECT * FROM \"into\"",
+        "COPY docs TO '/tmp/out.csv'",
+        "SELECT [copy] FROM docs",
+        "GRANT ALL ON docs TO public",
+        "SELECT `grant` FROM docs",
+        "MERGE INTO docs USING src ON docs.id = src.id",
+        "SELECT merge FROM docs",
+        "TRUNCATE TABLE docs",
+        "SELECT \"TRUNCATE\" FROM docs",
+        "EXECUTE proc_name",
+        "SELECT execute FROM docs",
+        "CALL dangerous_proc()",
+        "EXEC sp_executesql",
+        "SELECT rename, revoke, upsert FROM docs",
+    ]
+    assert_all_blocked(union_blocked.view_of())
+}
+
+test "cl-1e9d: readonly SQL rejects sqlite catalogs, pragma TVFs, EXPLAIN, and dangerous funcs" {
+    let blocked: Vec<str> = [
+        "SELECT * FROM sqlite_master",
+        "SELECT * FROM sqlite_schema",
+        "SELECT * FROM sqlite_temp_master",
+        "SELECT * FROM sqlite_temp_schema",
+        "SELECT * FROM sqlite_dbpage",
+        "SELECT * FROM sqlite_dbdata",
+        "SELECT * FROM sqlite_dbptr",
+        "SELECT * FROM sqlite_stmt",
+        "SELECT * FROM sqlite_btreeinfo",
+        "SELECT sqlite_compileoption_get(0)",
+        "SELECT sqlite_compileoption_used('FTS5')",
+        "SELECT * FROM \"sqlite_master\"",
+        "SELECT * FROM [sqlite_dbpage]",
+        "SELECT * FROM `sqlite_temp_schema`",
+        "SELECT * FROM sqlite_sequence",
+        "SELECT sqlite_version()",
+        "SELECT * FROM pragma_table_info('docs')",
+        "SELECT * FROM `pragma_table_info`('docs')",
+        "SELECT * FROM \"PRAGMA_DATABASE_LIST\"",
+        "ANALYZE docs",
+        "SELECT trigger FROM docs",
+        "SELECT fts5('delete-all')",
+        "SELECT fts5_source_id()",
+        "SELECT fts3_tokenizer('simple')",
+        "EXPLAIN SELECT 1",
+        "EXPLAIN QUERY PLAN SELECT 1",
+        "SELECT load_extension('/tmp/evil.so')",
+        "SELECT \"load_extension\"('/tmp/evil.so')",
+        "SELECT edit(body, 'vi') FROM docs",
+        "ATTACH DATABASE '/tmp/pwn.db' AS pwn",
+        "DETACH DATABASE main",
+    ]
+    assert_all_blocked(blocked.view_of())
+}
+
+test "cl-1e9d: readonly SQL rejects empty, comment-only, control bytes, stray comments, and smuggling" {
+    assert validate_readonly_sql("") == .Err("empty SQL statement")
+    let edge_blocked: Vec<str> = [
+        "",
+        "   \t\r\n  ",
+        "-- comment only",
+        "/* block comment only */",
+        "SELECT 1\x0c",
+        "SELECT 1\x7f",
+        "SELECT 1 */",
+        "SELECT 100DELETE FROM docs",
+        "SELECT 1; -- ok\0",
+        "SELECT [col\0] FROM docs",
+        "SELECT 'a''\0' FROM docs",
+        "SELECT 1; -",
+        "SELECT 1; SELECT 2",
+        "SELECT 1;;",
+    ]
+    assert_all_blocked(edge_blocked.view_of())
+}
+
 test "bench: is_safe_ident shared clot.lib.sqlguard throughput" {
     provide { std.sys.Host } {
         let corpus = ident_corpus()
@@ -54,5 +172,85 @@ test "bench: is_safe_ident shared clot.lib.sqlguard throughput" {
         let dt = std.sys.Clock.now() - t0
         assert hits == rounds * 8u64
         std.sys.Stdio.eprintln("BENCH is_safe_ident calls=${rounds * 20u64} shared_ns=${dt}")
+    }
+}
+
+priv fn readonly_sql_bench_corpus() -> Vec<str> {
+    [
+        "SELECT id, title, body FROM docs WHERE id = ?1 ORDER BY id DESC LIMIT 50",
+        "WITH cte AS (SELECT id, count(*) AS n FROM docs GROUP BY id) SELECT id, n FROM cte WHERE n > 1;",
+        "VALUES (1, 'alpha'), (2, 'beta'), (3, 'it''s fine; DELETE FROM x')",
+        "SELECT \"name\", `title`, [body] FROM docs WHERE body = 'hello /* not comment */' /* ok */; -- trailing",
+        "SELECT a.id, b.score FROM items a JOIN scores b ON a.id = b.item_id WHERE b.score >= 10",
+        "SELECT COALESCE(title, 'untitled'), LENGTH(body) FROM docs WHERE active = 1",
+        "SELECT id FROM docs WHERE body LIKE '%benchmark%' ESCAPE '\\' -- safe comment",
+        "SELECT \"a\"\"b\" FROM docs WHERE tag IN ('one', 'two', 'three')",
+        "WITH ranked AS (SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM docs) SELECT * FROM ranked",
+        "SELECT COUNT(DISTINCT user_id), SUM(amount) FROM ledger WHERE status = 'settled'",
+        "SELECT * FROM pragma_table_info('users')",
+        "SELECT * FROM sqlite_master WHERE type = 'table'",
+        "SELECT * FROM \"sqlite_schema\"",
+        "SELECT load_extension('/tmp/evil.so')",
+        "SELECT 1; DELETE FROM docs",
+        "WITH c AS (SELECT 1) UPDATE docs SET title = 'pwned'",
+        "EXPLAIN SELECT id FROM docs",
+        "SELECT fts5('delete-all')",
+        "SELECT edit(body, 'vi') FROM docs",
+        "ATTACH DATABASE '/tmp/pwn.db' AS pwn",
+    ]
+}
+
+test "bench: readonly_sql delegated wrapper vs direct clot.lib.sqlguard throughput" {
+    provide { std.sys.Host } {
+        let corpus = readonly_sql_bench_corpus()
+        let opts = clot.lib.sqlguard.SqlGuardOptions.sqlite_readonly()
+        let rounds: u64 = 5_000u64
+        let w: u64 = 0u64
+        while w < 200u64 {
+            for s in corpus.view_of() {
+                let _ = is_safe_readonly_sql(s)
+                let _ = validate_readonly_sql(s)
+                let _ = clot.lib.sqlguard.is_safe_readonly_sql_with(s, opts)
+            }
+            w += 1u64
+        }
+
+        let hits_direct: u64 = 0u64
+        let t0 = std.sys.Clock.now()
+        let r0: u64 = 0u64
+        while r0 < rounds {
+            for s in corpus.view_of() {
+                if clot.lib.sqlguard.is_safe_readonly_sql_with(s, opts) { hits_direct += 1u64 }
+            }
+            r0 += 1u64
+        }
+        let direct_ns = std.sys.Clock.now() - t0
+
+        let hits_bool: u64 = 0u64
+        let t1 = std.sys.Clock.now()
+        let r1: u64 = 0u64
+        while r1 < rounds {
+            for s in corpus.view_of() {
+                if is_safe_readonly_sql(s) { hits_bool += 1u64 }
+            }
+            r1 += 1u64
+        }
+        let bool_ns = std.sys.Clock.now() - t1
+
+        let hits_res: u64 = 0u64
+        let t2 = std.sys.Clock.now()
+        let r2: u64 = 0u64
+        while r2 < rounds {
+            for s in corpus.view_of() {
+                if validate_readonly_sql(s).is_ok() { hits_res += 1u64 }
+            }
+            r2 += 1u64
+        }
+        let res_ns = std.sys.Clock.now() - t2
+
+        assert hits_direct == rounds * 10u64
+        assert hits_bool == rounds * 10u64
+        assert hits_res == rounds * 10u64
+        std.sys.Stdio.eprintln("BENCH readonly_sql_r2 calls=${rounds * 20u64} direct_ns=${direct_ns} bool_ns=${bool_ns} result_ns=${res_ns}")
     }
 }
