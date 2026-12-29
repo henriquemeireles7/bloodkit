@@ -1,0 +1,146 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// Scoped Transaction Helpers (Nesting-Safe BEGIN IMMEDIATE / COMMIT / ROLLBACK)
+// ---------------------------------------------------------------------------
+
+/// Ownership token returned by `tx_begin_scoped` / `tx_begin_scoped_stats`.
+/// `owned == true` means this call started the SQLite transaction and is responsible
+/// for committing or rolling it back; `owned == false` means the connection was
+/// already inside an outer transaction that owns the final commit/rollback decision.
+@derive(Copy, Eq, Show)
+pub struct TxGuard {
+    pub owned: bool
+}
+
+/// Returns `true` when this guard owns the transaction lifecycle.
+@inline
+pub fn TxGuard.owns(g: TxGuard) -> bool {
+    g.owned
+}
+
+/// Begins a `BEGIN IMMEDIATE` write transaction with jittered exponential backoff
+/// on `Busy` only if `db` is not already inside a transaction.
+/// Nested callers receive `TxGuard { owned: false }` without raising a nested-BEGIN error.
+@inline
+pub fn tx_begin_scoped_stats(
+    mut db: bsqlite.Database,
+    mut stats: BusyStats,
+    max_tries: i64,
+) -> TxGuard needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if db.is_in_transaction() {
+        return TxGuard { owned: false }
+    }
+    begin_immediate_retry(mut db, mut stats, max_tries)?
+    TxGuard { owned: true }
+}
+
+/// Begins a `BEGIN IMMEDIATE` write transaction with default busy-retry settings
+/// only if `db` is not already inside a transaction.
+@inline
+pub fn tx_begin_scoped(
+    mut db: bsqlite.Database,
+) -> TxGuard needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    if db.is_in_transaction() {
+        return TxGuard { owned: false }
+    }
+    match try db.exec("BEGIN IMMEDIATE") {
+        .Ok(_) => TxGuard { owned: true }
+        .Err(.Busy) => {
+            let stats = BusyStats {}
+            begin_immediate_retry_slow(mut db, mut stats, DEFAULT_BUSY_MAX_TRIES)?
+            TxGuard { owned: true }
+        }
+        .Err(e) => fail e
+    }
+}
+
+/// Completes a scoped transaction while recording `BusyStats` telemetry.
+/// No-op when `!guard.owned`. When `guard.owned`:
+/// - `ok == true`: executes `COMMIT`; if `COMMIT` fails, runs best-effort `ROLLBACK`
+///   if still in a transaction, increments `stats.rollbacks`, and propagates the error.
+/// - `ok == false`: executes `ROLLBACK` if still in a transaction and increments `stats.rollbacks`.
+@inline
+pub fn tx_end_scoped_stats(
+    mut db: bsqlite.Database,
+    guard: TxGuard,
+    ok: bool,
+    mut stats: BusyStats,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !guard.owned {
+        return
+    }
+    if !db.is_in_transaction() {
+        if !ok {
+            stats.rollbacks += 1u64
+        }
+        return
+    }
+    if ok {
+        match try db.exec("COMMIT") {
+            .Ok(_) => {
+                stats.transactions += 1u64
+                return
+            }
+            .Err(e) => {
+                if db.is_in_transaction() {
+                    let _rb = try db.exec("ROLLBACK")
+                }
+                stats.rollbacks += 1u64
+                fail e
+            }
+        }
+    }
+    let res = try db.exec("ROLLBACK")
+    stats.rollbacks += 1u64
+    if res is .Err(e) {
+        fail e
+    }
+}
+
+/// Completes a scoped transaction.
+/// No-op when `!guard.owned` or when the database is no longer in a transaction.
+/// When `ok` is `true`, commits (falling back to best-effort `ROLLBACK` before
+/// propagating any `COMMIT` error); when `ok` is `false`, rolls back.
+@inline
+pub fn tx_end_scoped(
+    mut db: bsqlite.Database,
+    guard: TxGuard,
+    ok: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !guard.owned || !db.is_in_transaction() {
+        return
+    }
+    if ok {
+        match try db.exec("COMMIT") {
+            .Ok(_) => return
+            .Err(e) => {
+                if db.is_in_transaction() {
+                    let _rb = try db.exec("ROLLBACK")
+                }
+                fail e
+            }
+        }
+    }
+    let _ = db.exec("ROLLBACK")?
+}
+
+/// Best-effort infallible scoped transaction close for `defer` cleanup paths.
+/// No-op when `!guard.owned` or `!db.is_in_transaction()`. Rolls back if `ok` is
+/// `false` or if `COMMIT` fails, leaving `db` out of transaction.
+@inline
+pub fn tx_end_scoped_quiet(
+    mut db: bsqlite.Database,
+    guard: TxGuard,
+    ok: bool,
+) needs { std.sys.Fs } {
+    if !guard.owned || !db.is_in_transaction() {
+        return
+    }
+    if ok && (try db.exec("COMMIT")).is_ok() {
+        return
+    }
+    if db.is_in_transaction() {
+        let _rb = try db.exec("ROLLBACK")
+    }
+}

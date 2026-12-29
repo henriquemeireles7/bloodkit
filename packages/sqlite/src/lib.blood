@@ -140,17 +140,24 @@ pub fn stmt_col_opt_i64(st: bsqlite.Statement, col: u32) -> Option<i64> fails { 
 }
 
 /// Safely finalizes a prepared `bsqlite.Statement` on its owning `Database`.
+/// If `finish` reports `WrongOwner` for an orphaned statement whose owning `Database`
+/// has already been closed, releases the orphan via `bsqlite.Statement.release_closed`.
 pub fn finish_statement_quiet(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
     let cur = move st
     loop {
         match move bsqlite.Statement.finish(move cur, mut db) {
             .Closed | .Failed(_) => break
-            .WrongOwner(orphan) => { cur = move orphan }
+            .WrongOwner(orphan) => {
+                match move bsqlite.Statement.release_closed(move orphan) {
+                    .None => break
+                    .Some(live) => { cur = move live }
+                }
+            }
         }
     }
 }
 
-priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { bsqlite.Error } {
+fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { bsqlite.Error } {
     try {
         std.crypto.SipKey.random()?
     } catch {
@@ -170,12 +177,13 @@ priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn apply_connection_pragmas(mut db: bsqlite.Database, enable_wal: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+fn apply_connection_pragmas(mut db: bsqlite.Database, enable_wal: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
-    let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL")?
-    match try db.exec("PRAGMA temp_store=MEMORY") {
+    match try db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY") {
         .Ok(_) => ()
-        .Err(.Unsupported) => { let _ = db.exec("PRAGMA temp_store=DEFAULT")? }
+        .Err(.Unsupported) => {
+            let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=DEFAULT")?
+        }
         .Err(e) => fail e
     }
     if enable_wal {
@@ -298,7 +306,7 @@ pub fn current_user_version(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs 
     if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
 }
 
-priv fn validate_migrations(migrations: [Migration]) -> i64 fails { bsqlite.Error } {
+fn validate_migrations(migrations: [Migration]) -> i64 fails { bsqlite.Error } {
     let prev = 0i64
     for m in migrations {
         if m.version <= 0i64 || m.version > MAX_USER_VERSION || m.version <= prev {
@@ -349,7 +357,7 @@ pub fn apply_migrations(
 // Multi-Row Batch Transaction Helper (Prepared Statement Reuse) + Telemetry
 // ---------------------------------------------------------------------------
 
-priv fn begin_immediate_retry_slow(
+fn begin_immediate_retry_slow(
     mut db: bsqlite.Database,
     mut stats: BusyStats,
     max_tries: i64,

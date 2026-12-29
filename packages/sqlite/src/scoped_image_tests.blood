@@ -1,0 +1,403 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// Schema Image (cl-1b8b), Scoped Transactions & WrongOwner Release (cl-8ce6)
+// ---------------------------------------------------------------------------
+
+priv fn sample_migrations() -> Vec<Migration> {
+    [
+        Migration {
+            version: 1i64,
+            sql: "CREATE TABLE orgs (id INTEGER PRIMARY KEY, slug TEXT NOT NULL UNIQUE)",
+        },
+        Migration {
+            version: 2i64,
+            sql: "CREATE TABLE items (id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES orgs(id), title TEXT NOT NULL, body TEXT NOT NULL)",
+        },
+        Migration {
+            version: 3i64,
+            sql: "CREATE INDEX idx_items_org ON items(org_id, title)",
+        },
+        Migration {
+            version: 4i64,
+            sql: "CREATE VIRTUAL TABLE items_fts USING fts5(title, body)",
+        },
+        Migration {
+            version: 5i64,
+            sql: "INSERT INTO orgs (id, slug) VALUES (1, 'seed-org'); INSERT INTO items (id, org_id, title, body) VALUES (1, 1, 'Hello', 'Bloodkit schema image seed'); INSERT INTO items_fts (rowid, title, body) VALUES (1, 'Hello', 'Bloodkit schema image seed')",
+        },
+    ]
+}
+
+test "cl-1b8b: schema_image and open_memory_image preserve schema, FTS5, seed rows, pragmas, and isolation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-schema-img-")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let migs = sample_migrations()
+        let img = schema_image_in(root, migs.view_of())?
+        assert img.len() >= 4096u64
+
+        // Scratch directory must have zero leftover .db/-wal/-shm/-journal files.
+        let left = std.sys.Fs.list(root)?
+        assert left.is_empty()
+
+        // Open two independent in-memory DBs from the exact same image.
+        let db1 = open_memory_image(img.view_of())?
+        defer bsqlite.Database.close(move db1)
+        let db2 = open_memory_image(img.view_of())?
+        defer bsqlite.Database.close(move db2)
+
+        assert current_user_version(mut db1)? == 5i64
+        assert current_user_version(mut db2)? == 5i64
+
+        // Pragmas match open_memory_db (foreign_keys=ON, busy_timeout=5000).
+        let fk1 = db1.query("PRAGMA foreign_keys")?
+        assert row_i64(fk1.rows[0u64], 0u64) == 1i64
+        let bt1 = db1.query("PRAGMA busy_timeout")?
+        assert row_i64(bt1.rows[0u64], 0u64) == DEFAULT_BUSY_TIMEOUT_MS
+
+        // Foreign key enforcement actually blocks invalid references.
+        assert (try db1.exec("INSERT INTO items (id, org_id, title, body) VALUES (2, 999, 'bad', 'fk')")) is .Err(_)
+
+        // Seed rows and FTS5 index work immediately.
+        let fts_hits = fts5_search_rowids(mut db1, "items_fts", "schema seed", 10i64)
+        assert fts_hits is .Ok(ids) && ids.len() == 1u64 && ids[0u64] == 1i64
+
+        // Live wall clock is configured (year >= 2020, not 1970 epoch).
+        let ts = db1.query("SELECT strftime('%Y', 'now')")?
+        assert row_i64(ts.rows[0u64], 0u64) >= 2020i64
+
+        // Fixed-clock opener sets deterministic wall clock.
+        let fixed_db = open_memory_image_fixed_clock(img.view_of(), 1_700_000_000_000_000_000i64)?
+        defer bsqlite.Database.close(move fixed_db)
+        let fixed_ts = fixed_db.query("SELECT strftime('%Y', 'now')")?
+        assert row_i64(fixed_ts.rows[0u64], 0u64) == 2023i64
+
+        // True isolation: writes to db1 must never mutate db2 or the image bytes.
+        let _ = db1.exec("INSERT INTO orgs (id, slug) VALUES (2, 'db1-only')")?
+        let _ = db1.exec("INSERT INTO items (id, org_id, title, body) VALUES (2, 2, 'Only1', 'Isolated')")?
+        let c1 = db1.query("SELECT COUNT(*) FROM items")?
+        let c2 = db2.query("SELECT COUNT(*) FROM items")?
+        assert row_i64(c1.rows[0u64], 0u64) == 2i64
+        assert row_i64(c2.rows[0u64], 0u64) == 1i64
+
+        // Default /tmp helper also works and leaves no errors.
+        let default_img = schema_image(migs.view_of())?
+        let db3 = open_memory_image(default_img.view_of())?
+        defer bsqlite.Database.close(move db3)
+        assert current_user_version(mut db3)? == 5i64
+    }
+}
+
+test "cl-1b8b: schema_image flushes WAL migrations to DELETE and cleans up scratch on error" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-schema-wal-")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        // Migration explicitly switches to WAL and writes data; image must still capture all pages.
+        let wal_migs: Vec<Migration> = [
+            Migration {
+                version: 1i64,
+                sql: "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL); INSERT INTO t (id, v) VALUES (1, 'from-wal')",
+            },
+        ]
+        let img = build_schema_image_in(root, { mut db =>
+            let _ = db.exec("PRAGMA journal_mode=WAL")?
+            let _ = apply_migrations(mut db, wal_migs.view_of())?
+            let _ = db.exec("INSERT INTO t (id, v) VALUES (2, 'second-wal-row')")?
+        })?
+        let left_ok = std.sys.Fs.list(root)?
+        assert left_ok.is_empty()
+
+        let db = open_memory_image(img.view_of())?
+        defer bsqlite.Database.close(move db)
+        let rs = db.query("SELECT COUNT(*) FROM t")?
+        assert row_i64(rs.rows[0u64], 0u64) == 2i64
+        assert current_user_version(mut db)? == 1i64
+
+        // Failed migration must still clean up all scratch files in root.
+        let bad_migs: Vec<Migration> = [
+            Migration { version: 1i64, sql: "CREATE TABLE ok_tbl (id INTEGER PRIMARY KEY)" },
+            Migration { version: 2i64, sql: "THIS IS INVALID SQL SYNTAX" },
+        ]
+        assert (try schema_image_in(root, bad_migs.view_of())) is .Err(_)
+        let left_err = std.sys.Fs.list(root)?
+        assert left_err.is_empty()
+
+        // Empty migrations list still yields a valid openable SQLite image.
+        let empty_migs: Vec<Migration> = []
+        let empty_img = schema_image_in(root, empty_migs.view_of())?
+        assert empty_img.len() >= 4096u64
+        let left_empty = std.sys.Fs.list(root)?
+        assert left_empty.is_empty()
+        let edb = open_memory_image(empty_img.view_of())?
+        defer bsqlite.Database.close(move edb)
+        assert current_user_version(mut edb)? == 0i64
+        let _ = edb.exec("CREATE TABLE post_empty (id INTEGER PRIMARY KEY)")?
+    }
+}
+
+priv fn expect_open_image_fails(image: [u8]) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match move try open_memory_image(image) {
+        .Ok(db) => {
+            bsqlite.Database.close(move db)
+            false
+        }
+        .Err(_) => true
+    }
+}
+
+test "cl-1b8b: open_memory_image and schema_image_in reject empty, corrupt, truncated, and bad-dir inputs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-schema-bad-")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let empty_bytes: [u8] = []
+        assert expect_open_image_fails(empty_bytes)
+
+        let garbage: [u8] = "not a sqlite database at all"
+        assert expect_open_image_fails(garbage)
+
+        // Truncated valid image (first 128 bytes only) fails cleanly.
+        let img = schema_image_in(root, sample_migrations().view_of())?
+        let trunc = img.view_range(0u64, 128u64)
+        assert expect_open_image_fails(trunc)
+
+        // Corrupted header magic fails cleanly.
+        let bad_hdr = std.bytes.Bytes.new()
+        bad_hdr.push_bytes(img.view_of())
+        bad_hdr.set(0u64, 'X')
+        bad_hdr.set(1u64, 'Y')
+        assert expect_open_image_fails(bad_hdr.view_of())
+
+        // Nonexistent or invalid scratch dir fails cleanly.
+        let migs = sample_migrations()
+        assert (try schema_image_in("", migs.view_of())) is .Err(_)
+        assert (try schema_image_in("/tmp/bad\0dir", migs.view_of())) is .Err(_)
+        assert (try schema_image_in("/nonexistent-bloodkit-schema-dir/deeper", migs.view_of())) is .Err(_)
+
+        // Non-monotonic or non-positive migration versions fail fast without leaving temp files.
+        let dup_migs: Vec<Migration> = [
+            Migration { version: 1i64, sql: "CREATE TABLE a (id INTEGER PRIMARY KEY)" },
+            Migration { version: 1i64, sql: "CREATE TABLE b (id INTEGER PRIMARY KEY)" },
+        ]
+        assert (try schema_image_in(root, dup_migs.view_of())) is .Err(_)
+        let zero_migs: Vec<Migration> = [
+            Migration { version: 0i64, sql: "CREATE TABLE a (id INTEGER PRIMARY KEY)" },
+        ]
+        assert (try schema_image_in(root, zero_migs.view_of())) is .Err(_)
+        let left_after_bad = std.sys.Fs.list(root)?
+        assert left_after_bad.is_empty()
+    }
+}
+
+priv fn scoped_nested_insert(
+    mut db: bsqlite.Database,
+    id: i64,
+    name: str,
+    succeed: bool,
+) -> Result<bool, str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let guard = tx_begin_scoped(mut db)?
+    let committed = false
+    defer { if !committed { tx_end_scoped_quiet(mut db, guard, false) } }
+
+    let _ = db.exec_params(
+        "INSERT INTO scoped_items (id, name) VALUES (?1, ?2)",
+        [sql_int(id), sql_text(name)],
+    )?
+    if !succeed {
+        tx_end_scoped(mut db, guard, false)?
+        committed = true
+        return .Err("forced rollback")
+    }
+    tx_end_scoped(mut db, guard, true)?
+    committed = true
+    .Ok(guard.owns())
+}
+
+test "cl-8ce6: tx_begin_scoped and tx_end_scoped handle outer commit, outer rollback, nesting, and defer" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE scoped_items (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")?
+
+        // 1. Standalone outer commit persists rows.
+        let g1 = tx_begin_scoped(mut db)?
+        assert g1.owned && g1.owns()
+        assert db.is_in_transaction()
+        let _ = db.exec("INSERT INTO scoped_items (id, name) VALUES (1, 'outer-ok')")?
+        tx_end_scoped(mut db, g1, true)?
+        assert !db.is_in_transaction()
+
+        // 2. Standalone outer rollback reverts rows.
+        let g2 = tx_begin_scoped(mut db)?
+        assert g2.owned
+        let _ = db.exec("INSERT INTO scoped_items (id, name) VALUES (2, 'outer-rb')")?
+        tx_end_scoped(mut db, g2, false)?
+        assert !db.is_in_transaction()
+        let c_after_rb = db.query("SELECT COUNT(*) FROM scoped_items")?
+        assert row_i64(c_after_rb.rows[0u64], 0u64) == 1i64
+
+        // 3. Nested scope inside active tx gets owned == false; inner commit does NOT commit early;
+        //    outer rollback reverts BOTH outer and inner writes!
+        let outer_rb = tx_begin_scoped(mut db)?
+        assert outer_rb.owned
+        let _ = db.exec("INSERT INTO scoped_items (id, name) VALUES (3, 'outer-3')")?
+        let inner_owned = scoped_nested_insert(mut db, 4i64, "inner-4", true)?
+        assert inner_owned is .Ok(false)
+        assert db.is_in_transaction()
+        tx_end_scoped(mut db, outer_rb, false)?
+        assert !db.is_in_transaction()
+        let c_nested_rb = db.query("SELECT COUNT(*) FROM scoped_items WHERE id IN (3, 4)")?
+        assert row_i64(c_nested_rb.rows[0u64], 0u64) == 0i64
+
+        // 4. Nested scope inside active tx + outer commit persists BOTH outer and inner writes!
+        let stats = BusyStats {}
+        let outer_ok = tx_begin_scoped_stats(mut db, mut stats, 5i64)?
+        assert outer_ok.owned
+        let _ = db.exec("INSERT INTO scoped_items (id, name) VALUES (5, 'outer-5')")?
+        let inner_ok = scoped_nested_insert(mut db, 6i64, "inner-6", true)?
+        assert inner_ok is .Ok(false)
+        assert db.is_in_transaction()
+        tx_end_scoped_stats(mut db, outer_ok, true, mut stats)?
+        assert !db.is_in_transaction()
+        assert stats.transactions == 1u64 && stats.rollbacks == 0u64
+        let c_nested_ok = db.query("SELECT COUNT(*) FROM scoped_items WHERE id IN (5, 6)")?
+        assert row_i64(c_nested_ok.rows[0u64], 0u64) == 2i64
+
+        // 5. Defer rollback path when an SQL error occurs inside an owned scoped tx.
+        let dup_res = try scoped_nested_insert(mut db, 7i64, "outer-5", true)
+        assert dup_res is .Err(_)
+        assert !db.is_in_transaction()
+        let c_dup = db.query("SELECT COUNT(*) FROM scoped_items WHERE id = 7")?
+        assert row_i64(c_dup.rows[0u64], 0u64) == 0i64
+
+        // 6. Rollback stats accounting and already-rolled-back guard safety.
+        let rb_stats = BusyStats {}
+        let g_rb = tx_begin_scoped_stats(mut db, mut rb_stats, 5i64)?
+        assert g_rb.owned
+        let _ = db.exec("INSERT INTO scoped_items (id, name) VALUES (8, 'stats-rb')")?
+        tx_end_scoped_stats(mut db, g_rb, false, mut rb_stats)?
+        assert rb_stats.transactions == 0u64 && rb_stats.rollbacks == 1u64
+        assert !db.is_in_transaction()
+
+        // If inner code already closed the transaction via raw ROLLBACK, tx_end_scoped is a safe no-op.
+        let g_raw = tx_begin_scoped(mut db)?
+        let _ = db.exec("ROLLBACK")?
+        tx_end_scoped(mut db, g_raw, false)?
+        assert !db.is_in_transaction()
+
+        // 7. Calling tx_end_scoped with owned=false outside a tx is a safe no-op.
+        tx_end_scoped(mut db, TxGuard { owned: false }, true)?
+        tx_end_scoped(mut db, TxGuard { owned: false }, false)?
+        tx_end_scoped_quiet(mut db, TxGuard { owned: true }, false)
+        assert !db.is_in_transaction()
+    }
+}
+
+test "cl-8ce6: finish_statement_quiet finishes normally and releases WrongOwner closed-DB orphans" {
+    provide { std.sys.Host } {
+        let db_b = open_memory_db()?
+        defer bsqlite.Database.close(move db_b)
+
+        let st_orphan = {
+            let db_a = open_memory_db()?
+            defer bsqlite.Database.close(move db_a)
+            let _ = db_a.exec("CREATE TABLE t (id INTEGER PRIMARY KEY)")?
+
+            // Normal statement finish on its owning DB.
+            let st_ok = db_a.prepare("SELECT id FROM t")?
+            finish_statement_quiet(move st_ok, mut db_a)
+
+            // Prepare statement on db_a; db_a closes when this block exits,
+            // making st_orphan a WrongOwner orphan from a closed Database.
+            db_a.prepare("SELECT id FROM t")?
+        }
+
+        // Finalizing st_orphan against db_b hits .WrongOwner and releases via release_closed.
+        finish_statement_quiet(move st_orphan, mut db_b)
+
+        // db_b remains completely healthy after releasing the orphan.
+        let rs = db_b.query("SELECT 42")?
+        assert row_i64(rs.rows[0u64], 0u64) == 42i64
+    }
+}
+
+priv fn bench_30_migrations() -> Vec<Migration> {
+    let out: Vec<Migration> = []
+    let i = 1i64
+    while i <= 20i64 {
+        out.push(Migration {
+            version: i,
+            sql: "CREATE TABLE tbl_${i} (id INTEGER PRIMARY KEY, tenant TEXT NOT NULL, code TEXT NOT NULL, payload TEXT NOT NULL, created_ms INTEGER NOT NULL DEFAULT 0); CREATE INDEX idx_tbl_${i}_tenant ON tbl_${i}(tenant, code)",
+        })
+        i += 1i64
+    }
+    while i <= 28i64 {
+        let target = i - 20i64
+        out.push(Migration {
+            version: i,
+            sql: "CREATE INDEX idx_tbl_${target}_created ON tbl_${target}(created_ms, id); INSERT INTO tbl_${target} (id, tenant, code, payload, created_ms) VALUES (1, 'seed', 'c-${target}', 'payload-${target}', 1000)",
+        })
+        i += 1i64
+    }
+    out.push(Migration {
+        version: 29i64,
+        sql: "CREATE VIRTUAL TABLE bench_fts USING fts5(code, payload); INSERT INTO bench_fts (rowid, code, payload) VALUES (1, 'c-1', 'seed search text')",
+    })
+    out.push(Migration {
+        version: 30i64,
+        sql: "CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, tbl TEXT NOT NULL, ref_id INTEGER NOT NULL); CREATE TRIGGER trg_tbl_1_ins AFTER INSERT ON tbl_1 BEGIN INSERT INTO audit_log (tbl, ref_id) VALUES ('tbl_1', NEW.id); END",
+    })
+    out
+}
+
+test "cl-1b8b: open_memory_image outperforms fresh 30-migration open and preserves triggers/FTS5" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-schema-perf-")?
+        let root = dir.path()
+        defer std.test.TempDir.close_quiet(move dir)
+
+        let migs = bench_30_migrations()
+        let img = schema_image_in(root, migs.view_of())?
+        assert img.len() >= 4096u64
+        assert (std.sys.Fs.list(root)?).is_empty()
+
+        // Verify trigger, FTS5, and seed rows are all intact in the prebuilt 30-migration image.
+        {
+            let check_db = open_memory_image(img.view_of())?
+            defer bsqlite.Database.close(move check_db)
+            assert current_user_version(mut check_db)? == 30i64
+            let _ = check_db.exec("INSERT INTO tbl_1 (id, tenant, code, payload, created_ms) VALUES (2, 't', 'c2', 'p2', 2000)")?
+            let log_rs = check_db.query("SELECT COUNT(*) FROM audit_log WHERE tbl = 'tbl_1' AND ref_id = 2")?
+            assert row_i64(log_rs.rows[0u64], 0u64) == 1i64
+            let hits = fts5_search_rowids(mut check_db, "bench_fts", "seed search", 10i64)
+            assert hits is .Ok(ids) && ids.len() == 1u64
+        }
+
+        // Compare 5x fresh 30-migration opens against 5x open_memory_image opens.
+        let t_fresh0 = std.sys.Clock.now()
+        let f_i = 0i64
+        while f_i < 5i64 {
+            let db = open_memory_db()?
+            defer bsqlite.Database.close(move db)
+            let _ = apply_migrations(mut db, migs.view_of())?
+            f_i += 1i64
+        }
+        let fresh_ns = std.sys.Clock.now() - t_fresh0
+
+        let t_img0 = std.sys.Clock.now()
+        let m_i = 0i64
+        while m_i < 5i64 {
+            let db = open_memory_image(img.view_of())?
+            defer bsqlite.Database.close(move db)
+            m_i += 1i64
+        }
+        let img_ns = std.sys.Clock.now() - t_img0
+        assert img_ns < fresh_ns
+    }
+}

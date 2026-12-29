@@ -1,0 +1,209 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// Prebuilt SQLite Schema Image Builder & Fast In-Memory Image Opener
+// ---------------------------------------------------------------------------
+
+const DEFAULT_SCHEMA_SCRATCH_DIR: str = "/tmp"
+const SQLITE_HEADER_MIN_LEN: u64 = 100u64
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ok: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn cleanup_sqlite_scratch(path: str) needs { std.sys.Fs } {
+    remove_file_quiet(path)
+    remove_file_quiet("${path}-journal")
+    remove_file_quiet("${path}-wal")
+    remove_file_quiet("${path}-shm")
+}
+
+priv fn scratch_db_path(scratch_dir: str) -> str needs { std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if scratch_dir.trim().is_empty() {
+        fail bsqlite.Error.Usage
+    }
+    let dir_bytes: [u8] = scratch_dir
+    if std.bytes.rfind_byte(dir_bytes, 0u8).is_some() {
+        fail bsqlite.Error.Usage
+    }
+    let salt = try {
+        std.sys.Random.bytes(16u64)?
+    } catch {
+        std.os.Errno { .. } => fail bsqlite.Error.Io
+    }
+    let now = std.sys.Clock.now()
+    std.path.join(scratch_dir, "bk-schema-${now}-${std.enc.hex_str(salt.view_of())}.db")
+}
+
+priv fn flush_scratch_to_single_file(mut db: bsqlite.Database, ensure_nonempty: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    // If any migration or initializer switched to WAL mode, checkpoint and revert
+    // to DELETE journal mode so every page lives in the main `.db` file before readback.
+    let jm = db.query("PRAGMA journal_mode")?
+    if !jm.rows.is_empty() {
+        let mode = row_str(jm.rows[0u64], 0u64)
+        if mode == "wal" || mode == "WAL" {
+            let _ = try db.exec("PRAGMA wal_checkpoint(TRUNCATE)")
+            let _ = db.exec("PRAGMA journal_mode=DELETE")?
+        }
+    }
+    if ensure_nonempty {
+        let pc = db.query("PRAGMA page_count")?
+        let pages = if pc.rows.is_empty() { 0i64 } else { row_i64(pc.rows[0u64], 0u64) }
+        if pages <= 0i64 {
+            let _ = db.exec("CREATE TABLE __bk_img_init(x INTEGER); DROP TABLE __bk_img_init")?
+        }
+    }
+}
+
+priv fn read_scratch_image(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cap_hint: u64 = try {
+        let st = std.sys.Fs.stat(path)?
+        st.len
+    } catch {
+        std.sys.IoError { .. } => 0u64
+    }
+    let img = if cap_hint > 0u64 {
+        std.bytes.Bytes.with_capacity(cap_hint)
+    } else {
+        std.bytes.Bytes.new()
+    }
+    try {
+        std.sys.Fs.read_into(path, mut img)?
+    } catch {
+        std.sys.IoError { .. } => fail bsqlite.Error.Io
+    }
+    if img.len() < SQLITE_HEADER_MIN_LEN {
+        fail bsqlite.Error.Corrupt
+    }
+    img
+}
+
+priv fn open_scratch_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let key = random_sip_key()?
+    let db = bsqlite.Database.open_rw_with_key(path, key)?
+    let res = try {
+        db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
+        let _ = db.exec("PRAGMA locking_mode=EXCLUSIVE; PRAGMA foreign_keys=ON; PRAGMA synchronous=OFF")?
+        sync_wall_clock(mut db)
+    }
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db
+}
+
+/// Builds a self-contained SQLite database image in `scratch_dir` by opening a temporary
+/// file-backed database, running `init`, flushing all pages into the single `.db` file,
+/// closing it, reading the raw bytes, and deleting all temporary files (including any
+/// `-journal`, `-wal`, and `-shm` sidecars) even on error.
+pub fn build_schema_image_in(
+    scratch_dir: str,
+    init: |mut bsqlite.Database| -> () from { init } fails E,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, E } {
+    let path = scratch_db_path(scratch_dir)?
+    defer cleanup_sqlite_scratch(path)
+
+    {
+        let db = open_scratch_db(path)?
+        defer bsqlite.Database.close(move db)
+        init(mut db)?
+        flush_scratch_to_single_file(mut db, true)?
+    }
+    read_scratch_image(path)?
+}
+
+/// Builds a self-contained SQLite database image using `/tmp` as the scratch directory.
+pub fn build_schema_image(
+    init: |mut bsqlite.Database| -> () from { init } fails E,
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, E } {
+    build_schema_image_in(DEFAULT_SCHEMA_SCRATCH_DIR, init)?
+}
+
+priv fn apply_migrations_to_empty_scratch(
+    mut db: bsqlite.Database,
+    migrations: [Migration],
+    latest: i64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if migrations.is_empty() { return 0u64 }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let applied = 0u64
+    let run_res = try {
+        for m in migrations {
+            if !m.sql.trim().is_empty() {
+                let _ = db.exec(m.sql)?
+            }
+            applied += 1u64
+        }
+        let _ = db.exec("PRAGMA user_version = ${latest}")?
+        let _ = db.exec("COMMIT")?
+    }
+    if run_res is .Err(e) {
+        let _rb = try db.exec("ROLLBACK")
+        fail e
+    }
+    applied
+}
+
+/// Applies `migrations` once into a temporary SQLite file in `scratch_dir` and returns
+/// the serialized database bytes suitable for fast repeated `open_memory_image` calls.
+/// All temporary files (`.db`, `-journal`, `-wal`, `-shm`) are always deleted before return.
+pub fn schema_image_in(
+    scratch_dir: str,
+    migrations: [Migration],
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let latest = if migrations.is_empty() { 0i64 } else { validate_migrations(migrations)? }
+    let path = scratch_db_path(scratch_dir)?
+    defer cleanup_sqlite_scratch(path)
+
+    {
+        let db = open_scratch_db(path)?
+        defer bsqlite.Database.close(move db)
+        let applied = apply_migrations_to_empty_scratch(mut db, migrations, latest)?
+        flush_scratch_to_single_file(mut db, applied == 0u64)?
+    }
+    read_scratch_image(path)?
+}
+
+/// Applies `migrations` once into a temporary SQLite file under `/tmp` and returns
+/// the serialized database bytes suitable for fast repeated `open_memory_image` calls.
+pub fn schema_image(
+    migrations: [Migration],
+) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    schema_image_in(DEFAULT_SCHEMA_SCRATCH_DIR, migrations)?
+}
+
+/// Opens a private read-write in-memory SQLite database initialized from `image`,
+/// configured with a fresh random `SipKey`, the same connection PRAGMAs as `open_memory_db`,
+/// and an explicit fixed UTC wall clock in nanoseconds.
+pub fn open_memory_image_fixed_clock(
+    image: [u8],
+    wall_ns: i64,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
+    if image.len < SQLITE_HEADER_MIN_LEN {
+        fail bsqlite.Error.InvalidHeader
+    }
+    let key = random_sip_key()?
+    let db = bsqlite.Database.open_memory_with_key(image, .Exclusive, key)?
+    let res = try apply_connection_pragmas(mut db, false)
+    if res is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e
+    }
+    db.set_clock_wall_ns(wall_ns)
+    db
+}
+
+/// Opens a private read-write in-memory SQLite database initialized from `image`,
+/// configured with a fresh random `SipKey`, the same connection PRAGMAs as `open_memory_db`,
+/// and the live UTC wall clock.
+pub fn open_memory_image(
+    image: [u8],
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    open_memory_image_fixed_clock(image, std.sys.Clock.wall().ns)?
+}
