@@ -308,7 +308,24 @@ pub fn check_request_security(req: HttpRequest, cfg: ServerConfig) -> Option<Htt
 // Strict Zero-Alloc Byte-Level IPv4 Parsing & SSRF-Safe Client URL Validator
 // ---------------------------------------------------------------------------
 
+priv fn parse_ipv4_octet(bs: [u8], pos: u64, e: u64) -> Option<(u32, u64)> {
+    let i = pos
+    let oct: u32 = 0u32
+    while i < e && bs[i] != '.' {
+        if i - pos >= 3u64 { return .None }
+        let c = bs[i]
+        if c < '0' || c > '9' { return .None }
+        oct = oct * 10u32 + (c - '0').to_u32()
+        i += 1u64
+    }
+    let dlen = i - pos
+    if dlen == 0u64 || oct > 255u32 { return .None }
+    if dlen > 1u64 && bs[pos] == '0' { return .None }
+    .Some((oct, i))
+}
+
 priv fn parse_strict_ipv4_bytes(bs: [u8], s: u64, e: u64) -> Option<std.sys.Ipv4Addr> {
+    if s >= e { return .None }
     let len = e - s
     if len < 7u64 || len > 15u64 { return .None }
     let acc: u32 = 0u32
@@ -316,19 +333,10 @@ priv fn parse_strict_ipv4_bytes(bs: [u8], s: u64, e: u64) -> Option<std.sys.Ipv4
     let pos = s
     while pos < e {
         if parts >= 4u32 { return .None }
-        let start = pos
-        let oct: u32 = 0u32
-        while pos < e && bs[pos] != '.' {
-            let c = bs[pos]
-            if c < '0' || c > '9' { return .None }
-            oct = oct * 10u32 + (c - '0').to_u32()
-            pos += 1u64
-        }
-        let dlen = pos - start
-        if dlen == 0u64 || dlen > 3u64 || oct > 255u32 { return .None }
-        if dlen > 1u64 && bs[start] == '0' { return .None }
+        let .Some((oct, next_pos)) = parse_ipv4_octet(bs, pos, e) else { return .None }
         acc = (acc << 8u32) | oct
         parts += 1u32
+        pos = next_pos
         if pos < e {
             pos += 1u64
             if pos == e { return .None }

@@ -521,3 +521,91 @@ test "red-team http Poll server: idle_conn_cap eviction and clean peer EOF witho
         assert wire.starts_with("HTTP/1.1 200 OK\r\n") && wire.contains("Connection: close\r\n")
     }
 }
+
+test "cl-bafe: parse_ipv4_strict rejects 10..=15-digit dotless and long-label inputs without u32 overflow" {
+    // 10..=15-digit dotless inputs previously trapped with u32 integer_overflow
+    let dotless: Vec<str> = [
+        "017700000001",
+        "9999999999",
+        "4294967296",
+        "123456789012",
+        "123456789012345",
+        "999999999999999",
+        "2130706433",
+        "000000000000001",
+    ]
+    for s in dotless {
+        assert parse_ipv4_strict(s) is .None
+        assert validate_client_url("http://${s}/", false) is .Err(_)
+        assert validate_client_url("http://${s}/", true) is .Err(_)
+        assert parse_client_url_parts("http://${s}/", true) is .Err(_)
+        assert validate_resolved_ip_str(s, true) is .Err(_)
+    }
+
+    // Long dotted labels and malformed octet boundaries
+    let bad_dotted: Vec<str> = [
+        "1.2.3.123456789",
+        "1.2.3.1234567890",
+        "1234567890.1.2",
+        "1.2.3.9999",
+        "256.0.0.1",
+        "1.256.0.1",
+        "1.2.256.1",
+        "1.2.3.256",
+        "01.2.3.4",
+        "1.02.3.4",
+        "1.2.3.04",
+        "1.2.3.4.",
+        ".1.2.3.4",
+        "1.2.3.4.5",
+        "0.0.0",
+        "999.999.999.999",
+    ]
+    for s in bad_dotted {
+        assert parse_ipv4_strict(s) is .None
+        assert validate_resolved_ip_str(s, true) is .Err(_)
+    }
+
+    // Valid boundary octets
+    assert parse_ipv4_strict("0.0.0.0") is .Some(z) && z.addr == 0u32
+    assert parse_ipv4_strict("255.255.255.255") is .Some(m) && m.addr == 0xffff_ffffu32
+    assert parse_ipv4_strict("127.0.0.1") is .Some(lo) && lo.addr == 0x7f00_0001u32
+    assert parse_ipv4_strict("93.184.216.34") is .Some(pub_ip) && pub_ip.addr == 0x5db8_d822u32
+    // SSRF policy still blocks 0.0.0.0 and 255.255.255.255
+    assert validate_client_url("http://0.0.0.0/", true) is .Err(_)
+    assert validate_client_url("http://255.255.255.255/", true) is .Err(_)
+    assert validate_client_url("http://93.184.216.34/", false) is .Ok(_)
+}
+
+test "cl-38e8: url_encode RFC 3986 percent-encoding and url_decode round-trip" {
+    // Empty and pure unreserved characters (ALPHA / DIGIT / "-" / "." / "_" / "~") pass unchanged
+    assert url_encode("") == ""
+    let unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+    assert url_encode(unreserved) == unreserved
+
+    // Space -> %20, '+' -> %2B, '%' -> %25, uppercase hex
+    assert url_encode("hello world") == "hello%20world"
+    assert url_encode("a+b=c&d%20e") == "a%2Bb%3Dc%26d%2520e"
+    assert url_encode(":/?#[]@!$&'()*+,;=") == "%3A%2F%3F%23%5B%5D%40%21%24%26%27%28%29%2A%2B%2C%3B%3D"
+    assert url_encode("\t\r\n\x01\x7f") == "%09%0D%0A%01%7F"
+
+    // Multi-byte UTF-8 encoded byte-by-byte in uppercase hex
+    assert url_encode("caf\u{00e9}") == "caf%C3%A9"
+    assert url_encode("\u{4e2d}\u{6587}") == "%E4%B8%AD%E6%96%87"
+    assert url_encode("\u{1f680}") == "%F0%9F%9A%80"
+
+    // Exact round-trip through url_decode for arbitrary ASCII, reserved, '+'/'%', and UTF-8
+    let samples: Vec<str> = [
+        "",
+        "plain_token-1.2~ok",
+        "hello world + 100% pure",
+        "a+b+c   %2B %20 %25",
+        "https://example.com/path?q=hello world&x=1+2#frag",
+        "caf\u{00e9} \u{4e2d}\u{6587} \u{1f680} ~!@#$%^&*()_+",
+        "line1\r\nline2\t\"quoted\" 'single' \\slash\\",
+    ]
+    for s in samples {
+        let enc = url_encode(s)
+        assert url_decode(enc) == s
+    }
+}

@@ -1,0 +1,265 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Incremental Non-Blocking Response Reader Tests (`cl-1944`)
+// ---------------------------------------------------------------------------
+
+priv fn drip_bytes_one_by_one(wire: [u8], eof_at_end: bool, max_bytes: u64) -> ResponseReadStep {
+    let rb = ResponseReadBuf.new()
+    let i: u64 = 0u64
+    while i < wire.len {
+        let step = step_response_read_bytes(mut rb, wire[i..(i + 1u64)], false, max_bytes)
+        match step {
+            .Pending => { i += 1u64 }
+            .Done(res) => return .Done(res)
+            .Failed(err) => return .Failed(err)
+        }
+    }
+    if eof_at_end {
+        return step_response_read_bytes(mut rb, [], true, max_bytes)
+    }
+    .Pending
+}
+
+test "cl-1944: Content-Length framing completes incrementally across 1-byte drips without EOF" {
+    let wire: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 11\r\n\r\nhello world"
+    // Drip 1 byte at a time WITHOUT EOF — must finish immediately on the 11th body byte!
+    let step = drip_bytes_one_by_one(wire, false, 4096u64)
+    assert step is .Done(res)
+        && res.status == 200u16
+        && res.status_text == "OK"
+        && res.body == "hello world"
+        && response_header(res, "content-type") == "text/plain"
+
+    // Exact max_bytes boundary succeeds
+    let exact_step = drip_bytes_one_by_one(wire, false, wire.len)
+    assert exact_step is .Done(res2) && res2.body == "hello world"
+
+    // Truncated Content-Length on EOF fails loudly
+    let trunc: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\nonly-10-by"
+    let rb_trunc = ResponseReadBuf.new()
+    assert step_response_read_bytes(mut rb_trunc, trunc, false, 4096u64) is .Pending
+    assert step_response_read_bytes(mut rb_trunc, [], true, 4096u64) is .Failed(e_t)
+        && e_t.contains("truncated")
+
+    // Content-Length declaring more than max_bytes fails immediately when headers arrive
+    let big_hdr: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n"
+    let rb_big = ResponseReadBuf.new()
+    assert step_response_read_bytes(mut rb_big, big_hdr, false, 1024u64) is .Failed(e_b)
+        && e_b.contains("max_bytes")
+}
+
+test "cl-1944: Transfer-Encoding chunked incremental framing, extensions, trailers, and error rejection" {
+    let wire: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nHello\r\n7\r\n, world\r\n0\r\nX-Trailer: ok\r\n\r\n"
+    // Drip 1 byte at a time WITHOUT EOF — completes right after trailing \r\n!
+    let step = drip_bytes_one_by_one(wire, false, 4096u64)
+    assert step is .Done(res) && res.status == 200u16 && res.body == "Hello, world"
+
+    // Must NOT finish early before trailing \r\n after 0\r\n
+    let no_final_crlf: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nping\r\n0\r\n"
+    let rb_wait = ResponseReadBuf.new()
+    assert step_response_read_bytes(mut rb_wait, no_final_crlf, false, 4096u64) is .Pending
+    // Sending final \r\n completes it
+    let fin: [u8] = "\r\n"
+    assert step_response_read_bytes(mut rb_wait, fin, false, 4096u64) is .Done(r_fin) && r_fin.body == "ping"
+
+    // EOF before final \r\n fails as truncated chunked body
+    let rb_trunc = ResponseReadBuf.new()
+    assert step_response_read_bytes(mut rb_trunc, no_final_crlf, true, 4096u64) is .Failed(_)
+
+    // Malformed chunked payloads rejected
+    let bad_cases: Vec<str> = [
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nhello\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\rbad\r\nhello\r\n0\r\n\r\n",
+    ]
+    for bad in bad_cases {
+        let bs: [u8] = bad
+        let rb = ResponseReadBuf.new()
+        assert step_response_read_bytes(mut rb, bs, true, 4096u64) is .Failed(_)
+    }
+
+    // Chunked body exceeding max_bytes rejected
+    let rb_cap = ResponseReadBuf.new()
+    let big_ch: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n"
+    assert step_response_read_bytes(mut rb_cap, big_ch, false, 256u64) is .Failed(_)
+}
+
+test "cl-1944: smuggling rejections, close-delimited EOF, no-body statuses, gzip, and header cap" {
+    // Smuggling / invalid framing headers rejected fail-closed
+    let smuggled: Vec<str> = [
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\nhello",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "HTTP/1.1 200 OK\nContent-Length: 2\r\n\r\nhi",
+    ]
+    for raw in smuggled {
+        let bs: [u8] = raw
+        let rb = ResponseReadBuf.new()
+        assert step_response_read_bytes(mut rb, bs, true, 4096u64) is .Failed(_)
+    }
+
+    // Close-delimited body stays Pending until EOF, then finishes with full body
+    let cd_p1: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npart1-"
+    let cd_p2: [u8] = "part2"
+    let rb_cd = ResponseReadBuf.new()
+    assert step_response_read_bytes(mut rb_cd, cd_p1, false, 4096u64) is .Pending
+    assert step_response_read_bytes(mut rb_cd, cd_p2, false, 4096u64) is .Pending
+    assert step_response_read_bytes(mut rb_cd, [], true, 4096u64) is .Done(r_cd)
+        && r_cd.body == "part1-part2"
+
+    // Empty EOF and truncated headers on EOF fail cleanly
+    let rb_empty = ResponseReadBuf.new()
+    assert step_response_read_bytes(mut rb_empty, [], true, 4096u64) is .Failed(_)
+    let rb_hdr_trunc = ResponseReadBuf.new()
+    let partial_hdr: [u8] = "HTTP/1.1 200 OK\r\nX-A: 1"
+    assert step_response_read_bytes(mut rb_hdr_trunc, partial_hdr, true, 4096u64) is .Failed(_)
+
+    // Header cap enforced even before \r\n\r\n arrives
+    let rb_hcap = ResponseReadBuf.new()
+    let long_hdr: [u8] = "HTTP/1.1 200 OK\r\nX-Long: 0123456789012345678901234567890123456789"
+    assert step_response_read_bytes(mut rb_hcap, long_hdr, false, 32u64) is .Failed(_)
+
+    // 204 No Content and HEAD complete immediately without waiting for body or EOF
+    let r204: [u8] = "HTTP/1.1 204 No Content\r\nContent-Length: 99\r\n\r\n"
+    let rb_204 = ResponseReadBuf.new()
+    assert step_response_read_bytes(mut rb_204, r204, false, 4096u64) is .Done(d204)
+        && d204.status == 204u16 && d204.body_bytes.is_empty()
+
+    let rhead: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n"
+    let rb_head = ResponseReadBuf.new()
+    rb_head.head_only = true
+    assert step_response_read_bytes(mut rb_head, rhead, false, 4096u64) is .Done(dhead)
+        && dhead.status == 200u16 && dhead.body_bytes.is_empty()
+
+    // Gzip Content-Encoding + raw_bytes_only decoded cleanly
+    let payload: [u8] = "compressed-poll-payload"
+    let gz = std.compress.gzip.compress(payload)
+    let gz_wire = build_raw_http_wire(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${gz.len()}",
+        gz.view_of(),
+    )
+    let rb_gz = ResponseReadBuf.new()
+    assert step_response_read_bytes(mut rb_gz, gz_wire.view_of(), false, 4096u64) is .Done(dgz)
+        && dgz.body == "compressed-poll-payload"
+}
+
+priv fn drive_nonblocking_step(
+    fd: std.os.Fd,
+    mut rb: ResponseReadBuf,
+    max_bytes: u64,
+    deadline_ms: i64,
+) -> (ResponseReadStep, u64) needs { std.sys.Net, std.sys.Clock } {
+    let pending_ticks: u64 = 0u64
+    loop {
+        match step_response_read(fd, mut rb, max_bytes) {
+            .Pending => {
+                pending_ticks += 1u64
+                if now_ms() >= deadline_ms {
+                    return (.Failed("test timed out waiting for response"), pending_ticks)
+                }
+                std.time.sleep(std.time.nanos(500_000u64))
+            }
+            .Done(res) => return (.Done(res), pending_ticks)
+            .Failed(err) => return (.Failed(err), pending_ticks)
+        }
+    }
+}
+
+priv fn serve_trickle_case(conn: std.os.Fd, mode: u64) needs { std.sys.Net, std.sys.Clock } {
+    if mode == 0u64 {
+        // Content-Length split across two writes; keep socket open briefly to prove we don't wait for EOF
+        let p1: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello"
+        let p2: [u8] = "world"
+        let _ = try std.sys.Net.send(conn, p1)
+        std.time.sleep(std.time.nanos(8_000_000u64))
+        let _ = try std.sys.Net.send(conn, p2)
+        std.time.sleep(std.time.nanos(30_000_000u64))
+        return
+    }
+    if mode == 1u64 {
+        // Chunked split across three writes; keep socket open briefly to prove immediate completion on 0\r\n\r\n
+        let p1: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nalpha"
+        let p2: [u8] = "\r\n4\r\nbeta\r\n"
+        let p3: [u8] = "0\r\n\r\n"
+        let _ = try std.sys.Net.send(conn, p1)
+        std.time.sleep(std.time.nanos(8_000_000u64))
+        let _ = try std.sys.Net.send(conn, p2)
+        std.time.sleep(std.time.nanos(8_000_000u64))
+        let _ = try std.sys.Net.send(conn, p3)
+        std.time.sleep(std.time.nanos(30_000_000u64))
+        return
+    }
+    if mode == 2u64 {
+        // Close-delimited exact-cap body terminated by EOF
+        let p1: [u8] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nclose-"
+        let p2: [u8] = "delim"
+        let _ = try std.sys.Net.send(conn, p1)
+        std.time.sleep(std.time.nanos(8_000_000u64))
+        let _ = try std.sys.Net.send(conn, p2)
+        let _ = try std.sys.Net.shutdown_write(conn)
+        return
+    }
+    // Mode 3: Close-delimited body exceeding cap
+    let big: [u8] = "HTTP/1.1 200 OK\r\n\r\n0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+    let _ = try std.sys.Net.send(conn, big)
+    let _ = try std.sys.Net.shutdown_write(conn)
+}
+
+priv fn connect_nb_and_step(
+    addr: std.sys.SocketAddr,
+    max_bytes: u64,
+    timeout_ms: i64,
+) -> (ResponseReadStep, u64) needs { std.sys.Net, std.sys.Clock } {
+    let conn = match move try std.sys.Net.connect(addr, .None) {
+        .Ok(c) => move c
+        .Err(_) => return (.Failed("connect failed"), 0u64)
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let _ = try std.sys.Net.set_nonblocking(conn, true)
+    let rb = ResponseReadBuf.new()
+    drive_nonblocking_step(conn, mut rb, max_bytes, now_ms() + timeout_ms)
+}
+
+test "cl-1944: live non-blocking loopback sockets handle WouldBlock -> Pending across CL, chunked, close-delimited, and cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let addr = std.sys.SocketAddr.localhost(port)
+
+        scope {
+            let srv = fork {
+                let mode: u64 = 0u64
+                while mode < 4u64 {
+                    let conn = match move try std.sys.Net.accept(listener) {
+                        .Ok(c) => move c
+                        .Err(_) => break
+                    }
+                    serve_trickle_case(conn, mode)
+                    std.sys.Net.close_quiet(move conn)
+                    mode += 1u64
+                }
+            }
+
+            // 1. Content-Length over non-blocking socket hits Pending on WouldBlock, then completes before server closes
+            let (s0, p0) = connect_nb_and_step(addr, 0u64, 3_000i64)
+            // 2. Chunked over non-blocking socket hits Pending across packets, completes on 0\r\n\r\n
+            let (s1, p1) = connect_nb_and_step(addr, 0u64, 3_000i64)
+            // 3. Close-delimited exact-cap (49 bytes: 38 header + 11 body) succeeds cleanly on EOF!
+            let (s2, p2) = connect_nb_and_step(addr, 49u64, 3_000i64)
+            // 4. Close-delimited exceeding max_bytes fails loudly!
+            let (s3, _) = connect_nb_and_step(addr, 32u64, 3_000i64)
+
+            let _ = std.tasks.Task.join(move srv)
+
+            assert s0 is .Done(r0) && r0.status == 200u16 && r0.body == "helloworld" && p0 > 0u64
+            assert s1 is .Done(r1) && r1.status == 200u16 && r1.body == "alphabeta" && p1 > 0u64
+            assert s2 is .Done(r2) && r2.status == 200u16 && r2.body == "close-delim" && p2 > 0u64
+            assert s3 is .Failed(e3) && e3.contains("max_bytes")
+        }
+    }
+}

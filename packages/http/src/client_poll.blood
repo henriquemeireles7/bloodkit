@@ -1,0 +1,518 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Non-Blocking Incremental HTTP/1.1 Response Reader (Step API for Poll Loops)
+// ---------------------------------------------------------------------------
+
+priv const RESPONSE_READ_CHUNK_BYTES: u64 = 32_768u64
+priv const RESPONSE_MAX_READ_CHUNKS_PER_TICK: u64 = 16u64
+priv const MAX_CHUNK_SIZE_LINE_BYTES: u64 = 4_096u64
+priv const MAX_CHUNK_TRAILER_LINE_BYTES: u64 = 8_192u64
+
+@derive(Copy, Eq, Show)
+priv enum BodyFraming {
+    Unknown,
+    NoBody,
+    ContentLength,
+    Chunked,
+    CloseDelimited,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChunkPhase {
+    SizeLine,
+    Data,
+    DataCrlf,
+    Trailers,
+    Complete,
+}
+
+pub struct ResponseReadBuf {
+    pub buf: std.bytes.Bytes
+    pub scanned_to: u64 = 0u64
+    pub have_headers: bool = false
+    pub header_end: u64 = 0u64
+    pub frame_end: Option<u64> = .None
+    pub raw_bytes_only: bool = false
+    pub head_only: bool = false
+    priv framing: BodyFraming = .Unknown
+    priv parsed_head: Option<ParsedResponseHeaders> = .None
+    priv wire_bytes_read: u64 = 0u64
+    priv wire_consumed: u64 = 0u64
+    priv chunk_phase: ChunkPhase = .SizeLine
+    priv chunk_pos: u64 = 0u64
+    priv chunk_rem: u64 = 0u64
+    priv chunk_decoded_len: u64 = 0u64
+    priv chunk_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv finished: bool = false
+}
+
+@derive(Eq, Show)
+pub enum ResponseReadStep {
+    Pending,
+    Done(ClientResponse),
+    Failed(str),
+}
+
+pub fn ResponseReadBuf.new() -> ResponseReadBuf {
+    ResponseReadBuf { buf: std.bytes.Bytes.with_capacity(4096u64) }
+}
+
+@inline
+priv fn effective_response_cap(max_bytes: u64) -> u64 {
+    if max_bytes == 0u64 { DEFAULT_MAX_BODY_BYTES } else { max_bytes }
+}
+
+priv struct StrictResponseHead {
+    head: ParsedResponseHeaders
+    saw_te: bool
+    saw_cl: bool
+    cl_val: u64
+}
+
+priv struct HeaderAccum {
+    headers: Vec<HttpHeader>
+    saw_te: bool = false
+    saw_cl: bool = false
+    cl_val: u64 = 0u64
+    content_encoding: str = ""
+}
+
+priv fn strict_crlf_line_end(bs: [u8], pos: u64, sep: u64, lf: u64, err_msg: str) -> Result<u64, str> {
+    if lf >= sep { return .Ok(sep) }
+    if lf == pos || bs[lf - 1u64] != '\r' { return .Err(err_msg.clone()) }
+    .Ok(lf - 1u64)
+}
+
+priv fn intern_resp_header_val(bs: [u8], vs: u64, ve: u64) -> str {
+    let len = ve - vs
+    if len == 5u64 && slice_eq_lit(bs, vs, ve, "close") { return "close" }
+    if len == 7u64 && slice_eq_lit(bs, vs, ve, "chunked") { return "chunked" }
+    if len == 8u64 && slice_eq_lit(bs, vs, ve, "no-cache") { return "no-cache" }
+    if len == 10u64 {
+        if slice_eq_lit(bs, vs, ve, "text/plain") { return "text/plain" }
+        if slice_eq_lit(bs, vs, ve, "keep-alive") { return "keep-alive" }
+    }
+    if len == 16u64 && slice_eq_lit(bs, vs, ve, "application/json") { return "application/json" }
+    std.text.from_utf8_lossy(bs[vs..ve])
+}
+
+priv fn apply_strict_response_header(
+    mut acc: HeaderAccum,
+    bs: [u8],
+    ns: u64,
+    ne: u64,
+    vs: u64,
+    ve: u64,
+) -> Result<(), str> {
+    if !bytes_valid_header_name(bs, ns, ne) { return .Err("invalid HTTP response header name") }
+    let hname = intern_header_name(bs, ns, ne)
+    let hval = intern_resp_header_val(bs, vs, ve)
+    let nlen = ne - ns
+    if nlen == 17u64 && hname == "transfer-encoding" {
+        if acc.saw_te { return .Err("duplicate Transfer-Encoding header") }
+        if !eq_ci_range(bs, vs, ve, "chunked") {
+            return .Err("unsupported or smuggled Transfer-Encoding header")
+        }
+        acc.saw_te = true
+    } else if nlen == 14u64 && hname == "content-length" {
+        let .Some(parsed_cl) = parse_response_content_length(bs, vs, ve) else {
+            return .Err("invalid Content-Length header")
+        }
+        if acc.saw_cl && acc.cl_val != parsed_cl {
+            return .Err("conflicting Content-Length headers")
+        }
+        acc.saw_cl = true
+        acc.cl_val = parsed_cl
+    } else if nlen == 16u64 && hname == "content-encoding" && acc.content_encoding.is_empty() {
+        acc.content_encoding = hval.clone()
+    }
+    acc.headers.push(HttpHeader { name: move hname, value: move hval })
+    .Ok(())
+}
+
+priv fn parse_strict_response_headers(bs: [u8], sep: u64) -> Result<StrictResponseHead, str> {
+    let line0_lf = std.bytes.find_byte(bs, 0u64, sep, 10u8)
+    let line0_end = strict_crlf_line_end(bs, 0u64, sep, line0_lf, "malformed HTTP status line (bare LF)")?
+    let (status, status_text) = parse_response_status_line(bs, line0_end)?
+    let acc = HeaderAccum { headers: Vec.with_capacity(8u64) }
+    let pos = if line0_lf < sep { line0_lf + 1u64 } else { sep }
+    while pos < sep {
+        let lf = std.bytes.find_byte(bs, pos, sep, 10u8)
+        let line_end = strict_crlf_line_end(bs, pos, sep, lf, "malformed HTTP response header line (bare LF)")?
+        let (ls, le) = trim_bounds(bs, pos, line_end)
+        pos = if lf < sep { lf + 1u64 } else { sep }
+        if ls >= le { continue }
+        let ci = std.bytes.find_byte(bs, ls, le, 58u8)
+        if ci <= ls || ci >= le { return .Err("malformed HTTP response header") }
+        let (ns, ne) = trim_bounds(bs, ls, ci)
+        let (vs, ve) = trim_bounds(bs, ci + 1u64, le)
+        apply_strict_response_header(mut acc, bs, ns, ne, vs, ve)?
+    }
+    if acc.saw_te && acc.saw_cl {
+        return .Err("smuggled HTTP response with both Transfer-Encoding and Content-Length")
+    }
+    let parsed = ParsedResponseHeaders {
+        status: status,
+        status_text: status_text,
+        headers: acc.headers,
+        is_chunked: acc.saw_te,
+        content_encoding: acc.content_encoding,
+        content_length: if acc.saw_cl { .Some(acc.cl_val) } else { .None },
+    }
+    .Ok(StrictResponseHead { head: parsed, saw_te: acc.saw_te, saw_cl: acc.saw_cl, cl_val: acc.cl_val })
+}
+
+priv fn init_response_headers(mut buf: ResponseReadBuf, sep: u64, cap: u64) -> Result<(), str> {
+    let bs = buf.buf.view_of()
+    let sh = parse_strict_response_headers(bs, sep)?
+    let body_start = sep + 4u64
+    let status = sh.head.status
+    let no_body = buf.head_only || (status >= 100u16 && status < 200u16) || status == 204u16 || status == 304u16
+    if no_body {
+        buf.framing = .NoBody
+        buf.frame_end = .Some(body_start)
+    } else if sh.saw_te {
+        buf.framing = .Chunked
+        buf.chunk_phase = .SizeLine
+        buf.chunk_pos = body_start
+        buf.wire_consumed = body_start
+        buf.chunk_rem = 0u64
+        buf.chunk_decoded_len = 0u64
+        buf.chunk_out = std.bytes.Bytes.with_capacity(std.num.min(4096u64, cap))
+    } else if sh.saw_cl {
+        if sh.cl_val > cap || sat_add_u64(body_start, sh.cl_val) > cap {
+            return .Err("HTTP response exceeded max_bytes")
+        }
+        let end = body_start + sh.cl_val
+        buf.framing = .ContentLength
+        buf.frame_end = .Some(end)
+        if end > buf.buf.cap() {
+            buf.buf.reserve(end - buf.buf.len())
+        }
+    } else {
+        buf.framing = .CloseDelimited
+    }
+    buf.have_headers = true
+    buf.header_end = body_start
+    buf.parsed_head = .Some(sh.head)
+    .Ok(())
+}
+
+priv fn step_chunk_size_line(mut buf: ResponseReadBuf, bs: [u8], cap: u64) -> Result<bool, str> {
+    let lf = std.bytes.find_byte(bs, buf.chunk_pos, bs.len, 10u8)
+    if lf >= bs.len {
+        if bs.len - buf.chunk_pos > MAX_CHUNK_SIZE_LINE_BYTES {
+            return .Err("chunked size line exceeded limit")
+        }
+        return .Ok(false)
+    }
+    if lf == buf.chunk_pos || bs[lf - 1u64] != '\r' {
+        return .Err("malformed chunked size line")
+    }
+    let line_end = lf - 1u64
+    if std.bytes.find_byte(bs, buf.chunk_pos, line_end, 13u8) < line_end {
+        return .Err("bare CR in chunked size line")
+    }
+    let sz = parse_hex_chunk_size(bs, buf.chunk_pos, line_end)?
+    buf.chunk_pos = lf + 1u64
+    if sz == 0u64 {
+        buf.chunk_phase = .Trailers
+        return .Ok(true)
+    }
+    if sz > cap || sz > cap - buf.chunk_decoded_len {
+        return .Err("chunked body exceeded max_bytes")
+    }
+    buf.chunk_decoded_len += sz
+    if buf.chunk_decoded_len > buf.chunk_out.cap() {
+        buf.chunk_out.reserve(sz)
+    }
+    buf.chunk_rem = sz
+    buf.chunk_phase = .Data
+    .Ok(true)
+}
+
+priv fn step_chunk_trailers(mut buf: ResponseReadBuf, bs: [u8]) -> Result<bool, str> {
+    let lf = std.bytes.find_byte(bs, buf.chunk_pos, bs.len, 10u8)
+    if lf >= bs.len {
+        if bs.len - buf.chunk_pos > MAX_CHUNK_TRAILER_LINE_BYTES {
+            return .Err("chunked trailer line exceeded limit")
+        }
+        return .Ok(false)
+    }
+    if lf == buf.chunk_pos || bs[lf - 1u64] != '\r' {
+        return .Err("malformed chunked trailer line")
+    }
+    if lf == buf.chunk_pos + 1u64 {
+        buf.chunk_pos = lf + 1u64
+        buf.chunk_phase = .Complete
+        return .Ok(false)
+    }
+    if range_has_ctl(bs, buf.chunk_pos, lf - 1u64) {
+        return .Err("control character in chunked trailer line")
+    }
+    buf.chunk_pos = lf + 1u64
+    .Ok(true)
+}
+
+priv fn compact_chunked_wire_buf(mut buf: ResponseReadBuf) {
+    let n = buf.buf.len()
+    if buf.chunk_pos == 0u64 { return }
+    if buf.chunk_pos >= n {
+        buf.buf.clear()
+        buf.chunk_pos = 0u64
+        return
+    }
+    if buf.chunk_pos >= 2048u64 {
+        let rem = n - buf.chunk_pos
+        buf.buf.copy_within(0u64, buf.chunk_pos, rem)
+        buf.buf.truncate(rem)
+        buf.chunk_pos = 0u64
+    }
+}
+
+priv fn step_chunk_data(mut buf: ResponseReadBuf, bs: [u8]) -> bool {
+    let avail = bs.len - buf.chunk_pos
+    if avail == 0u64 { return false }
+    let take = if avail < buf.chunk_rem { avail } else { buf.chunk_rem }
+    buf.chunk_out.push_bytes(bs[buf.chunk_pos..(buf.chunk_pos + take)])
+    buf.chunk_pos += take
+    buf.chunk_rem -= take
+    if buf.chunk_rem > 0u64 { return false }
+    buf.chunk_phase = .DataCrlf
+    true
+}
+
+priv fn step_chunk_data_crlf(mut buf: ResponseReadBuf, bs: [u8]) -> Result<bool, str> {
+    if bs.len - buf.chunk_pos < 2u64 { return .Ok(false) }
+    if bs[buf.chunk_pos] != '\r' || bs[buf.chunk_pos + 1u64] != '\n' {
+        return .Err("missing CRLF after chunk payload")
+    }
+    buf.chunk_pos += 2u64
+    buf.chunk_phase = .SizeLine
+    .Ok(true)
+}
+
+priv fn advance_chunked_scan(mut buf: ResponseReadBuf, cap: u64) -> Result<(), str> {
+    let start_pos = buf.chunk_pos
+    let bs = buf.buf.view_of()
+    loop {
+        let cont = match buf.chunk_phase {
+            .SizeLine => step_chunk_size_line(mut buf, bs, cap)?
+            .Data => step_chunk_data(mut buf, bs)
+            .DataCrlf => step_chunk_data_crlf(mut buf, bs)?
+            .Trailers => step_chunk_trailers(mut buf, bs)?
+            .Complete => false,
+        }
+        if !cont { break }
+    }
+    buf.wire_consumed += buf.chunk_pos - start_pos
+    if buf.chunk_phase == .Complete {
+        buf.frame_end = .Some(buf.wire_consumed)
+    } else {
+        compact_chunked_wire_buf(mut buf)
+    }
+    .Ok(())
+}
+
+priv fn finalize_buffered_response(mut buf: ResponseReadBuf, body_end: u64, cap: u64) -> ResponseReadStep {
+    buf.finished = true
+    let .Some(head) = std.mem.replace(mut buf.parsed_head, .None) else {
+        return .Failed("internal response reader missing parsed headers")
+    }
+    let body_bytes = if buf.framing == .NoBody {
+        []
+    } else if buf.framing == .Chunked {
+        let unchunked = std.mem.replace(mut buf.chunk_out, std.bytes.Bytes.new())
+        let has_ce = !head.content_encoding.is_empty() && ascii_lower_str(head.content_encoding) != "identity"
+        if has_ce && !unchunked.is_empty() {
+            match decode_content_encoding(unchunked.view_of(), head.content_encoding, cap) {
+                .Ok(v) => move v
+                .Err(msg) => return .Failed(msg)
+            }
+        } else {
+            std.bytes.Bytes.into_vec(move unchunked)
+        }
+    } else {
+        let bs = buf.buf.view_of()
+        let body_raw = bs[buf.header_end..body_end]
+        let has_ce = !head.content_encoding.is_empty() && ascii_lower_str(head.content_encoding) != "identity"
+        match decode_response_body_bytes(body_raw, false, head.content_encoding, has_ce, cap) {
+            .Ok(v) => move v
+            .Err(msg) => return .Failed(msg)
+        }
+    }
+    let body = if buf.raw_bytes_only { "" } else { std.text.from_utf8_lossy(body_bytes.view_of()) }
+    .Done(ClientResponse {
+        status: head.status,
+        status_text: head.status_text,
+        headers: head.headers,
+        body: body,
+        body_bytes: move body_bytes,
+    })
+}
+
+priv fn try_advance_headers(mut buf: ResponseReadBuf, cap: u64) -> Option<ResponseReadStep> {
+    let hdr_cap = std.num.min(DEFAULT_MAX_HEADER_BYTES, cap)
+    let bs = buf.buf.view_of()
+    let start = if buf.scanned_to >= 3u64 { buf.scanned_to - 3u64 } else { 0u64 }
+    if find_crlf_crlf_from(bs, start) is .Some(sep) {
+        if sep > hdr_cap {
+            buf.finished = true
+            return .Some(.Failed("HTTP response headers exceeded max limit"))
+        }
+        if init_response_headers(mut buf, sep, cap) is .Err(msg) {
+            buf.finished = true
+            return .Some(.Failed(msg))
+        }
+        return .None
+    }
+    buf.scanned_to = bs.len
+    if bs.len > sat_add_u64(hdr_cap, 3u64) {
+        buf.finished = true
+        return .Some(.Failed("HTTP response headers exceeded max limit"))
+    }
+    .None
+}
+
+priv fn try_advance_response(mut buf: ResponseReadBuf, cap: u64) -> Option<ResponseReadStep> {
+    if buf.finished {
+        return .Some(.Failed("response reader already finished"))
+    }
+    if !buf.have_headers {
+        if try_advance_headers(mut buf, cap) is .Some(err_step) {
+            return .Some(err_step)
+        }
+        if !buf.have_headers { return .None }
+    }
+    let n = buf.buf.len()
+    match buf.framing {
+        .NoBody => .Some(finalize_buffered_response(mut buf, buf.header_end, cap))
+        .ContentLength => {
+            let .Some(end) = buf.frame_end else {
+                buf.finished = true
+                return .Some(.Failed("missing Content-Length frame bound"))
+            }
+            if n >= end { .Some(finalize_buffered_response(mut buf, end, cap)) } else { .None }
+        }
+        .Chunked => {
+            if advance_chunked_scan(mut buf, cap) is .Err(msg) {
+                buf.finished = true
+                return .Some(.Failed(msg))
+            }
+            if buf.chunk_phase == .Complete {
+                return .Some(finalize_buffered_response(mut buf, buf.chunk_pos, cap))
+            }
+            if buf.wire_bytes_read >= cap {
+                buf.finished = true
+                return .Some(.Failed("chunked HTTP response exceeded max_bytes"))
+            }
+            .None
+        }
+        .CloseDelimited => {
+            if n > cap {
+                buf.finished = true
+                return .Some(.Failed("HTTP response exceeded max_bytes"))
+            }
+            .None
+        }
+        .Unknown => .None,
+    }
+}
+
+priv fn finish_on_eof(mut buf: ResponseReadBuf, cap: u64) -> ResponseReadStep {
+    if try_advance_response(mut buf, cap) is .Some(step) {
+        return step
+    }
+    buf.finished = true
+    if !buf.have_headers {
+        if buf.buf.is_empty() { return .Failed("empty HTTP response") }
+        return .Failed("truncated HTTP response headers")
+    }
+    match buf.framing {
+        .CloseDelimited => {
+            let n = buf.buf.len()
+            if n > cap { return .Failed("HTTP response exceeded max_bytes") }
+            finalize_buffered_response(mut buf, n, cap)
+        }
+        .ContentLength => .Failed("truncated HTTP response body")
+        .Chunked => .Failed("truncated chunked HTTP response body")
+        .NoBody => finalize_buffered_response(mut buf, buf.header_end, cap)
+        .Unknown => .Failed("truncated HTTP response")
+    }
+}
+
+/// Feeds an arbitrary slice of response bytes (and optional `eof` signal) into `buf`,
+/// advancing headers and framing incrementally without requiring a live socket.
+pub fn step_response_read_bytes(
+    mut buf: ResponseReadBuf,
+    chunk: [u8],
+    eof: bool,
+    max_bytes: u64,
+) -> ResponseReadStep {
+    if buf.finished {
+        return .Failed("response reader already finished")
+    }
+    let cap = effective_response_cap(max_bytes)
+    if chunk.len > 0u64 {
+        if chunk.len > cap || buf.wire_bytes_read > cap - chunk.len {
+            buf.finished = true
+            return .Failed("HTTP response exceeded max_bytes")
+        }
+        buf.buf.push_bytes(chunk)
+        buf.wire_bytes_read += chunk.len
+    }
+    if try_advance_response(mut buf, cap) is .Some(step) {
+        return step
+    }
+    if eof {
+        return finish_on_eof(mut buf, cap)
+    }
+    .Pending
+}
+
+/// Non-blocking incremental HTTP/1.1 response reader for `std.sys.Poll` event loops.
+/// Supports `Content-Length`, `Transfer-Encoding: chunked`, and close-delimited bodies,
+/// enforces `max_bytes` (default 8 MiB when `0`), and returns `.Pending` on `WouldBlock`/`EINTR`.
+pub fn step_response_read(
+    fd: std.os.Fd,
+    mut buf: ResponseReadBuf,
+    max_bytes: u64,
+) -> ResponseReadStep needs { std.sys.Net } {
+    let cap = effective_response_cap(max_bytes)
+    if try_advance_response(mut buf, cap) is .Some(step) {
+        return step
+    }
+    let read_limit = sat_add_u64(cap, 1u64)
+    let chunks: u64 = 0u64
+    while chunks < RESPONSE_MAX_READ_CHUNKS_PER_TICK {
+        if buf.wire_bytes_read >= read_limit {
+            buf.finished = true
+            return .Failed("HTTP response exceeded max_bytes")
+        }
+        let want = std.num.min(RESPONSE_READ_CHUNK_BYTES, read_limit - buf.wire_bytes_read)
+        let got: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.Net.recv_upto(fd, mut buf.buf, want)?)
+        } catch {
+            e => .Err(e)
+        }
+        match got {
+            .Ok(0u64) => return finish_on_eof(mut buf, cap)
+            .Ok(got_n) => {
+                buf.wire_bytes_read += got_n
+                if try_advance_response(mut buf, cap) is .Some(step) {
+                    return step
+                }
+                chunks += 1u64
+            }
+            .Err(err) => {
+                if is_retryable_io(err) {
+                    return .Pending
+                }
+                buf.finished = true
+                return .Failed("HTTP response socket read failed")
+            }
+        }
+    }
+    .Pending
+}

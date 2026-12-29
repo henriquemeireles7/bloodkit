@@ -5,8 +5,9 @@ namespace bloodkit.http
 // ---------------------------------------------------------------------------
 
 priv fn parse_hex_u16_range(bs: [u8], s: u64, e: u64) -> Option<u16> {
+    if s >= e { return .None }
     let len = e - s
-    if len == 0u64 || len > 4u64 { return .None }
+    if len > 4u64 { return .None }
     let acc: u16 = 0u16
     let i = s
     while i < e {

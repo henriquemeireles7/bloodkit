@@ -486,6 +486,62 @@ pub fn url_decode(s: str) -> str {
     url_decode_range(s, bs, 0u64, bs.len)
 }
 
+// Bitmasks for RFC 3986 unreserved bytes: ALPHA / DIGIT / "-" / "." / "_" / "~"
+// ASCII 0..63: '-' (45), '.' (46), '0'..'9' (48..57)
+priv const URL_UNRESERVED_LO: u64 = 0x03ff_6000_0000_0000u64
+// ASCII 64..127: 'A'..'Z' (65..90), '_' (95), 'a'..'z' (97..122), '~' (126)
+priv const URL_UNRESERVED_HI: u64 = 0x47ff_fffe_87ff_fffeu64
+
+@inline
+priv fn is_url_unreserved(b: u8) -> bool {
+    if b < 64u8 {
+        ((URL_UNRESERVED_LO >> b.to_u64()) & 1u64) != 0u64
+    } else if b < 128u8 {
+        ((URL_UNRESERVED_HI >> (b - 64u8).to_u64()) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn hex_upper_digit(nib: u8) -> u8 {
+    if nib < 10u8 { '0' + nib } else { 'A' + (nib - 10u8) }
+}
+
+/// Percent-encodes `s` per RFC 3986 (unreserved: `ALPHA / DIGIT / "-" / "." / "_" / "~"`),
+/// emitting uppercase `%XX` escapes for every other byte so `url_decode(url_encode(s)) == s`.
+pub fn url_encode(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len
+    let first: u64 = 0u64
+    while first < n && is_url_unreserved(bs[first]) {
+        first += 1u64
+    }
+    if first == n { return s.clone() }
+    let rem = n - first
+    let est = n + std.num.min(rem * 2u64, rem / 2u64 + 32u64)
+    let out = std.bytes.Bytes.with_capacity(est)
+    if first > 0u64 {
+        out.push_bytes(bs[0u64..first])
+    }
+    let i = first
+    while i < n {
+        let b = bs[i]
+        out.push_byte('%')
+        out.push_byte(hex_upper_digit(b >> 4u8))
+        out.push_byte(hex_upper_digit(b & 0x0fu8))
+        i += 1u64
+        let run_start = i
+        while i < n && is_url_unreserved(bs[i]) {
+            i += 1u64
+        }
+        if i > run_start {
+            out.push_bytes(bs[run_start..i])
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn parse_query(query: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     let bs: [u8] = query
