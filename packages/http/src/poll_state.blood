@@ -332,16 +332,64 @@ priv struct PollLoopSummary {
     wait_ns: u64 = 0u64
 }
 
-priv fn pop_conn_at(mut conns: Vec<ConnState>, idx: u64) -> Option<ConnState> {
+priv const CONN_MAP_THRESHOLD: u64 = 32u64
+
+priv fn build_conn_index(conns: [ConnState]) -> Map<i32, u64> {
+    let m: Map<i32, u64> = Map.new()
+    let i: u64 = 0u64
+    while i < conns.len {
+        m.insert(conns[i].raw, i)
+        i += 1u64
+    }
+    m
+}
+
+@inline
+priv fn push_conn(
+    mut conns: Vec<ConnState>,
+    mut conn_by_raw: Option<Map<i32, u64>>,
+    move c: ConnState,
+) {
+    let idx = conns.len()
+    let raw = c.raw
+    conns.push(move c)
+    if conn_by_raw.is_some() {
+        if std.mem.replace(mut conn_by_raw, .None) is .Some(m) {
+            m.insert(raw, idx)
+            conn_by_raw = .Some(move m)
+        }
+    } else if idx + 1u64 >= CONN_MAP_THRESHOLD {
+        conn_by_raw = .Some(build_conn_index(conns.view_of()))
+    }
+}
+
+priv fn pop_conn_at(
+    mut conns: Vec<ConnState>,
+    mut conn_by_raw: Option<Map<i32, u64>>,
+    idx: u64,
+) -> Option<ConnState> {
     let n = conns.len()
     if idx >= n { return .None }
+    let removed_raw = conns[idx].raw
     let last_opt: Option<ConnState> = try { .Some(conns.pop()?) } catch { std.NotFound { .. } => .None }
     let .Some(last) = move last_opt else { return .None }
+    if conn_by_raw.is_some() {
+        if std.mem.replace(mut conn_by_raw, .None) is .Some(m) {
+            let _ = m.remove(removed_raw)
+            if idx < n - 1u64 {
+                m.insert(last.raw, idx)
+            }
+            conn_by_raw = .Some(move m)
+        }
+    }
     if idx == n - 1u64 { return .Some(move last) }
     .Some(std.mem.replace(mut conns[idx], move last))
 }
 
-priv fn conn_index(list: [ConnState], raw: i32) -> Option<u64> {
+priv fn conn_index(list: [ConnState], conn_by_raw: Option<Map<i32, u64>>, raw: i32) -> Option<u64> {
+    if conn_by_raw is .Some(m) {
+        return m.lookup(raw)
+    }
     let i: u64 = 0u64
     while i < list.len {
         if list[i].raw == raw { return .Some(i) }
@@ -411,6 +459,7 @@ priv fn classify_expired_conn(c: ConnState, now: i64, idle_ms: i64) -> i32 {
 priv fn sweep_expired_conns(
     mut p: std.sys.Poller,
     mut conns: Vec<ConnState>,
+    mut conn_by_raw: Option<Map<i32, u64>>,
     mut stats: ServeStats,
     now: i64,
     idle_ms: i64,
@@ -420,7 +469,7 @@ priv fn sweep_expired_conns(
         i -= 1u64
         let act = classify_expired_conn(conns[i], now, idle_ms)
         if act == 0i32 { continue }
-        if pop_conn_at(mut conns, i) is .Some(c) {
+        if pop_conn_at(mut conns, mut conn_by_raw, i) is .Some(c) {
             if act == 2i32 {
                 stats.rejected_408 += 1u64
                 try_send_error_close(mut p, c.raw, c.registered, error_response(408u16, "Request read timed out"))
@@ -438,6 +487,7 @@ priv fn sweep_expired_conns(
 priv fn evict_excess_idle_conns(
     mut p: std.sys.Poller,
     mut conns: Vec<ConnState>,
+    mut conn_by_raw: Option<Map<i32, u64>>,
     mut stats: ServeStats,
     cap: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
@@ -447,7 +497,7 @@ priv fn evict_excess_idle_conns(
     }
     while idle_count > cap {
         let .Some(idx) = find_oldest_idle_index(conns.view_of()) else { break }
-        if pop_conn_at(mut conns, idx) is .Some(c) {
+        if pop_conn_at(mut conns, mut conn_by_raw, idx) is .Some(c) {
             stats.evicted += 1u64
             close_conn_raw(mut p, c.raw, c.registered)
         }
@@ -458,14 +508,15 @@ priv fn evict_excess_idle_conns(
 priv fn sweep_conns(
     mut p: std.sys.Poller,
     mut conns: Vec<ConnState>,
+    mut conn_by_raw: Option<Map<i32, u64>>,
     mut stats: ServeStats,
     now: i64,
     idle_ms: i64,
     cap: u64,
 ) needs { std.sys.Net, std.sys.Poll } {
     if conns.is_empty() { return }
-    sweep_expired_conns(mut p, mut conns, mut stats, now, idle_ms)
-    evict_excess_idle_conns(mut p, mut conns, mut stats, cap)
+    sweep_expired_conns(mut p, mut conns, mut conn_by_raw, mut stats, now, idle_ms)
+    evict_excess_idle_conns(mut p, mut conns, mut conn_by_raw, mut stats, cap)
 }
 
 priv fn close_all_conns(mut p: std.sys.Poller, mut stats: ServeStats, conns: [ConnState]) needs { std.sys.Net, std.sys.Poll } {

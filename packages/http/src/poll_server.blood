@@ -39,6 +39,7 @@ priv struct PollEngine {
     last_tick_ms: i64
     tick_now: i64
     conns: Vec<ConnState> = []
+    conn_by_raw: Option<Map<i32, u64>> = .None
     deferrals: DeferredHub
     evs: Vec<std.sys.PollEvent> = []
     hdr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -275,7 +276,7 @@ priv fn poll_engine_resume_after_head(mut eng: PollEngine, move c: ConnState, ne
         eng.has_buffered_ready = true
         eng.pending_pump = true
         if finalize_parked_read(mut eng.p, move c, eng.read_budget, eng.tick_now, true) is .Some(kept) {
-            eng.conns.push(move kept)
+            push_conn(mut eng.conns, mut eng.conn_by_raw, move kept)
         }
     }
 }
@@ -325,7 +326,7 @@ priv fn park_conn_after_write(mut eng: PollEngine, move c: ConnState, steps_left
         eng.pending_pump = true
     }
     if finalize_parked_read(mut eng.p, move c, eng.read_budget, eng.tick_now, hit_limit) is .Some(kept) {
-        eng.conns.push(move kept)
+        push_conn(mut eng.conns, mut eng.conn_by_raw, move kept)
     }
 }
 
@@ -363,7 +364,7 @@ priv fn poll_engine_finish_response(
             if finished {
                 park_conn_after_write(mut eng, move kept, steps_left)
             } else {
-                eng.conns.push(move kept)
+                push_conn(mut eng.conns, mut eng.conn_by_raw, move kept)
             }
         }
     }
@@ -427,7 +428,7 @@ priv fn step_conn_for_request(
     }
     if hit_step_limit { eng.has_buffered_ready = true }
     if finalize_parked_read(mut eng.p, move c, eng.read_budget, eng.tick_now, hit_step_limit) is .Some(kept) {
-        eng.conns.push(move kept)
+        push_conn(mut eng.conns, mut eng.conn_by_raw, move kept)
     }
     .None
 }
@@ -435,13 +436,14 @@ priv fn step_conn_for_request(
 priv fn admit_conn_slot(
     mut p: std.sys.Poller,
     mut conns: Vec<ConnState>,
+    mut conn_by_raw: Option<Map<i32, u64>>,
     deferred_count: u64,
     mut stats: ServeStats,
     max_conns: u64,
 ) -> bool needs { std.sys.Net, std.sys.Poll } {
     if conns.len() + deferred_count < max_conns { return true }
     let .Some(evict_idx) = find_oldest_idle_index(conns.view_of()) else { return false }
-    if pop_conn_at(mut conns, evict_idx) is .Some(old) {
+    if pop_conn_at(mut conns, mut conn_by_raw, evict_idx) is .Some(old) {
         stats.evicted += 1u64
         close_conn_raw(mut p, old.raw, old.registered)
     }
@@ -475,7 +477,7 @@ priv fn step_accept_batch(
                 eng.accept_rem -= 1u64
                 let _nb = try std.sys.Net.set_nonblocking(conn, true)
                 let raw = std.os.into_raw(move conn)
-                if !admit_conn_slot(mut eng.p, mut eng.conns, eng.deferrals.entries.len(), mut eng.stats, eng.max_conns) {
+                if !admit_conn_slot(mut eng.p, mut eng.conns, mut eng.conn_by_raw, eng.deferrals.entries.len(), mut eng.stats, eng.max_conns) {
                     try_send_error_close(mut eng.p, raw, false, error_response(503u16, "Server at connection capacity"))
                     continue
                 }
@@ -494,8 +496,8 @@ priv fn step_client_event(
     ev: std.sys.PollEvent,
 ) -> Option<PollAction> needs { std.sys.Net, std.sys.Poll } {
     let raw = (ev.token.raw - 1u64).to_i32()
-    let .Some(idx) = conn_index(eng.conns.view_of(), raw) else { return .None }
-    let .Some(c) = pop_conn_at(mut eng.conns, idx) else { return .None }
+    let .Some(idx) = conn_index(eng.conns.view_of(), eng.conn_by_raw, raw) else { return .None }
+    let .Some(c) = pop_conn_at(mut eng.conns, mut eng.conn_by_raw, idx) else { return .None }
     if ev.error && !ev.readable && !ev.writable {
         stats_sub_pending_write(mut eng.stats, conn_pending_write_bytes(c))
         close_conn_raw(mut eng.p, c.raw, c.registered)
@@ -516,7 +518,7 @@ priv fn step_client_event(
         if finished && conn_unread_len(kept) > 0u64 && (eng.max_requests == 0u64 || eng.stats.served < eng.max_requests) {
             return step_conn_for_request(mut eng, move kept, MAX_READ_STEPS_PER_TICK)
         }
-        eng.conns.push(move kept)
+        push_conn(mut eng.conns, mut eng.conn_by_raw, move kept)
         return .None
     }
     if eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests {
@@ -536,7 +538,7 @@ priv fn step_pump_buffered(mut eng: PollEngine) -> Option<PollAction> needs { st
         i -= 1u64
         if eng.max_requests > 0u64 && eng.stats.served >= eng.max_requests { break }
         if !eng.conns[i].has_ready_buffered || eng.conns[i].phase == .Writing { continue }
-        if pop_conn_at(mut eng.conns, i) is .Some(c) {
+        if pop_conn_at(mut eng.conns, mut eng.conn_by_raw, i) is .Some(c) {
             if step_conn_for_request(mut eng, move c, MAX_READ_STEPS_PER_TICK) is .Some(ready) {
                 return .Some(move ready)
             }
@@ -555,7 +557,7 @@ priv fn maybe_sweep_and_summarize(mut eng: PollEngine, now: i64) -> PollLoopSumm
     if sum.has_active || sum.has_ready_buf || eng.conns.len() > eng.idle_cap || now - eng.last_sweep_ms >= 250i64 {
         eng.last_sweep_ms = now
         let before = eng.conns.len()
-        sweep_conns(mut eng.p, mut eng.conns, mut eng.stats, now, eng.idle_ms, eng.idle_cap)
+        sweep_conns(mut eng.p, mut eng.conns, mut eng.conn_by_raw, mut eng.stats, now, eng.idle_ms, eng.idle_cap)
         if eng.conns.len() != before {
             return summarize_poll_loop(eng.conns.view_of(), now, eng.idle_ms, eng.default_wait_ns)
         }

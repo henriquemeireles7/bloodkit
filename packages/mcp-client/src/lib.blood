@@ -19,6 +19,8 @@ pub struct McpToolInfo {
     pub name: str
     pub description: str
     pub input_schema_json: str
+    /// The empty object is a valid explicit schema. Omitted schemas keep the legacy "{}" value.
+    pub has_input_schema: bool = false
 }
 
 @derive(Eq, Show)

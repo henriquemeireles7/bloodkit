@@ -497,3 +497,68 @@ test "cl-7544: HTTP/1.0 ignores Expect 100-continue and unbounded wrappers exit 
         assert st1 == ServeStats {} && st2 == ServeStats {} && c1 == 0u64
     }
 }
+
+test "DeferredHub and PollEngine lazy O(1) index parity below and above 32-entry threshold" {
+    provide { std.sys.Host } {
+        // 1. DeferredHub: test both n=16 (linear path) and n=128 (map-indexed path)
+        let sizes: [u64; 2] = [16u64, 128u64]
+        for n in sizes {
+            let hub = DeferredHub { max_read: 65_536u64 }
+            let i: u64 = 0u64
+            while i < n {
+                let id = DeferredId { raw: i + 1u64 }
+                let conn = ConnState { raw: (i + 100u64).to_i32(), since_ms: i.to_i64() }
+                deferred_push(mut hub, DeferredEntry { id: id, conn: move conn, peer_eof: true })
+                i += 1u64
+            }
+            assert DeferredHub.active_count(hub) == n
+            assert (n >= DEFERRED_MAP_THRESHOLD) == hub.index_by_id.is_some()
+            // Remove in mixed order: FIFO from front, then odd from back, verifying exact swap-remove updates
+            let j: u64 = 0u64
+            while j < n {
+                let id = DeferredId { raw: j + 1u64 }
+                assert DeferredHub.is_peer_alive(mut hub, id)
+                if (j & 1u64) == 0u64 {
+                    assert DeferredHub.complete(mut hub, id, HttpResponse {})
+                } else {
+                    assert DeferredHub.abort(mut hub, id)
+                }
+                assert !DeferredHub.is_peer_alive(mut hub, id)
+                assert !DeferredHub.complete(mut hub, id, HttpResponse {})
+                assert !DeferredHub.abort(mut hub, id)
+                j += 1u64
+            }
+            assert DeferredHub.active_count(hub) == 0u64
+            assert hub.ready_replies.len() == n / 2u64
+            assert hub.aborted.len() == n / 2u64
+            // Re-insert after draining while indexed
+            let extra_id = DeferredId { raw: n + 99u64 }
+            deferred_push(mut hub, DeferredEntry { id: extra_id, conn: ConnState { raw: 999i32, since_ms: 1i64 }, peer_eof: true })
+            assert DeferredHub.is_peer_alive(mut hub, extra_id)
+            assert DeferredHub.abort(mut hub, extra_id)
+            assert DeferredHub.active_count(hub) == 0u64
+        }
+
+        // 2. PollEngine conn_by_raw: test n=16 (linear) and n=128 (map-indexed) + FIFO/middle/tail pops
+        for n in sizes {
+            let conns: Vec<ConnState> = []
+            let conn_by_raw: Option<Map<i32, u64>> = .None
+            let i: u64 = 0u64
+            while i < n {
+                push_conn(mut conns, mut conn_by_raw, ConnState { raw: (i + 500u64).to_i32(), since_ms: i.to_i64() })
+                i += 1u64
+            }
+            assert (n >= CONN_MAP_THRESHOLD) == conn_by_raw.is_some()
+            let j: u64 = 0u64
+            while j < n {
+                let raw = (j + 500u64).to_i32()
+                let .Some(idx) = conn_index(conns.view_of(), conn_by_raw, raw) else { assert false; break }
+                let .Some(c) = pop_conn_at(mut conns, mut conn_by_raw, idx) else { assert false; break }
+                assert c.raw == raw
+                assert conn_index(conns.view_of(), conn_by_raw, raw).is_none()
+                j += 1u64
+            }
+            assert conns.is_empty()
+        }
+    }
+}

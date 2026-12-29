@@ -1,0 +1,11 @@
+Package {
+    name: "bloodkit_quickstart"
+    version: "0.1.0"
+    entry: "bloodkit_quickstart.main"
+    toolchain: "0.0.23"
+    caps: [.Fs, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.3.0", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+    ]
+}

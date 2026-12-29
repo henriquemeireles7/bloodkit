@@ -1,0 +1,42 @@
+namespace bloodkit_quickstart
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let res = try {
+            let db = bloodkit.sqlite.open_memory_db()?
+            defer bsqlite.Database.close(move db)
+
+            let migs: Vec<bloodkit.sqlite.Migration> = [
+                bloodkit.sqlite.Migration {
+                    version: 1i64,
+                    sql: "CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)",
+                },
+            ]
+            let applied = bloodkit.sqlite.apply_migrations(mut db, migs.view_of())?
+
+            let stats = bloodkit.sqlite.BusyStats {}
+            let rows: Vec<Vec<bsqlite.OwnedVal>> = [
+                [bloodkit.sqlite.sql_text("alpha")],
+                [bloodkit.sqlite.sql_text("beta")],
+            ]
+            let inserted = bloodkit.sqlite.batch_insert_in_tx(
+                mut db,
+                "INSERT INTO items (title) VALUES (?1)",
+                rows.view_of(),
+                mut stats,
+            )?
+            let rs = db.query("SELECT id, title FROM items ORDER BY id ASC")?
+            let first = if rs.rows.is_empty() { "" } else { bloodkit.sqlite.row_str(rs.rows[0u64], 1u64) }
+            let out = "{\"ok\":true,\"migrations_applied\":${applied},\"rows_inserted\":${inserted},\"first_item\":\"${first}\"}\n"
+            let _ = try std.sys.Stdio.write_out(std.bytes.of_str(out))
+            0u8
+        }
+        match res {
+            .Ok(code) => code
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodkit quickstart failed: ${e}")
+                1u8
+            }
+        }
+    }
+}

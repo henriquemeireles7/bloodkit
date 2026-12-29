@@ -353,3 +353,57 @@ test "cl-19fd: release_idempotency_key deletes in-flight via rowid on reopened W
         }
     }
 }
+
+test "ResilienceStore.open transitions fresh DELETE DB to WAL, repairs missing index, and opens lock-free under BEGIN IMMEDIATE" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("bk-resil-lock-")?
+        defer { let _ = try td.close() }
+        let db_path = std.path.join(td.path(), "lockfree.db")
+
+        // 1. Fresh non-WAL (DELETE mode) DB transitions to WAL and creates all 4 schema objects
+        let key = std.crypto.SipKey.random()?
+        {
+            let raw = bsqlite.Database.open_rw_with_key(db_path, key)?
+            defer bsqlite.Database.close(move raw)
+            let _ = raw.exec("PRAGMA journal_mode=DELETE; CREATE TABLE pre (x INTEGER)")?
+        }
+        {
+            let s1 = ResilienceStore.open(db_path)?
+            defer ResilienceStore.close(move s1)
+            assert claim_idempotency_key(mut s1, "k1", "s1", 60_000i64, 1_000i64)? == .Claimed
+        }
+        {
+            let chk = bsqlite.Database.open_rw_with_key(db_path, key)?
+            defer bsqlite.Database.close(move chk)
+            let jm = chk.query("PRAGMA journal_mode")?
+            let mode = val_str(jm.rows[0u64].vals[0u64])
+            assert mode == "wal" || mode == "WAL"
+            assert has_resilience_schema(mut chk)?
+            // Drop one index to prove partial schema still runs DDL repair on next open
+            let _ = chk.exec("DROP INDEX idx_bk_idem_exp")?
+            assert !has_resilience_schema(mut chk)?
+        }
+        {
+            let s_repaired = ResilienceStore.open(db_path)?
+            ResilienceStore.close(move s_repaired)
+        }
+
+        // 2. While another connection holds an active BEGIN IMMEDIATE WAL write lock,
+        //    ResilienceStore.open must succeed immediately without blocking on busy_timeout!
+        let holder = bsqlite.Database.open_rw_with_key(db_path, key)?
+        defer bsqlite.Database.close(move holder)
+        let _ = holder.exec("BEGIN IMMEDIATE")?
+        let _ = holder.exec("INSERT INTO pre VALUES (7)")?
+        let t0 = std.sys.Clock.now()
+        let open_res = try ResilienceStore.open(db_path)
+        let dt_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let _ = try holder.exec("COMMIT")
+        let .Ok(s2) = move open_res else {
+            assert false
+            return
+        }
+        defer ResilienceStore.close(move s2)
+        assert dt_ms < 500u64
+        assert claim_idempotency_key(mut s2, "k1", "s1", 60_000i64, 2_000i64)? == .InFlight
+    }
+}

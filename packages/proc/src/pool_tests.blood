@@ -233,7 +233,7 @@ test "bench: scrubbed_command and pool validation/scheduling overhead" {
         let pol = ProcPolicy {
             allowed_bins: ["ffmpeg", "ffprobe", "rsync", "git", "echo"],
             allow_leading_dash_args: true,
-            cwd: "/home/user/workspace/project",
+            cwd: "/tmp/bloodkit-test/workspace/project",
         }
         let batch_argvs: Vec<Vec<str>> = []
         let k: u64 = 0u64

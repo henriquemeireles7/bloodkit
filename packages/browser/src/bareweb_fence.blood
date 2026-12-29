@@ -400,11 +400,87 @@ priv fn find_tag_close(bs: [u8], start: u64) -> Option<u64> {
     .None
 }
 
+/// Single-pass zero-alloc O(N) backward 3-state DP (`0=unquoted, 1=", 2='`)
+/// that finds the leftmost `<head` strictly after `after_lt` whose tag closes cleanly,
+/// preserving exact quote-aware `find_tag_close` semantics without O(N^2) rescanning.
+priv fn find_next_closed_head_dp(bs: [u8], after_lt: u64) -> Option<(u64, u64)> {
+    let n = bs.len
+    let stop = after_lt + 6u64
+    if n <= stop { return .None }
+    let c0 = n
+    let c1 = n
+    let c2 = n
+    let best_lt = n
+    let best_gt = n
+    let p = n
+    while p > stop {
+        p -= 1u64
+        let b = bs[p]
+        if b == '>' {
+            c0 = p
+        } else if b == '"' {
+            let tmp = c0
+            c0 = c1
+            c1 = tmp
+            continue
+        } else if b == '\'' {
+            let tmp = c0
+            c0 = c2
+            c2 = tmp
+            continue
+        } else if !is_html_ws(b) {
+            continue
+        }
+        if c0 < n
+            && bs[p - 5u64] == '<'
+            && lower_b(bs[p - 4u64]) == 'h'
+            && eq_ci_range(bs, p - 4u64, p, "head")
+        {
+            best_lt = p - 5u64
+            best_gt = c0
+        }
+    }
+    if best_lt < n { .Some((best_lt, best_gt)) } else { .None }
+}
+
+@inline
+priv fn is_head_open_tag_at(bs: [u8], lt: u64, b1: u8) -> bool {
+    b1 == 'h'
+        && eq_ci_range(bs, lt + 1u64, lt + 5u64, "head")
+        && (bs[lt + 5u64] == '>' || is_html_ws(bs[lt + 5u64]))
+}
+
+priv fn match_head_open_at(
+    bs: [u8],
+    lt: u64,
+    b1: u8,
+    mut dp_ran: bool,
+    mut dp_head_lt: u64,
+    mut dp_head_gt: u64,
+) -> Option<u64> {
+    if dp_ran {
+        return if lt == dp_head_lt { .Some(dp_head_gt + 1u64) } else { .None }
+    }
+    if !is_head_open_tag_at(bs, lt, b1) { return .None }
+    if find_tag_close(bs, lt + 5u64) is .Some(gt) {
+        return .Some(gt + 1u64)
+    }
+    dp_ran = true
+    if find_next_closed_head_dp(bs, lt) is .Some((h_lt, h_gt)) {
+        dp_head_lt = h_lt
+        dp_head_gt = h_gt
+    }
+    .None
+}
+
 /// Scans `<` tags to detect any `<base>` tag and locate `<head...>` end position.
 /// Stops after `</head>` once `<head>` has been found so body bytes are not rescanned.
 priv fn scan_base_and_head(bs: [u8]) -> (bool, Option<u64>) {
     let n = bs.len
     let head_pos: Option<u64> = .None
+    let dp_ran = false
+    let dp_head_lt = n
+    let dp_head_gt = n
     let i: u64 = 0u64
     while i < n {
         let lt = std.bytes.find_byte(bs, i, n, '<')
@@ -420,14 +496,8 @@ priv fn scan_base_and_head(bs: [u8]) -> (bool, Option<u64>) {
         {
             return (false, head_pos)
         }
-        if head_pos.is_none()
-            && b1 == 'h'
-            && eq_ci_range(bs, lt + 1u64, lt + 5u64, "head")
-            && (bs[lt + 5u64] == '>' || is_html_ws(bs[lt + 5u64]))
-        {
-            if find_tag_close(bs, lt + 5u64) is .Some(gt) {
-                head_pos = .Some(gt + 1u64)
-            }
+        if head_pos.is_none() {
+            head_pos = match_head_open_at(bs, lt, b1, mut dp_ran, mut dp_head_lt, mut dp_head_gt)
         }
         i = lt + 1u64
     }

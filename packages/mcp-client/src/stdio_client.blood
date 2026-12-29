@@ -8,6 +8,7 @@ pub linear struct McpStdioClient {
     priv child: std.sys.IoChild
     priv next_id: u64
     priv timeout_ms: u64
+    priv session_deadline_ns: u64
     priv max_output_bytes: u64
     priv server_protocol_version: str
     priv read_buf: std.bytes.Bytes
@@ -78,6 +79,7 @@ priv fn read_line_bounds_within(
     mut client: McpStdioClient,
     deadline_ns: u64,
 ) -> Result<(u64, u64, u64), str> needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= deadline_ns { return .Err("MCP request timed out") }
     if find_buffered_line_bounds(client.read_buf, client.read_pos, client.read_pos, client.max_output_bytes)? is .Some(bounds) {
         return .Ok(bounds)
     }
@@ -104,6 +106,7 @@ priv fn read_line_bounds_within(
                 return .Err("MCP stdout read failed")
             }
         }
+        if std.sys.Clock.now() >= deadline_ns { return .Err("MCP request timed out") }
         if n == 0u64 {
             return .Err("MCP server disconnected")
         }
@@ -204,6 +207,12 @@ priv fn deadline_from_now(timeout_ms: u64) -> u64 needs { std.sys.Clock } {
     if add > U64_MAX - now { U64_MAX } else { now + add }
 }
 
+priv fn request_deadline(client: McpStdioClient) -> Result<u64, str> needs { std.sys.Clock } {
+    if client.session_deadline_ns == 0u64 { return .Ok(deadline_from_now(client.timeout_ms)) }
+    if std.sys.Clock.now() >= client.session_deadline_ns { return .Err("MCP request timed out") }
+    .Ok(client.session_deadline_ns)
+}
+
 priv fn alloc_request_id(mut client: McpStdioClient) -> u64 {
     let id = client.next_id
     client.next_id = id + 1u64
@@ -231,6 +240,27 @@ pub fn McpStdioClient.open_with_info(
     policy: bloodkit.proc.ProcPolicy,
     info: McpClientInfo,
 ) -> Result<McpStdioClient, str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    open_client(program, args, policy, info, false)
+}
+
+/// Use one timeout budget for the handshake and all later requests.
+/// Open a fresh session for each independent operation.
+pub fn McpStdioClient.open_session(
+    program: str,
+    args: [str],
+    policy: bloodkit.proc.ProcPolicy,
+    info: McpClientInfo,
+) -> Result<McpStdioClient, str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
+    open_client(program, args, policy, info, true)
+}
+
+priv fn open_client(
+    program: str,
+    args: [str],
+    policy: bloodkit.proc.ProcPolicy,
+    info: McpClientInfo,
+    session: bool,
+) -> Result<McpStdioClient, str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } {
     let _ = validate_client_info(info)?
     let _ = bloodkit.proc.validate_command(policy, program, args)?
     let vars = std.sys.Env.vars()
@@ -252,17 +282,18 @@ pub fn McpStdioClient.open_with_info(
     let .Ok(child) = move spawned else {
         return .Err("failed to spawn MCP server: ${program}")
     }
+    let deadline_ns = deadline_from_now(timeout_ms)
     let client = McpStdioClient {
         child: move child,
         next_id: 2u64,
         timeout_ms,
+        session_deadline_ns: if session { deadline_ns } else { 0u64 },
         max_output_bytes,
         server_protocol_version: "",
         read_buf: std.bytes.Bytes.with_capacity(4096u64),
         read_pos: 0u64,
         closed: false,
     }
-    let deadline_ns = deadline_from_now(timeout_ms)
     let init_req = encode_init_request(1u64, info)
     let proto_ver = match exchange_init(mut client, init_req, 1u64, deadline_ns) {
         .Ok(pv) => pv
@@ -270,6 +301,10 @@ pub fn McpStdioClient.open_with_info(
             McpStdioClient.close(move client)
             return .Err(err)
         }
+    }
+    if std.sys.Clock.now() >= deadline_ns {
+        McpStdioClient.close(move client)
+        return .Err("MCP request timed out")
     }
     if write_rpc_line(mut client, encode_initialized_notification()) is .Err(err) {
         McpStdioClient.close(move client)
@@ -292,7 +327,7 @@ pub fn McpStdioClient.list_tools(
         return .Err("MCP client is closed")
     }
     let id = alloc_request_id(mut client)
-    let deadline_ns = deadline_from_now(client.timeout_ms)
+    let deadline_ns = request_deadline(client)?
     let req = encode_tools_list_request(id)
     exchange_tools_list(mut client, req, id, deadline_ns)
 }
@@ -310,7 +345,7 @@ pub fn McpStdioClient.call_tool(
     let _ = validate_tool_name(name)?
     let norm_args = validate_and_normalize_args_json(args_json, client.max_output_bytes)?
     let id = alloc_request_id(mut client)
-    let deadline_ns = deadline_from_now(client.timeout_ms)
+    let deadline_ns = request_deadline(client)?
     let req = encode_tools_call_request(id, name, norm_args)
     exchange_call_tool(mut client, req, id, deadline_ns)
 }

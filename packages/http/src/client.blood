@@ -4,11 +4,112 @@ namespace bloodkit.http
 // SSRF-Safe HTTP/1.1 + Native Blood TLS (HTTPS) Client, Chunked, Brotli/Gzip & Redirects
 // ---------------------------------------------------------------------------
 
+priv fn header_list_has(headers: [HttpHeader], lower_name: str) -> bool {
+    for h in headers {
+        if ascii_lower_str(h.name.trim()) == lower_name { return true }
+    }
+    false
+}
+
 pub fn response_header(res: ClientResponse, lower_name: str) -> str {
     for h in res.headers {
         if h.name == lower_name { return h.value.clone() }
     }
     ""
+}
+
+priv fn validate_client_method(method: str) -> Result<str, str> {
+    if has_crlf_or_nul(method) {
+        return .Err("invalid HTTP request method")
+    }
+    let m = method.trim()
+    let bs: [u8] = m
+    if !range_is_upper_alpha(bs, 0u64, bs.len) {
+        return .Err("invalid HTTP request method")
+    }
+    .Ok(m)
+}
+
+priv fn is_valid_wire_path(path: str) -> bool {
+    let bs: [u8] = path
+    if bs.len == 0u64 || bs[0u64] != '/' { return false }
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == '#' { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_forbidden_client_header(name: str) -> bool {
+    if is_forbidden_framing_header(name) { return true }
+    let bs: [u8] = name
+    bs.len == 4u64 && eq_ci_range(bs, 0u64, 4u64, "host")
+}
+
+priv fn build_client_request_wire_bytes(
+    method: str,
+    parsed: ParsedClientUrl,
+    body: str,
+    opts: ClientOptions,
+) -> Result<std.bytes.Bytes, str> {
+    let clean_method = validate_client_method(method)?
+    if !is_valid_wire_path(parsed.path) {
+        return .Err("rejected invalid or CRLF-injected client request path")
+    }
+    let hb: [u8] = parsed.host_header
+    if hb.len == 0u64 || has_forbidden_authority_byte(hb, 0u64, hb.len) {
+        return .Err("rejected invalid or CRLF-injected client Host header")
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 320u64)
+    out.push_str(clean_method)
+    out.push_byte(' ')
+    out.push_str(parsed.path)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(parsed.host_header)
+    out.push_str(if opts.keep_alive {
+        "\r\nUser-Agent: bloodkit-http/0.1\r\nConnection: keep-alive\r\n"
+    } else {
+        "\r\nUser-Agent: bloodkit-http/0.1\r\nConnection: close\r\n"
+    })
+    if !header_list_has(opts.headers.view_of(), "accept-encoding") {
+        out.push_str("Accept-Encoding: br, gzip, deflate\r\n")
+    }
+    if !body.is_empty() || is_mutating_method(clean_method) {
+        out.push_str("Content-Length: ")
+        out.push_u64(body.len())
+        out.push_str("\r\n")
+    }
+    for h in opts.headers {
+        if !is_valid_header_name(h.name) || !is_valid_header_value(h.value) {
+            return .Err("rejected invalid or CRLF-injected client header")
+        }
+        if is_forbidden_client_header(h.name) {
+            return .Err("rejected forbidden Host or framing client header")
+        }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() { out.push_str(body) }
+    .Ok(move out)
+}
+
+pub fn build_client_request_wire(
+    method: str,
+    parsed: ParsedClientUrl,
+    body: str,
+    opts: ClientOptions,
+) -> Result<str, str> {
+    let out = build_client_request_wire_bytes(method, parsed, body, opts)?
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+pub fn build_client_get_wire(parsed: ParsedClientUrl, opts: ClientOptions) -> Result<str, str> {
+    build_client_request_wire("GET", parsed, "", opts)
 }
 
 priv fn parse_hex_chunk_size(bs: [u8], start: u64, end: u64) -> Result<u64, str> {

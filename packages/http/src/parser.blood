@@ -40,6 +40,7 @@ priv struct ParsedHead {
     fetch_site: str = ""
     auth: str = ""
     cookie: str = ""
+    cookie_buf: Option<std.bytes.Bytes> = .None
     content_type: str = ""
     conn_saw_close: bool = false
     conn_saw_ka: bool = false
@@ -245,8 +246,24 @@ priv fn apply_c_header(
         return
     }
     if nlen == 6u64 && name == "cookie" {
-        if h.cookie.is_empty() { h.cookie = val.clone() }
-        else if !val.is_empty() { h.cookie = "${h.cookie}; ${val}" }
+        if !val.is_empty() {
+            if h.cookie_buf.is_some() {
+                if std.mem.replace(mut h.cookie_buf, .None) is .Some(buf) {
+                    buf.push_str("; ")
+                    buf.push_str(val)
+                    h.cookie_buf = .Some(move buf)
+                }
+            } else if h.cookie.is_empty() {
+                h.cookie = val.clone()
+            } else {
+                let buf = std.bytes.Bytes.with_capacity(std.num.max(256u64, h.cookie.len() + 2u64 + val.len()))
+                buf.push_str(h.cookie)
+                buf.push_str("; ")
+                buf.push_str(val)
+                h.cookie = ""
+                h.cookie_buf = .Some(move buf)
+            }
+        }
     }
 }
 
@@ -396,6 +413,10 @@ priv fn connection_wants_keep_alive(version: str, saw_close: bool, saw_ka: bool)
 @inline
 priv fn parsed_head_to_http_head(move h: ParsedHead) -> HttpHead {
     let ka = connection_wants_keep_alive(h.version, h.conn_saw_close, h.conn_saw_ka)
+    let cookie_header = match move h.cookie_buf {
+        .Some(buf) => std.bytes.Bytes.into_str_lossy(move buf)
+        .None => h.cookie
+    }
     HttpHead {
         method: h.method,
         path: h.path,
@@ -406,7 +427,7 @@ priv fn parsed_head_to_http_head(move h: ParsedHead) -> HttpHead {
         referer: h.referer,
         fetch_site: h.fetch_site,
         auth_header: h.auth,
-        cookie_header: h.cookie,
+        cookie_header: move cookie_header,
         content_type: h.content_type,
         content_length: h.content_length,
         expect_100: h.expect_100,

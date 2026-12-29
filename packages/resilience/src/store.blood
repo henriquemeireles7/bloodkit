@@ -80,7 +80,16 @@ priv fn val_i64(v: bsqlite.OwnedVal) -> i64 {
     }
 }
 
+priv fn has_resilience_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query(
+        "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('bk_idempotency_keys','idx_bk_idem_exp','bk_rate_limit_hits','idx_bk_rl_bucket_ts')",
+    )?
+    if rs.rows.is_empty() || rs.rows[0u64].vals.is_empty() { return false }
+    val_i64(rs.rows[0u64].vals[0u64]) == 4i64
+}
+
 priv fn init_resilience_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if has_resilience_schema(mut db)? { return }
     let ddl = """
         CREATE TABLE IF NOT EXISTS bk_idempotency_keys (
             scope TEXT NOT NULL,

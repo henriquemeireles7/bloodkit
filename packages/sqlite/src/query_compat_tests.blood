@@ -1,0 +1,52 @@
+namespace bloodkit.sqlite
+
+test "cl-1a8f: correlated concatenation follows the outer row and preserves NULL" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE t1(id INTEGER PRIMARY KEY, a TEXT)")?
+        let _ = db.exec("CREATE TABLE t2(id INTEGER PRIMARY KEY, b TEXT)")?
+        let _ = db.exec("INSERT INTO t1 VALUES (1,'A'), (2,'B'), (3,'C')")?
+        let _ = db.exec("INSERT INTO t2 VALUES (2,'2'), (1,'1')")?
+
+        let rs = db.query("SELECT a || (SELECT b FROM t2 WHERE t2.id=t1.id) FROM t1 ORDER BY t1.id")?
+        assert rs.rows.len() == 3u64
+        assert row_str(rs.rows[0u64], 0u64) == "A1"
+        assert row_str(rs.rows[1u64], 0u64) == "B2"
+        assert rs.rows[2u64].vals[0u64] is .Null
+    }
+}
+
+test "cl-1a8f: grouped join sums include repeated values and exclude other owners" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE subs(id TEXT PRIMARY KEY, owner TEXT)")?
+        let _ = db.exec("CREATE TABLE ledger(sub_id TEXT, kind TEXT, cents INTEGER)")?
+        let _ = db.exec("INSERT INTO subs VALUES ('a1','a'), ('b1','b'), ('a2','a'), ('a3','a')")?
+        let _ = db.exec("INSERT INTO ledger VALUES ('a1','base',1100), ('b1','base',7200), ('a2','base',250), ('a1','bonus',30), ('a1','held',10000), ('a2','bonus',20), ('a2','bonus',20)")?
+
+        let sql = "SELECT s.id, COALESCE(SUM(l.cents), 0) FROM subs s LEFT JOIN ledger l ON l.sub_id=s.id AND l.kind IN ('base','bonus') WHERE s.owner=? GROUP BY s.id ORDER BY s.id"
+        for indexed in [false, true] {
+            if indexed { let _ = db.exec("CREATE INDEX amounts ON ledger(sub_id,kind,cents)")? }
+            let rs = db.query_params(sql, [sql_text("a")])?
+            assert rs.rows.len() == 3u64
+            assert row_str(rs.rows[0u64], 0u64) == "a1" && rs.rows[0u64].vals[1u64] is .Int(1130)
+            assert row_str(rs.rows[1u64], 0u64) == "a2" && rs.rows[1u64].vals[1u64] is .Int(290)
+            assert row_str(rs.rows[2u64], 0u64) == "a3" && rs.rows[2u64].vals[1u64] is .Int(0)
+        }
+    }
+}
+
+test "cl-70d2: a scoped database trigger accepts the first row and aborts the next" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE x (n INTEGER)")?
+        let _ = db.exec("CREATE TRIGGER t BEFORE INSERT ON x WHEN (SELECT COUNT(*) FROM x) > 0 BEGIN SELECT RAISE(ABORT,'no'); END")?
+        let _ = db.exec("INSERT INTO x VALUES (1)")?
+        assert (try db.exec("INSERT INTO x VALUES (2)")) is .Err(.Constraint)
+        let rs = db.query("SELECT n FROM x")?
+        assert rs.rows.len() == 1u64 && rs.rows[0u64].vals[0u64] is .Int(1)
+    }
+}

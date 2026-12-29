@@ -1,199 +1,5 @@
 namespace bloodkit.mcp_client
 
-
-// ---------------------------------------------------------------------------
-// Single-Pass Fast Byte Scanner for Canonical JSON-RPC 2.0 Responses
-// (Falls back cleanly to strict std.json.Cursor on any non-canonical frame)
-// ---------------------------------------------------------------------------
-
-@inline
-priv fn match_lit_at(bs: [u8], pos: u64, end: u64, lit: str) -> Option<u64> {
-    let lb: [u8] = lit
-    if end - pos < lb.len { return .None }
-    if std.bytes.eq(bs[pos..(pos + lb.len)], lb) { .Some(pos + lb.len) } else { .None }
-}
-
-priv fn scan_plain_str_fast(bs: [u8], pos: u64, end: u64) -> Option<(u64, u64, u64)> {
-    if pos >= end || bs[pos] != '"' { return .None }
-    let i = pos + 1u64
-    while i < end {
-        let b = bs[i]
-        if b == '"' { return .Some((pos + 1u64, i, i + 1u64)) }
-        if b == '\\' || b < 32u8 || b == 127u8 || b >= 128u8 { return .None }
-        i += 1u64
-    }
-    .None
-}
-
-priv fn scan_u64_exact(bs: [u8], pos: u64, end: u64, want: u64) -> Option<u64> {
-    if pos >= end { return .None }
-    let b0 = bs[pos]
-    if b0 < '0' || b0 > '9' { return .None }
-    if b0 == '0' {
-        if pos + 1u64 < end && bs[pos + 1u64] >= '0' && bs[pos + 1u64] <= '9' { return .None }
-        return if want == 0u64 { .Some(pos + 1u64) } else { .None }
-    }
-    let acc: u64 = 0u64
-    let i = pos
-    while i < end {
-        let b = bs[i]
-        if b < '0' || b > '9' { break }
-        if i - pos >= 19u64 { return .None }
-        acc = acc * 10u64 + (b - '0').to_u64()
-        i += 1u64
-    }
-    if acc == want { .Some(i) } else { .None }
-}
-
-priv fn skip_ascii_ws(bs: [u8], pos: u64, end: u64) -> u64 {
-    let i = pos
-    while i < end && (bs[i] == ' ' || bs[i] == '\t') { i += 1u64 }
-    i
-}
-
-priv fn scan_fast_json_lit_or_int(bs: [u8], pos: u64, end: u64) -> Option<u64> {
-    if pos >= end { return .None }
-    let b = bs[pos]
-    if b == 't' { return match_lit_at(bs, pos, end, "true") }
-    if b == 'f' { return match_lit_at(bs, pos, end, "false") }
-    if b == 'n' { return match_lit_at(bs, pos, end, "null") }
-    let i = if b == '-' { pos + 1u64 } else { pos }
-    if i >= end || bs[i] < '0' || bs[i] > '9' { return .None }
-    if bs[i] == '0' {
-        let next = i + 1u64
-        if next < end && bs[next] >= '0' && bs[next] <= '9' { return .None }
-        return .Some(next)
-    }
-    while i < end && bs[i] >= '0' && bs[i] <= '9' { i += 1u64 }
-    .Some(i)
-}
-
-priv fn scan_valid_ascii_value(bs: [u8], pos: u64, end: u64, depth: u64) -> Option<u64> {
-    if depth > 16u64 || pos >= end { return .None }
-    let b = bs[pos]
-    if b == '"' {
-        if scan_plain_str_fast(bs, pos, end) is .Some((_, _, after)) { return .Some(after) }
-        return .None
-    }
-    if b == '{' { return scan_valid_ascii_object_depth(bs, pos, end, depth + 1u64) }
-    if b == '[' { return scan_valid_ascii_array_depth(bs, pos, end, depth + 1u64) }
-    scan_fast_json_lit_or_int(bs, pos, end)
-}
-
-priv fn scan_valid_ascii_array_depth(bs: [u8], pos: u64, end: u64, depth: u64) -> Option<u64> {
-    let i = skip_ascii_ws(bs, pos + 1u64, end)
-    if i < end && bs[i] == ']' { return .Some(i + 1u64) }
-    while i < end {
-        let .Some(after_v) = scan_valid_ascii_value(bs, i, end, depth) else { return .None }
-        let next = skip_ascii_ws(bs, after_v, end)
-        if next >= end { return .None }
-        if bs[next] == ']' { return .Some(next + 1u64) }
-        if bs[next] != ',' { return .None }
-        i = skip_ascii_ws(bs, next + 1u64, end)
-    }
-    .None
-}
-
-priv fn scan_valid_ascii_object_depth(bs: [u8], pos: u64, end: u64, depth: u64) -> Option<u64> {
-    if pos >= end || bs[pos] != '{' || depth > 16u64 { return .None }
-    let i = skip_ascii_ws(bs, pos + 1u64, end)
-    if i < end && bs[i] == '}' { return .Some(i + 1u64) }
-    while i < end {
-        let .Some((_, _, after_k)) = scan_plain_str_fast(bs, i, end) else { return .None }
-        let col = skip_ascii_ws(bs, after_k, end)
-        if col >= end || bs[col] != ':' { return .None }
-        let vs = skip_ascii_ws(bs, col + 1u64, end)
-        let .Some(after_v) = scan_valid_ascii_value(bs, vs, end, depth) else { return .None }
-        let next = skip_ascii_ws(bs, after_v, end)
-        if next >= end { return .None }
-        if bs[next] == '}' { return .Some(next + 1u64) }
-        if bs[next] != ',' { return .None }
-        i = skip_ascii_ws(bs, next + 1u64, end)
-    }
-    .None
-}
-
-priv fn scan_valid_ascii_object(bs: [u8], pos: u64, end: u64) -> Option<u64> {
-    scan_valid_ascii_object_depth(bs, pos, end, 0u64)
-}
-
-priv fn try_fast_result_bounds(bs: [u8], s: u64, e: u64, expected_id: u64) -> Option<(u64, u64)> {
-    let .Some(p1) = match_lit_at(bs, s, e, "{\"jsonrpc\":\"2.0\",\"id\":") else { return .None }
-    let .Some(p2) = scan_u64_exact(bs, p1, e, expected_id) else { return .None }
-    let .Some(res_s) = match_lit_at(bs, p2, e, ",\"result\":") else { return .None }
-    if res_s >= e || bs[res_s] != '{' || bs[e - 1u64] != '}' { return .None }
-    let res_e = e - 1u64
-    if res_e <= res_s + 1u64 { return .None }
-    .Some((res_s, res_e))
-}
-
-priv fn try_fast_call_tool_result(bs: [u8], rs: u64, re: u64) -> Option<McpCallResult> {
-    let .Some(p1) = match_lit_at(bs, rs, re, "{\"content\":[{\"type\":\"text\",\"text\":") else { return .None }
-    let .Some((ts, te, p2)) = scan_plain_str_fast(bs, p1, re) else { return .None }
-    let .Some(p3) = match_lit_at(bs, p2, re, "}]") else { return .None }
-    let is_error = if p3 + 1u64 == re && bs[p3] == '}' {
-        false
-    } else if match_lit_at(bs, p3, re, ",\"isError\":false}") == .Some(re) {
-        false
-    } else if match_lit_at(bs, p3, re, ",\"isError\":true}") == .Some(re) {
-        true
-    } else {
-        return .None
-    }
-    .Some(McpCallResult {
-        text: std.text.from_utf8_lossy(bs[ts..te]),
-        is_error,
-        raw_result_json: std.text.from_utf8_lossy(bs[rs..re]),
-    })
-}
-
-priv fn scan_fast_tool_entry(bs: [u8], pos: u64, lim: u64) -> Option<(McpToolInfo, u64)> {
-    let .Some(p1) = match_lit_at(bs, pos, lim, "{\"name\":") else { return .None }
-    let .Some((ns, ne, p2)) = scan_plain_str_fast(bs, p1, lim) else { return .None }
-    if !validate_tool_name_bytes(bs, ns, ne) { return .None }
-    let .Some(p3) = match_lit_at(bs, p2, lim, ",\"description\":") else { return .None }
-    let .Some((ds, de, p4)) = scan_plain_str_fast(bs, p3, lim) else { return .None }
-    let .Some(p5) = match_lit_at(bs, p4, lim, ",\"inputSchema\":") else { return .None }
-    let .Some(schema_end) = scan_valid_ascii_object(bs, p5, lim) else { return .None }
-    let end_obj = if schema_end < lim && bs[schema_end] == '}' {
-        schema_end + 1u64
-    } else if match_lit_at(bs, schema_end, lim, ",\"annotations\":") is .Some(ann_s) {
-        let .Some(ann_e) = scan_valid_ascii_object(bs, ann_s, lim) else { return .None }
-        if ann_e >= lim || bs[ann_e] != '}' { return .None }
-        ann_e + 1u64
-    } else {
-        return .None
-    }
-    .Some((
-        McpToolInfo {
-            name: std.text.from_utf8_lossy(bs[ns..ne]),
-            description: std.text.from_utf8_lossy(bs[ds..de]),
-            input_schema_json: std.text.from_utf8_lossy(bs[p5..schema_end]),
-        },
-        end_obj,
-    ))
-}
-
-priv fn try_fast_tools_list_result(bs: [u8], rs: u64, re: u64) -> Option<Vec<McpToolInfo>> {
-    let .Some(p0) = match_lit_at(bs, rs, re, "{\"tools\":[") else { return .None }
-    if re < p0 + 2u64 || bs[re - 2u64] != ']' || bs[re - 1u64] != '}' { return .None }
-    let lim = re - 2u64
-    let out = Vec.with_capacity<McpToolInfo>(8u64)
-    let i = p0
-    while i < lim {
-        if out.len() >= MAX_MCP_TOOLS { return .None }
-        let .Some((info, next_i)) = scan_fast_tool_entry(bs, i, lim) else { return .None }
-        for existing in out {
-            if existing.name == info.name { return .None }
-        }
-        out.push(move info)
-        if next_i == lim { return .Some(move out) }
-        if bs[next_i] != ',' { return .None }
-        i = next_i + 1u64
-    }
-    if i == lim { .Some(move out) } else { .None }
-}
-
 // ---------------------------------------------------------------------------
 // Strict std.json.Cursor JSON-RPC 2.0 Response & Payload Parsers (Fallback)
 // ---------------------------------------------------------------------------
@@ -348,6 +154,7 @@ priv struct ToolFieldAcc {
     seen_name: bool = false
     desc: str = ""
     schema_json: str = "{}"
+    seen_schema: bool = false
 }
 
 priv fn parse_tool_description_val(val: std.json.Cursor) -> Result<str, str> {
@@ -381,6 +188,8 @@ priv fn apply_tool_field(mut acc: ToolFieldAcc, f: std.json.Field) -> Option<str
         return .None
     }
     if f.key_eq("inputSchema") {
+        if acc.seen_schema { return .Some("duplicate MCP inputSchema") }
+        acc.seen_schema = true
         match parse_tool_schema_val(f.value) {
             .Ok(sc) => acc.schema_json = move sc
             .Err(e) => return .Some(e)
@@ -403,6 +212,7 @@ priv fn parse_single_tool_cursor(tool_cur: std.json.Cursor) -> Result<McpToolInf
     .Ok(McpToolInfo {
         name: move acc.name,
         description: move acc.desc,
+        has_input_schema: acc.seen_schema,
         input_schema_json: move acc.schema_json,
     })
 }

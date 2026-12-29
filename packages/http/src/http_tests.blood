@@ -4,6 +4,13 @@ namespace bloodkit.http
 // Comprehensive Unit, Loopback TCP, Keep-Alive, SSE & Security PoC Tests
 // ---------------------------------------------------------------------------
 
+test "cl-4ddf: redirect and client errors keep their reason phrase on the wire" {
+    assert encode_response(json_response(303u16, "{}")).starts_with("HTTP/1.1 303 See Other\r\n")
+    assert encode_response(json_response(402u16, "{}")).starts_with("HTTP/1.1 402 Payment Required\r\n")
+    assert encode_response(json_response(410u16, "{}")).starts_with("HTTP/1.1 410 Gone\r\n")
+    assert encode_response(json_response(415u16, "{}")).starts_with("HTTP/1.1 415 Unsupported Media Type\r\n")
+}
+
 test "bootstrap bloodkit.http package_name and default security headers" {
     assert package_name() == "bloodkit.http"
     assert DEFAULT_SEC_HEADERS.contains("X-Content-Type-Options: nosniff")
@@ -609,4 +616,35 @@ test "cl-38e8: url_encode RFC 3986 percent-encoding and url_decode round-trip" {
         let enc = url_encode(s)
         assert url_decode(enc) == s
     }
+}
+
+test "parser: lazy cookie_buf preserves exact Cookie concatenation for 0, 1, empty, and 4500 headers" {
+    let r0 = parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    assert r0 is .Ok(q0) && q0.cookie_header == ""
+
+    let r_empty = parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: \r\n\r\n")
+    assert r_empty is .Ok(qe) && qe.cookie_header == ""
+
+    let r_e1 = parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: \r\nCookie: a=1\r\nCookie: \r\n\r\n")
+    assert r_e1 is .Ok(qe1) && qe1.cookie_header == "a=1"
+
+    let r_mix = parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: a=1\r\nCookie: \r\nCookie: b=2\r\nCookie: \r\nCookie: c=3\r\n\r\n")
+    assert r_mix is .Ok(qm) && qm.cookie_header == "a=1; b=2; c=3"
+
+    // 60 KiB request with 4,500 Cookie headers stays O(N) and byte-exact
+    let raw = std.bytes.Bytes.with_capacity(60_000u64)
+    let want = std.bytes.Bytes.with_capacity(23_000u64)
+    raw.push_str("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+    let i: u64 = 0u64
+    while i < 4_500u64 {
+        raw.push_str("Cookie: a=1\r\n")
+        if i > 0u64 { want.push_str("; ") }
+        want.push_str("a=1")
+        i += 1u64
+    }
+    raw.push_str("\r\n")
+    let raw_str = std.bytes.Bytes.into_str_lossy(move raw)
+    let want_str = std.bytes.Bytes.into_str_lossy(move want)
+    let res = parse_request_with_limits(raw_str, 65_536u64, 1_048_576u64)
+    assert res is .Ok(req) && req.headers.len() == 4_501u64 && req.cookie_header == want_str
 }

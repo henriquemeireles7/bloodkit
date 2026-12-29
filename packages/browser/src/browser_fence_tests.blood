@@ -356,3 +356,110 @@ test "live fenced Tier-1 pipeline: redirect-hop SSRF/TLS fence, offline file:// 
         assert esc_pay.tier_used is .Tier2Chromium && esc_pay.escalation is .AuthOrSessionRequired && !esc_pay.tier1_attempted
     }
 }
+
+priv fn scan_base_and_head_ref(bs: [u8]) -> (bool, Option<u64>) {
+    let n = bs.len
+    let head_pos: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, '<')
+        if lt + 5u64 >= n { break }
+        let b1 = lower_b(bs[lt + 1u64])
+        if b1 == 'b' && eq_ci_range(bs, lt + 1u64, lt + 5u64, "base") && is_html_ws(bs[lt + 5u64]) {
+            return (true, head_pos)
+        }
+        if head_pos.is_some()
+            && b1 == '/'
+            && lt + 6u64 < n
+            && eq_ci_range(bs, lt + 2u64, lt + 6u64, "head")
+        {
+            return (false, head_pos)
+        }
+        if head_pos.is_none()
+            && b1 == 'h'
+            && eq_ci_range(bs, lt + 1u64, lt + 5u64, "head")
+            && (bs[lt + 5u64] == '>' || is_html_ws(bs[lt + 5u64]))
+        {
+            if find_tag_close(bs, lt + 5u64) is .Some(gt) {
+                head_pos = .Some(gt + 1u64)
+            }
+        }
+        i = lt + 1u64
+    }
+    (false, head_pos)
+}
+
+test "tier1 fence: O(N) backward DP scan_base_and_head exact parity across quotes, base, </head>, fuzz, and 64 KiB DoS" {
+    let edges: [str; 14] = [
+        "<head \"<head>",
+        "<head '<head 'a'>",
+        "<head \"<head title='</head>'><base href='x'>",
+        "<head \"<base href='x'><head>",
+        "<head \"</head><head><base href='x'>",
+        "<head \"<head \"<head 'x'\"y\">",
+        "<HEAD\tattr=\"a>b'c\"><title>ok</title></HEAD>",
+        "<head 'unclosed<head \"also\" unclosed<head\n>",
+        "<head 'a'<head 'b'<head 'c'>",
+        "<head \"a\"<base href=\"/\">",
+        "<header><head \"</head><head >",
+        "<head <head <head ",
+        "<head",
+        "<head><base href=\"https://a.example/\">",
+    ]
+    for sample in edges {
+        let bs: [u8] = sample
+        assert scan_base_and_head(bs) == scan_base_and_head_ref(bs)
+    }
+
+    // Deterministic fuzz corpus exercising arbitrary quote/tag interleavings
+    let toks: [str; 12] = [
+        "<head ", "<head>", "<HEAD\t", "<head 'a'", "\"", "'", ">",
+        "<base ", "</head>", "<header>", "a=1 ", "<",
+    ]
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15u64
+    let case_idx: u64 = 0u64
+    while case_idx < 250u64 {
+        let buf = std.bytes.Bytes.with_capacity(128u64)
+        seed = (seed ^ (seed >> 12u64)) + 0x517c_c1b7u64
+        let count = 2u64 + (seed % 14u64)
+        let k: u64 = 0u64
+        while k < count {
+            seed = (seed ^ (seed << 7u64)) ^ (seed >> 9u64) ^ (k + case_idx + 1u64)
+            buf.push_str(toks[seed % 12u64])
+            k += 1u64
+        }
+        let s = std.bytes.Bytes.into_str_lossy(move buf)
+        let bs: [u8] = s
+        assert scan_base_and_head(bs) == scan_base_and_head_ref(bs)
+        case_idx += 1u64
+    }
+
+    // 64 KiB adversarial unclosed <head inputs stay linear and produce exact output
+    let inject_wrap = "<head><base href=\"https://example.org/p\"></head>"
+    let inject_base = "<base href=\"https://example.org/p\">"
+    let u_buf = std.bytes.Bytes.with_capacity(65_600u64)
+    let u: u64 = 0u64
+    while u < 10_922u64 { u_buf.push_str("<head "); u += 1u64 }
+    let unclosed_64k = std.bytes.Bytes.into_str_lossy(move u_buf)
+    let out_u = prepare_fenced_html(unclosed_64k, "https://example.org/p", false)
+    assert out_u.starts_with("${inject_wrap}<head ")
+    assert out_u.len() == unclosed_64k.len() + inject_wrap.len()
+
+    let q_buf = std.bytes.Bytes.with_capacity(65_600u64)
+    let q: u64 = 0u64
+    while q < 7_281u64 { q_buf.push_str("<head 'a'"); q += 1u64 }
+    q_buf.push_str("'>")
+    let quoted_64k = std.bytes.Bytes.into_str_lossy(move q_buf)
+    let out_q = prepare_fenced_html(quoted_64k, "https://example.org/p", false)
+    assert out_q.starts_with("${inject_wrap}<head 'a'")
+    assert out_q.len() == quoted_64k.len() + inject_wrap.len()
+
+    let c_buf = std.bytes.Bytes.with_capacity(65_600u64)
+    let c: u64 = 0u64
+    while c < 8_191u64 { c_buf.push_str("<head 'a"); c += 1u64 }
+    c_buf.push_str("'>")
+    let closed_tail_64k = std.bytes.Bytes.into_str_lossy(move c_buf)
+    let out_c = prepare_fenced_html(closed_tail_64k, "https://example.org/p", false)
+    assert out_c.ends_with("'>${inject_base}")
+    assert out_c.len() == closed_tail_64k.len() + inject_base.len()
+}

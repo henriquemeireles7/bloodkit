@@ -201,7 +201,7 @@ test "extract_bytes and extract_file fail closed on traversal, secrets, and over
         assert extract_file("../etc/passwd", 4096u64).is_err()
         assert extract_file("/tmp/../etc/passwd", 4096u64).is_err()
         assert extract_file("bad\0path.txt", 4096u64).is_err()
-        assert extract_file("/home/user/.env", 4096u64).is_err()
+        assert extract_file("/tmp/bloodkit-test/.env", 4096u64).is_err()
 
         let tmp = std.r#test.TempDir.with_prefix("bk-extract-test-")?
         let dir_path = tmp.path().clone()

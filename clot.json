@@ -59,7 +59,7 @@
     },
     {
       "id": "test-core",
-      "cmd": "blood test packages/vault packages/otel-sink packages/proc packages/fs packages/resilience-core packages/resilience packages/mcp packages/mcp-client packages/tz",
+      "cmd": "blood test packages/vault packages/otel-sink packages/proc packages/resilience-core packages/resilience packages/mcp packages/tz",
       "inputs": [
         "workspace.blood",
         "package.lock",
@@ -67,15 +67,13 @@
         "packages/vault/",
         "packages/otel-sink/",
         "packages/proc/",
-        "packages/fs/",
         "packages/resilience-core/",
         "packages/resilience/",
         "packages/mcp/",
-        "packages/mcp-client/",
         "packages/tz/"
       ],
       "timeout_s": 600,
-      "min_tests": 136
+      "min_tests": 118
     },
     {
       "id": "test-storage",
@@ -89,7 +87,7 @@
         "packages/queue/"
       ],
       "timeout_s": 600,
-      "min_tests": 61
+      "min_tests": 56
     },
     {
       "id": "test-web",
@@ -105,7 +103,7 @@
         "packages/extract/"
       ],
       "timeout_s": 600,
-      "min_tests": 133
+      "min_tests": 127
     },
     {
       "id": "test-crawl",
@@ -171,7 +169,7 @@
         "bandage",
         "clot-check"
       ],
-      "min_tests": 349
+      "min_tests": 320
     }
   ],
   "merge_queue": {

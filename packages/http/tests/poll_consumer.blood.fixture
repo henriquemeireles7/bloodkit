@@ -1,0 +1,54 @@
+namespace poll_consumer
+
+// Both wrappers must allow an external handler to use Clock and a tick to use Net.
+pub fn unbounded(listener: std.os.Fd, cfg: bloodkit.http.ServerConfig, mut state: std.os.Fd) -> bloodkit.http.ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    bloodkit.http.serve_poll_loop_ctx_async(
+        listener, cfg, mut state,
+        |_c, head| bloodkit.http.default_head_guard(head, cfg),
+        |mut _state, move _req, _id| {
+            let _ = std.sys.Clock.now()
+            .Reply(bloodkit.http.text_response(200u16, "ok"))
+        },
+        |mut _state, mut hub| {
+            let _ = hub.is_peer_alive(bloodkit.http.DeferredId { raw: 0u64 })
+        }, 10i64,
+    )
+}
+
+pub fn bounded(listener: std.os.Fd, cfg: bloodkit.http.ServerConfig) -> bloodkit.http.ServeStats needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    let pending = bloodkit.http.DeferredId { raw: 0u64 }
+    bloodkit.http.serve_poll_loop_ctx_async_bounded(
+        listener, cfg, 1u64, mut pending,
+        |_c, head| bloodkit.http.default_head_guard(head, cfg),
+        |mut job, move _req, id| {
+            let _ = std.sys.Clock.now()
+            job = id
+            .Defer
+        },
+        |mut job, mut hub| {
+            if hub.is_peer_alive(job) {
+                assert hub.complete(job, bloodkit.http.text_response(200u16, "done"))
+            }
+        }, 10i64,
+    )
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let (listener, port) = try { bloodkit.http.bind_listener("127.0.0.1", 0u16)? } catch { _ => { assert false; return } }
+        defer std.sys.Net.close_quiet(move listener)
+        let cfg = bloodkit.http.ServerConfig { port: port }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${port}\n"))
+        if !std.os.args().is_empty() {
+            // A second listener gives us a linear context with a real ownership obligation.
+            let (state, _) = try { bloodkit.http.bind_listener("127.0.0.1", 0u16)? } catch { _ => { assert false; return } }
+            defer std.sys.Net.close_quiet(move state)
+            let _ = provide { std.sys.Poll.Live } { unbounded(listener, cfg, mut state) }
+            return
+        }
+        let stats = provide { std.sys.Poll.Live } {
+            bounded(listener, cfg)
+        }
+        assert stats.served == 1u64
+    }
+}

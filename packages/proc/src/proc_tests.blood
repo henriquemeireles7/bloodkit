@@ -548,7 +548,7 @@ test "cl-4460: live spawn_detached and spawn_detached_env return immediately wit
 priv fn make_bench_host_env() -> Vec<(str, str)> {
     [
         ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
-        ("HOME", "/home/user"),
+        ("HOME", "/tmp/bloodkit-test/home"),
         ("USER", "user"),
         ("LOGNAME", "user"),
         ("SHELL", "/bin/bash"),
@@ -558,22 +558,22 @@ priv fn make_bench_host_env() -> Vec<(str, str)> {
         ("TZ", "UTC"),
         ("TMPDIR", "/tmp"),
         ("XDG_RUNTIME_DIR", "/run/user/1000"),
-        ("XDG_CONFIG_HOME", "/home/user/.config"),
-        ("XDG_CACHE_HOME", "/home/user/.cache"),
-        ("XDG_DATA_HOME", "/home/user/.local/share"),
+        ("XDG_CONFIG_HOME", "/tmp/bloodkit-test/.config"),
+        ("XDG_CACHE_HOME", "/tmp/bloodkit-test/.cache"),
+        ("XDG_DATA_HOME", "/tmp/bloodkit-test/.local/share"),
         ("EDITOR", "vim"),
         ("PAGER", "less"),
         ("COLORTERM", "truecolor"),
-        ("PWD", "/home/user/workspace/project"),
-        ("OLDPWD", "/home/user/workspace"),
+        ("PWD", "/tmp/bloodkit-test/workspace/project"),
+        ("OLDPWD", "/tmp/bloodkit-test/workspace"),
         ("SHLVL", "2"),
         ("HOSTNAME", "fleet-node-01"),
         ("ARCH", "x86_64"),
         ("RUST_LOG", "info"),
         ("BLOOD_JOBS", "4"),
-        ("BLOOD_CACHE_DIR", "/home/user/.cache/blood"),
-        ("CARGO_HOME", "/home/user/.cargo"),
-        ("GOPATH", "/home/user/go"),
+        ("BLOOD_CACHE_DIR", "/tmp/bloodkit-test/.cache/blood"),
+        ("CARGO_HOME", "/tmp/bloodkit-test/.cargo"),
+        ("GOPATH", "/tmp/bloodkit-test/go"),
         ("GZIP", "-6"),
         ("NO_COLOR", "1"),
         ("CI", "true"),
@@ -622,13 +622,13 @@ test "bench: merge_env_pairs and validate_command hot path" {
         let pol = ProcPolicy {
             allowed_bins: ["ssh", "rsync", "git", "blood", "printenv"],
             allow_leading_dash_args: true,
-            cwd: "/home/user/workspace/project",
+            cwd: "/tmp/bloodkit-test/workspace/project",
         }
         let args: Vec<str> = [
             "-az", "--checksum", "--delete",
             "--exclude=.git/", "--exclude=target/", "--exclude=build/",
-            "-e", "ssh -i /home/user/.ssh/id_ed25519 -o BatchMode=yes",
-            "/home/user/workspace/project/", "fleet@10.0.0.2:/srv/work/project/",
+            "-e", "ssh -i /tmp/bloodkit-test/.ssh/id_ed25519 -o BatchMode=yes",
+            "/tmp/bloodkit-test/workspace/project/", "fleet@10.0.0.2:/srv/work/project/",
         ]
 
         // Warmup

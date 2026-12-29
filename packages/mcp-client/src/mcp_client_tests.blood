@@ -12,6 +12,7 @@ priv fn mock_mcp_server_script() -> str {
     b.push_str("  case \"$$line\" in\n")
     b.push_str("    *'\"method\":\"notifications/'*) continue ;;\n")
     b.push_str("    *'\"method\":\"initialize\"'*)\n")
+    b.push_str("  if [ \"$$mode\" = \"delayed\" ]; then sleep 0.30; fi\n")
     b.push_str("      tmp=\"$${line#*\\\"id\\\":}\"\n")
     b.push_str("      id=\"$${tmp%%,*}\"\n")
     b.push_str("      if [ \"$$mode\" = \"bad_proto\" ]; then\n")
@@ -31,6 +32,7 @@ priv fn mock_mcp_server_script() -> str {
     b.push_str("      fi\n")
     b.push_str("      ;;\n")
     b.push_str("    *'\"method\":\"tools/list\"'*)\n")
+    b.push_str("  if [ \"$$mode\" = \"delayed\" ]; then sleep 0.30; fi\n")
     b.push_str("      tmp=\"$${line#*\\\"id\\\":}\"\n")
     b.push_str("      id=\"$${tmp%%,*}\"\n")
     b.push_str("      if [ \"$$mode\" = \"dup_tools\" ]; then\n")
@@ -40,6 +42,7 @@ priv fn mock_mcp_server_script() -> str {
     b.push_str("      fi\n")
     b.push_str("      ;;\n")
     b.push_str("    *'\"method\":\"tools/call\"'*)\n")
+    b.push_str("  if [ \"$$mode\" = \"delayed\" ]; then sleep 0.65; fi\n")
     b.push_str("      tmp=\"$${line#*\\\"id\\\":}\"\n")
     b.push_str("      id=\"$${tmp%%,*}\"\n")
     b.push_str("      case \"$$line\" in\n")
@@ -426,101 +429,41 @@ test "cl-92d4: live handshake edge cases (multi-notify init, bad protocol, bad j
     }
 }
 
-test "bench: mcp_client framing, response parsing, and live stdio round-trip" {
+test "cl-8115: keep schema presence on both tool descriptor paths" {
+    let .Ok(ts) = parse_tools_list_result_str(r#"{"tools":[{"name":"implicit"},{"name":"explicit","inputSchema":{}}]}"#) else { assert false; return }
+    assert ts.len() == 2u64
+    assert !ts[0u64].has_input_schema && ts[0u64].input_schema_json == "{}"
+    assert ts[1u64].has_input_schema && ts[1u64].input_schema_json == "{}"
+    let raw: [u8] = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fast","description":"d","inputSchema":{}}]}}"#
+    let .Ok(.Tools(tools)) = parse_tools_list_frame_bytes(raw, 2u64) else { assert false; return }
+    assert tools[0u64].has_input_schema
+    assert parse_tools_list_result_str(r#"{"tools":[{"name":"duplicate","inputSchema":{},"inputSchema":{}}]}"#) is .Err(_)
+}
+
+test "cl-8115: session expires across requests while default client renews" {
     provide { std.sys.Host } {
-        let lb = std.text.Builder.with_capacity(1024u64)
-        lb.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[")
-        lb.push_str("{\"name\":\"t0\",\"description\":\"Tool zero\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}},")
-        lb.push_str("{\"name\":\"t1\",\"description\":\"Tool one\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}}}},")
-        lb.push_str("{\"name\":\"t2\",\"description\":\"Tool two\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}},")
-        lb.push_str("{\"name\":\"t3\",\"description\":\"Tool three\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}},")
-        lb.push_str("{\"name\":\"t4\",\"description\":\"Tool four\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}},")
-        lb.push_str("{\"name\":\"t5\",\"description\":\"Tool five\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}}")
-        lb.push_str("]}}")
-        let list_frame = lb.finish()
-        let call_frame = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"result payload from mcp tool execution\"}],\"isError\":false}}"
-        let args_str = "{\"query\":\"bloodkit\",\"limit\":25,\"exact\":true}"
-
-        let iters: u64 = 2_000u64
-        let list_samples: Vec<u64> = []
-        let call_samples: Vec<u64> = []
-        let enc_samples: Vec<u64> = []
-        let acc: u64 = 0u64
-
-        let list_bs: [u8] = list_frame
-        let call_bs: [u8] = call_frame
-
-        // Warmup
-        let w: u64 = 0u64
-        while w < 200u64 {
-            if parse_tools_list_frame_bytes(list_bs, 2u64) is .Ok(.Tools(ts)) { acc += ts.len() }
-            if parse_call_tool_frame_bytes(call_bs, 3u64) is .Ok(.CallResult(r)) { acc += r.text.len() }
-            w += 1u64
-        }
-
-        let s: u64 = 0u64
-        while s < 5u64 {
-            let t0 = std.sys.Clock.now()
-            let i: u64 = 0u64
-            while i < iters {
-                if parse_tools_list_frame_bytes(list_bs, 2u64) is .Ok(.Tools(ts)) { acc += ts.len() }
-                i += 1u64
-            }
-            list_samples.push((std.sys.Clock.now() - t0) / iters)
-
-            let t1 = std.sys.Clock.now()
-            let j: u64 = 0u64
-            while j < iters {
-                if parse_call_tool_frame_bytes(call_bs, 3u64) is .Ok(.CallResult(r)) { acc += r.text.len() }
-                j += 1u64
-            }
-            call_samples.push((std.sys.Clock.now() - t1) / iters)
-
-            let t2 = std.sys.Clock.now()
-            let k: u64 = 0u64
-            while k < iters {
-                if validate_and_normalize_args_json(args_str, 65_536u64) is .Ok(na) {
-                    let line = encode_tools_call_request(3u64, "search_docs", na)
-                    acc += line.len()
-                }
-                k += 1u64
-            }
-            enc_samples.push((std.sys.Clock.now() - t2) / iters)
-            s += 1u64
-        }
-
-        // Live stdio round-trip benchmark (20 sequential calls on warm subprocess)
-        let script = write_mock_server("bench")
+        let script = write_mock_server("budget")
         defer remove_file_quiet(script)
-        let pol = bloodkit.proc.ProcPolicy {
-            allowed_bins: [script.clone()],
-            timeout_ms: 5_000u64,
-            max_output_bytes: 65_536u64,
-        }
-        let .Ok(client) = move McpStdioClient.open(script, ["normal"], pol) else {
+        let pol = bloodkit.proc.ProcPolicy { allowed_bins: [script.clone()], timeout_ms: 1000u64 }
+        let .Ok(client) = move McpStdioClient.open_session(script, ["delayed"], pol, McpClientInfo {}) else {
             assert false
             return
         }
-        let t_live = std.sys.Clock.now()
-        let c: u64 = 0u64
-        while c < 20u64 {
-            let .Ok(res) = client.call_tool("echo", "{\"i\":1}") else {
-                McpStdioClient.close(move client)
-                assert false
-                return
-            }
-            acc += res.text.len()
-            c += 1u64
-        }
-        let live_us = (std.sys.Clock.now() - t_live) / 20_000u64
+        let listed = client.list_tools()
+        let call = client.call_tool("echo", "{}")
+        let expired = client.list_tools()
         McpStdioClient.close(move client)
-
-        let list_med = median5(mut list_samples)
-        let call_med = median5(mut call_samples)
-        let enc_med = median5(mut enc_samples)
-        std.sys.Stdio.eprintln(
-            "BENCH cl-92d4 median5: parse_tools_list_6=${list_med} ns/op | parse_call_result=${call_med} ns/op | validate_encode_call=${enc_med} ns/op | live_stdio_rt=${live_us} us/call",
-        )
-        assert acc > 0u64
+        assert listed is .Ok(_)
+        assert call is .Err(msg) && msg.contains("timed out")
+        assert expired is .Err(reason) && reason.contains("timed out")
+        let .Ok(other) = move McpStdioClient.open(script, ["delayed"], pol) else {
+            assert false
+            return
+        }
+        let listing = other.list_tools()
+        let echo = other.call_tool("echo", "{}")
+        McpStdioClient.close(move other)
+        assert listing is .Ok(_)
+        assert echo is .Ok(res) && res.text == "echo-ok-id-3"
     }
 }
