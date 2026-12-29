@@ -1,17 +1,17 @@
 # bloodkit
 
-[![Release v0.3.0](https://img.shields.io/badge/release-v0.3.0-dc1f3a)](https://github.com/henriquemeireles7/bloodkit/releases/tag/v0.3.0)
+[![Release v0.3.1](https://img.shields.io/badge/release-v0.3.1-dc1f3a)](https://github.com/henriquemeireles7/bloodkit/releases/tag/v0.3.1)
 ![Blood 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)
-![14 Packages](https://img.shields.io/badge/packages-14-18191b)
+![19 Packages](https://img.shields.io/badge/packages-19-18191b)
 [![License: MIT](https://img.shields.io/badge/license-MIT-18191b)](LICENSE)
 
 Battle-tested, zero-bloat native [Blood](https://blood-lang.org) (`0.0.23`, pinned via [`blood-toolchain.toml`](blood-toolchain.toml)) runtime and I/O libraries shared across `bloodbot`, `freewill`, `getzeny`, and external Blood applications.
 
 Pure zero-I/O validators (`caps: []`) live in [`clot.lib`](https://github.com/henriquemeireles7/clot); `bloodkit` provides the hardened `.Net`, `.Fs`, `.Process`, and SQLite runtime layer on top.
 
-## Install (`v0.3.0`)
+## Install (`v0.3.1`)
 
-Add the packages you need to `package.blood`, pinned to tag `v0.3.0`:
+Add the packages you need to `package.blood`, pinned to tag `v0.3.1`:
 
 ```blood
 Package {
@@ -22,9 +22,9 @@ Package {
     caps: [.Fs, .Stdio, .Clock, .Net, .Random, .Scheduler]
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "bloodkit.http", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.3.0", path: "packages/http" }, caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
-        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.3.0", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
-        Dep { name: "bloodkit.mcp", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.3.0", path: "packages/mcp" }, caps: [.Stdio] }
+        Dep { name: "bloodkit.http", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.3.1", path: "packages/http" }, caps: [.Net, .Clock, .Random, .Scheduler, .Fs] }
+        Dep { name: "bloodkit.sqlite", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.3.1", path: "packages/sqlite" }, caps: [.Fs, .Clock, .Random, .Stdio] }
+        Dep { name: "bloodkit.mcp", source: .Git { url: "https://github.com/henriquemeireles7/bloodkit.git", tag: "v0.3.1", path: "packages/mcp" }, caps: [.Stdio] }
     ]
 }
 ```
@@ -118,15 +118,20 @@ pub fn run_mcp() needs { std.sys.Stdio } {
 
 | Package | Path | Capabilities | Scope |
 |---|---|---|---|
-| `bloodkit.http` | `packages/http` | `[.Net, .Clock, .Random, .Scheduler, .Fs]` | Hardened HTTP/1.1 + Keep-Alive + SSE + `Poll` server (`serve_loop_with_stats`, `serve_poll_loop_ctx`, `HttpResponse.body_bytes`), SSRF-safe client, non-blocking `ResponseReadBuf`, RFC 3986 `url_encode`/`url_decode` |
-| `bloodkit.sqlite` | `packages/sqlite` | `[.Fs, .Clock, .Random, .Stdio]` | Hardened `bsqlite` WAL + `synchronous=NORMAL` + `temp_store=MEMORY` + `user_version` migrations + `with_immediate_tx` / `PreparedTx` + strict nullable `row_opt_i64` + FTS5 + batch inserts + random `SipKey` |
+| `bloodkit.http` | `packages/http` | `[.Net, .Clock, .Random, .Scheduler, .Fs]` | Hardened HTTP/1.1 + Keep-Alive + SSE + `Poll` server (`serve_loop_with_stats`, `serve_poll_loop_ctx`, pre-body head guards, async deferrals, per-response CSP), IPv6/`NetworkPolicy` SSRF-safe & streaming TLS/SSE client, `WireOptions`, HMAC webhook verifier, `url_encode`/`url_encode_form` |
+| `bloodkit.sqlite` | `packages/sqlite` | `[.Fs, .Clock, .Random, .Stdio]` | Hardened `bsqlite` WAL + `open_wal_db_trusted` + `open_memory_image` + `user_version` & tracked-table migrations + scoped nested transactions + `clot.lib.sqlguard` readonly guard + FTS5 + batch inserts + random `SipKey` |
 | `bloodkit.mcp` | `packages/mcp` | `[.Stdio]` | High-speed stdio & Streamable HTTP (`POST /mcp`, bearer auth, per-call tool filter) JSON-RPC 2.0 MCP server + typed tool registry + Four-Stops money-gate middleware + OTel spans |
-| `bloodkit.proc` | `packages/proc` | `[.Fs, .Env, .Process, .Clock]` | Sandboxed subprocess runner (`run_sandboxed_env`, `spawn_detached`, `scrub_child_env`, allowlist, signal exit codes, arg validation, timeout/kill, RSS measurement) |
-| `bloodkit.vault` | `packages/vault` | `[.Fs, .Random]` | Authenticated encryption at rest + `0600` file vault + fast secret & log-line redaction (`redact_secrets`, `redact_log_lines`) |
-| `bloodkit.otel_sink` | `packages/otel-sink` | `[.Fs, .Clock, .Random]` | Rotating JSONL OTel writer, batch reader, and fast p50/p95/p99 rollup engine (`freewill.otel.v1` compatible) |
+| `bloodkit.mcp_client` | `packages/mcp-client` | `[.Stdio, .Fs, .Env, .Process, .Clock]` | Hardened linear `McpStdioClient` (`open`, `list_tools`, `call_tool`, `close`) with `bloodkit.proc` allowlist & env scrubbing, buffered JSON-RPC framing, timeouts, and output caps |
+| `bloodkit.proc` | `packages/proc` | `[.Fs, .Env, .Process, .Clock]` | Sandboxed subprocess runner (`run_sandboxed_env`, `run_sandboxed_many` worker pool, `scrubbed_command`, `spawn_detached`, `resolve_in_root` symlink-safe path jail, `scrub_child_env`, signal exit codes, RSS measurement) |
+| `bloodkit.fs` | `packages/fs` | `[.Fs, .Env, .Random]` | Validated `TMPDIR` resolver (`temp_dir`, `temp_path`, `temp_path_in`), 128-bit CSPRNG suffixes, and linear `O_CREAT\|O_EXCL` `0600` `TempFile` & recursive `TempDir` cleanup guards |
+| `bloodkit.vault` | `packages/vault` | `[.Fs, .Random]` | Authenticated encryption at rest + `0600` file vault + fast secret & log-line redaction (`redact_secrets_with`, typed markers, key=value & custom prefix redaction) |
+| `bloodkit.otel_sink` | `packages/otel-sink` | `[.Fs, .Clock, .Random]` | Rotating JSONL OTel writer, canonical `freewill.otel.v1` schema, W3C `traceparent` parser, SSRF-fenced HTTP batch push sink, and fast p50/p95/p99 rollups |
 | `bloodkit.browser` | `packages/browser` | `[.Fs, .Env, .Stdio, .Clock, .Process, .Net, .Random, .Scheduler]` | Pure native Blood CDP browser engine (`DevToolsActivePort` launcher, fenced SSRF guard with binary subresources, `[ref=e1]` ARIA tree formatter, LCS snapshot diff, isolated profiles, zero-leak secret fill) |
-| `bloodkit.visual` | `packages/visual` | `[.Fs]` | Native PNG IHDR/CRC/pixel-diff, WCAG 2.2 AA contrast checker, and viewport QA harness |
-| `bloodkit.resilience` | `packages/resilience` | `[.Clock, .Fs, .Random, .Stdio]` | Persistent rate limiter, bounded-LRU `KeyedSlidingWindow`, exponential backoff + jitter retry runner, `Retry-After` parser, circuit breaker, and idempotency key store |
+| `bloodkit.color` | `packages/color` | `[]` | Zero-capability (`wasm32`-safe) sRGB hex parser, relative luminance, and WCAG 2.2 AA/AAA contrast math |
+| `bloodkit.tz` | `packages/tz` | `[]` | Zero-capability full 598-zone IANA timezone & DST converter (`local_to_utc`, `utc_to_local`, Northern & Southern Hemisphere rules, gap/overlap policies) |
+| `bloodkit.visual` | `packages/visual` | `[.Fs]` | Native PNG IHDR/CRC inspection, `encode_png_rgba` RGBA8 PNG encoder, pixel-diff, WCAG 2.2 AA contrast checker, and viewport QA harness |
+| `bloodkit.resilience_core` | `packages/resilience-core` | `[]` | Zero-capability `CircuitBreaker`, `TokenBucket`, bounded-LRU `KeyedSlidingWindow` (`peek`/`clear`), and `Retry-After` parser |
+| `bloodkit.resilience` | `packages/resilience` | `[.Clock, .Fs, .Random, .Stdio]` | Persistent SQLite-backed rate limiter, exponential backoff + jitter retry runner, idempotency key store, and re-exports of `bloodkit.resilience_core` |
 | `bloodkit.extract` | `packages/extract` | `[.Fs]` | Native PDF, DOCX, PPTX, XLSX, and HTML document extraction to clean text/Markdown |
 | `bloodkit.search` | `packages/search` | `[.Fs, .Clock, .Random, .Stdio]` | SQLite FTS5 BM25 full-text search index with fast term-union queries |
 | `bloodkit.queue` | `packages/queue` | `[.Fs, .Clock, .Random, .Stdio]` | Persistent SQLite job queue with leases, retries, dead-letter tracking, and indexed pruning |
