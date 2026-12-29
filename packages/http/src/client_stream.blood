@@ -371,8 +371,8 @@ priv fn stream_head_header(head: StreamResponseHead, lower_name: str) -> str {
 
 priv fn with_default_stream_headers(opts: ClientOptions, sse: bool) -> ClientOptions {
     let out = opts.clone()
-    if !header_list_has(out.headers.view_of(), "accept-encoding") {
-        out.headers.push(HttpHeader { name: "Accept-Encoding", value: "identity" })
+    if out.accept_encoding == .Some(DEFAULT_ACCEPT_ENCODING) && !header_list_has(out.headers.view_of(), "accept-encoding") {
+        out.accept_encoding = .Some("identity")
     }
     if sse && !header_list_has(out.headers.view_of(), "accept") {
         out.headers.push(HttpHeader { name: "Accept", value: "text/event-stream" })

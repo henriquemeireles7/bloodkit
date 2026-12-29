@@ -132,11 +132,34 @@ pub enum NetworkPolicy {
     PrivateLan,
 }
 
+pub const DEFAULT_ACCEPT_ENCODING: str = "br, gzip, deflate"
+
+/// Options controlling HTTP/1.1 client wire framing (`Connection` and default `Accept-Encoding`).
+@derive(Eq, Show)
+pub struct WireOptions {
+    pub keep_alive: bool = false
+    pub accept_encoding: Option<str> = .Some(DEFAULT_ACCEPT_ENCODING)
+}
+
+pub fn WireOptions.default() -> WireOptions {
+    WireOptions {}
+}
+
+/// Wire options for streaming / proxy callers: configures `Connection` keep-alive and leaves
+/// `Accept-Encoding` unset unless explicitly supplied in request headers.
+pub fn WireOptions.streaming(keep_alive: bool) -> WireOptions {
+    WireOptions {
+        keep_alive: keep_alive,
+        accept_encoding: .None,
+    }
+}
+
 @derive(Eq, Show)
 pub struct ClientOptions {
     pub allow_loopback: bool = false
     pub network_policy: NetworkPolicy = .PublicOnly
     pub keep_alive: bool = false
+    pub accept_encoding: Option<str> = .Some(DEFAULT_ACCEPT_ENCODING)
     pub timeout_ms: i64 = 5_000i64
     pub max_response_bytes: u64 = 4_194_304u64
     pub max_redirects: u64 = 5u64
@@ -230,13 +253,28 @@ pub fn has_crlf_or_nul(s: str) -> bool {
     bytes_have_crlf_or_nul(bs)
 }
 
+/// RFC 9110 `tchar` ASCII lookup table (1 = valid token char, 0 = forbidden).
+priv const HTTP_TCHAR_LUT: [u8; 128] = [
+    // 0..31: CTLs
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 32..47: SP ! " # $ % & ' ( ) * + , - . /
+    0u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 0u8,
+    // 48..63: 0..9 : ; < = > ?
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79: @ A..O
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 80..95: P..Z [ \ ] ^ _
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 1u8,
+    // 96..111: ` a..o
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 112..127: p..z { | } ~ DEL
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8,
+]
+
 @inline
 priv fn is_http_tchar(b: u8) -> bool {
-    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
-        return true
-    }
-    b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*'
-        || b == '+' || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+    b < 128u8 && HTTP_TCHAR_LUT[b.to_u64()] != 0u8
 }
 
 @inline

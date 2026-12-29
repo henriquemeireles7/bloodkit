@@ -1,0 +1,231 @@
+namespace bloodkit.http
+
+// ---------------------------------------------------------------------------
+// Tests & Benchmarks for cl-d475 (`WireOptions` & `build_client_request_wire_with`)
+// ---------------------------------------------------------------------------
+
+priv fn test_wire_parsed() -> ParsedClientUrl {
+    ParsedClientUrl {
+        scheme: "http",
+        host: "127.0.0.1",
+        port: 11434u16,
+        path: "/v1/chat/completions",
+        host_header: "127.0.0.1:11434",
+    }
+}
+
+test "cl-d475: WireOptions defaults, keep-alive, accept_encoding None/custom, and ClientOptions parity" {
+    let parsed = test_wire_parsed()
+    let empty_hdrs: Vec<HttpHeader> = []
+
+    // 1) WireOptions.default() matches legacy build_client_request_wire byte-for-byte
+    let def = WireOptions.default()
+    assert !def.keep_alive && def.accept_encoding == .Some("br, gzip, deflate")
+    let w_def = build_client_request_wire_with("GET", parsed.clone(), "", empty_hdrs.view_of(), def)
+    let w_legacy = build_client_request_wire("GET", parsed.clone(), "", ClientOptions {})
+    assert w_def is .Ok(d1) && w_legacy is .Ok(l1) && d1 == l1
+        && d1.contains("Connection: close\r\n")
+        && d1.contains("Accept-Encoding: br, gzip, deflate\r\n")
+        && !d1.contains("Content-Length:")
+
+    // 2) keep_alive: true with default accept_encoding
+    let w_ka = build_client_request_wire_with(
+        "POST",
+        parsed.clone(),
+        "{\"model\":\"llama3\"}",
+        empty_hdrs.view_of(),
+        WireOptions { keep_alive: true },
+    )
+    assert w_ka is .Ok(ka)
+        && ka.starts_with("POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:11434\r\n")
+        && ka.contains("Connection: keep-alive\r\n")
+        && ka.contains("Accept-Encoding: br, gzip, deflate\r\n")
+        && ka.contains("Content-Length: 18\r\n")
+        && ka.ends_with("\r\n\r\n{\"model\":\"llama3\"}")
+
+    // 3) WireOptions.streaming(false) & WireOptions.streaming(true) omit Accept-Encoding completely
+    let s_close = WireOptions.streaming(false)
+    assert !s_close.keep_alive && s_close.accept_encoding is .None
+    let w_sc = build_client_request_wire_with("POST", parsed.clone(), "{}", empty_hdrs.view_of(), s_close)
+    assert w_sc is .Ok(sc)
+        && sc.contains("Connection: close\r\n")
+        && !sc.contains("Accept-Encoding")
+        && sc.contains("Content-Length: 2\r\n")
+
+    let s_ka = WireOptions.streaming(true)
+    assert s_ka.keep_alive && s_ka.accept_encoding is .None
+    let hdrs_llm: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Authorization", value: "Bearer tok-123" },
+    ]
+    let w_sk = build_client_request_wire_with("POST", parsed.clone(), "{}", hdrs_llm.view_of(), s_ka)
+    assert w_sk is .Ok(sk)
+        && sk.contains("Connection: keep-alive\r\n")
+        && !sk.contains("Accept-Encoding")
+        && sk.contains("Content-Type: application/json\r\n")
+        && sk.contains("Authorization: Bearer tok-123\r\n")
+
+    // 4) Custom accept_encoding: .Some("identity")
+    let w_id = build_client_request_wire_with(
+        "GET",
+        parsed.clone(),
+        "",
+        empty_hdrs.view_of(),
+        WireOptions { keep_alive: false, accept_encoding: .Some("identity") },
+    )
+    assert w_id is .Ok(id_wire)
+        && id_wire.contains("Accept-Encoding: identity\r\n")
+        && !id_wire.contains("br, gzip, deflate")
+
+    // 5) ClientOptions.accept_encoding wires through identically
+    let w_co_none = build_client_request_wire(
+        "POST",
+        parsed.clone(),
+        "hi",
+        ClientOptions { keep_alive: true, accept_encoding: .None },
+    )
+    assert w_co_none is .Ok(cn)
+        && cn.contains("Connection: keep-alive\r\n")
+        && !cn.contains("Accept-Encoding")
+        && cn.contains("Content-Length: 2\r\n")
+
+    // 6) Edge cases: empty-body POST emits Content-Length: 0, HEAD omits it, trimmed method works,
+    // and with_default_stream_headers respects explicit ClientOptions.accept_encoding: .None
+    let w_post0 = build_client_request_wire_with("POST", parsed.clone(), "", empty_hdrs.view_of(), WireOptions.streaming(false))
+    assert w_post0 is .Ok(p0) && p0.contains("Content-Length: 0\r\n") && !p0.contains("Accept-Encoding")
+    let w_head = build_client_request_wire_with("HEAD", parsed.clone(), "", empty_hdrs.view_of(), WireOptions.streaming(true))
+    assert w_head is .Ok(hd) && !hd.contains("Content-Length:") && hd.contains("Connection: keep-alive\r\n")
+    let w_trim = build_client_request_wire_with(" GET ", parsed.clone(), "", empty_hdrs.view_of(), WireOptions.default())
+    assert w_trim is .Ok(tr) && tr.starts_with("GET /v1/chat/completions HTTP/1.1\r\n")
+
+    let st_def = with_default_stream_headers(ClientOptions {}, false)
+    assert st_def.accept_encoding == .Some("identity")
+    let st_none = with_default_stream_headers(ClientOptions { accept_encoding: .None }, true)
+    assert st_none.accept_encoding is .None && header_list_has(st_none.headers.view_of(), "accept")
+}
+
+test "cl-d475: caller Accept-Encoding override (case-insensitive) and fail-closed injection/framing guards" {
+    let parsed = test_wire_parsed()
+    let empty_hdrs: Vec<HttpHeader> = []
+
+    // 1) Caller-supplied Accept-Encoding overrides WireOptions.accept_encoding without duplication
+    let override_hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "accept-encoding", value: "gzip" },
+        HttpHeader { name: "X-Trace", value: "abc" },
+    ]
+    let w_ov = build_client_request_wire_with("GET", parsed.clone(), "", override_hdrs.view_of(), WireOptions.default())
+    assert w_ov is .Ok(ov)
+        && ov.contains("accept-encoding: gzip\r\n")
+        && !ov.contains("Accept-Encoding: br, gzip, deflate")
+        && ov.contains("X-Trace: abc\r\n")
+
+    // Also works when WireOptions.accept_encoding is .None (caller header still emitted)
+    let w_ov2 = build_client_request_wire_with("GET", parsed.clone(), "", override_hdrs.view_of(), WireOptions.streaming(true))
+    assert w_ov2 is .Ok(ov2) && ov2.contains("accept-encoding: gzip\r\n") && ov2.contains("Connection: keep-alive\r\n")
+
+    // 2) Mixed-case caller ACCEPT-ENCODING also suppresses default
+    let upper_hdrs: Vec<HttpHeader> = [HttpHeader { name: "ACCEPT-ENCODING", value: "identity" }]
+    let w_up = build_client_request_wire_with("GET", parsed.clone(), "", upper_hdrs.view_of(), WireOptions.default())
+    assert w_up is .Ok(up) && up.contains("ACCEPT-ENCODING: identity\r\n") && !up.contains("br, gzip, deflate")
+
+    // 3) Fail-closed CRLF / LF / NUL / DEL rejection in WireOptions.accept_encoding (even if caller also sets Accept-Encoding!)
+    let bad_aes: Vec<str> = [
+        "gzip\r\nX-Injected: 1",
+        "gzip\nX-Injected: 1",
+        "gzip\rX-Injected: 1",
+        "gzip\0bad",
+        "gzip\x7fbad",
+    ]
+    for bad_ae in bad_aes {
+        let bad_wire = WireOptions { keep_alive: false, accept_encoding: .Some(bad_ae.clone()) }
+        assert build_client_request_wire_with("GET", parsed.clone(), "", empty_hdrs.view_of(), bad_wire.clone()) is .Err(_)
+        assert build_client_request_wire_with("GET", parsed.clone(), "", override_hdrs.view_of(), bad_wire) is .Err(_)
+    }
+
+    // 4) Forbidden framing & Host headers rejected fail-closed
+    let forbidden: Vec<HttpHeader> = [
+        HttpHeader { name: "Host", value: "evil.com" },
+        HttpHeader { name: "host", value: "evil.com" },
+        HttpHeader { name: "Transfer-Encoding", value: "chunked" },
+        HttpHeader { name: "Content-Length", value: "0" },
+        HttpHeader { name: "Connection", value: "keep-alive" },
+        HttpHeader { name: "Keep-Alive", value: "timeout=5" },
+        HttpHeader { name: "TE", value: "trailers" },
+        HttpHeader { name: "Upgrade", value: "h2c" },
+        HttpHeader { name: "Proxy-Connection", value: "keep-alive" },
+    ]
+    for fh in forbidden {
+        let one: Vec<HttpHeader> = [fh.clone()]
+        assert build_client_request_wire_with("POST", parsed.clone(), "x", one.view_of(), WireOptions.streaming(true)) is .Err(_)
+    }
+
+    // 5) Header name/value CRLF/NUL injection & invalid method/path/host rejected
+    let crlf_h: Vec<HttpHeader> = [HttpHeader { name: "X-Ok", value: "val\r\nX-Evil: 1" }]
+    assert build_client_request_wire_with("POST", parsed.clone(), "x", crlf_h.view_of(), WireOptions.streaming(true)) is .Err(_)
+    assert build_client_request_wire_with("POST\r\n", parsed.clone(), "x", empty_hdrs.view_of(), WireOptions.streaming(true)) is .Err(_)
+    let bad_p = parsed.clone()
+    bad_p.path = "/v1\r\nX: 1"
+    assert build_client_request_wire_with("POST", bad_p, "x", empty_hdrs.view_of(), WireOptions.streaming(true)) is .Err(_)
+    let bad_h = parsed
+    bad_h.host_header = "127.0.0.1\r\nX: 1"
+    assert build_client_request_wire_with("POST", bad_h, "x", empty_hdrs.view_of(), WireOptions.streaming(true)) is .Err(_)
+}
+
+priv fn bench_wire_report() -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let parsed = test_wire_parsed()
+    let empty_hdrs: Vec<HttpHeader> = []
+    let llm_hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Authorization", value: "Bearer sk-ant-bench-0123456789abcdef0123456789abcdef" },
+        HttpHeader { name: "X-Request-Id", value: "req_0196e8c7f123456789abcdef" },
+        HttpHeader { name: "Accept", value: "text/event-stream" },
+    ]
+    let override_hdrs: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Authorization", value: "Bearer sk-ant-bench-0123456789abcdef0123456789abcdef" },
+        HttpHeader { name: "Accept-Encoding", value: "identity" },
+        HttpHeader { name: "X-Request-Id", value: "req_0196e8c7f123456789abcdef" },
+    ]
+    let body = "{\"model\":\"llama3.2\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello from openvein router benchmark payload with realistic JSON size for HTTP wire serialization testing.\"}]}"
+    let rounds: u64 = 50_000u64
+    let acc: u64 = 0u64
+
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < rounds {
+        if build_client_request_wire_with("GET", parsed, "", empty_hdrs.view_of(), WireOptions.default()) is .Ok(w) {
+            acc += w.len()
+        }
+        i += 1u64
+    }
+    let get_default_ns = std.sys.Clock.now() - t0
+
+    let t1 = std.sys.Clock.now()
+    i = 0u64
+    while i < rounds {
+        if build_client_request_wire_with("POST", parsed, body, llm_hdrs.view_of(), WireOptions.streaming(true)) is .Ok(w) {
+            acc += w.len()
+        }
+        i += 1u64
+    }
+    let post_stream_ns = std.sys.Clock.now() - t1
+
+    let t2 = std.sys.Clock.now()
+    i = 0u64
+    while i < rounds {
+        if build_client_request_wire_with("POST", parsed, body, override_hdrs.view_of(), WireOptions.default()) is .Ok(w) {
+            acc += w.len()
+        }
+        i += 1u64
+    }
+    let post_override_ns = std.sys.Clock.now() - t2
+
+    std.sys.Stdio.eprintln("BENCH wire_builder calls=${rounds} get_default_ns=${get_default_ns} post_stream_ns=${post_stream_ns} post_override_ns=${post_override_ns}")
+    acc > 0u64
+}
+
+test "bench: build_client_request_wire_with throughput" {
+    provide { std.sys.Host } {
+        assert bench_wire_report()
+    }
+}
