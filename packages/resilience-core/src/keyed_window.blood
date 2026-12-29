@@ -1,4 +1,4 @@
-namespace bloodkit.resilience
+namespace bloodkit.resilience_core
 
 priv const KW_NONE: u32 = 4_294_967_295u32
 priv const KW_MAX_KEYS_CAP: u64 = 4_294_967_294u64
@@ -32,7 +32,6 @@ priv struct KeyedSlot {
     lru_prev: u32
     lru_next: u32
     heap_pos: u32
-    active: bool
 }
 
 pub struct KeyedSlidingWindow {
@@ -41,6 +40,7 @@ pub struct KeyedSlidingWindow {
     pub max_keys: u64
     priv use_slab: bool
     priv slab_stride: u64
+    priv slab_shift: u64
     priv slab_mask: u64
     priv slab: Vec<i64>
     priv dyn_rings: Vec<RingWindow>
@@ -53,12 +53,24 @@ pub struct KeyedSlidingWindow {
     priv active_keys: u64
 }
 
-priv fn next_pow2_u64(v: u64) -> u64 {
+priv fn next_pow2_shift_u64(v: u64) -> (u64, u64) {
     let p: u64 = 1u64
-    while p < v && p < (1u64 << 62u64) {
+    let shift: u64 = 0u64
+    while p < v && shift < 62u64 {
         p = p << 1u64
+        shift += 1u64
     }
-    p
+    (p, shift)
+}
+
+@inline(always)
+priv fn kw_deny_decision(oldest: i64, now_ms: i64, window_ms: i64) -> RateLimitDecision {
+    let wait = remaining_until_i64(oldest, now_ms, window_ms)
+    RateLimitDecision {
+        ok: false,
+        remaining: 0u64,
+        retry_after_ms: if wait > 0i64 { wait } else { 1i64 },
+    }
 }
 
 priv fn ring_new(cap: u64) -> RingWindow {
@@ -129,14 +141,15 @@ pub fn KeyedSlidingWindow.new(limit: u64, window_ms: i64, max_keys: u64) -> Keye
     }
     let init_slots = if cap_keys <= 256u64 { cap_keys } else { 256u64 }
     let use_slab = limit > 0u64 && limit <= KW_MAX_SLAB_LIMIT
-    let stride = if use_slab { next_pow2_u64(limit) } else { 0u64 }
-    let init_slab_len = if use_slab { init_slots * stride } else { 0u64 }
+    let (stride, shift) = if use_slab { next_pow2_shift_u64(limit) } else { (0u64, 0u64) }
+    let init_slab_len = if use_slab { init_slots << shift } else { 0u64 }
     KeyedSlidingWindow {
         limit: limit,
         window_ms: win,
         max_keys: cap_keys,
         use_slab: use_slab,
         slab_stride: stride,
+        slab_shift: shift,
         slab_mask: if stride > 0u64 { stride - 1u64 } else { 0u64 },
         slab: Vec.with_capacity(init_slab_len),
         dyn_rings: Vec.with_capacity(if use_slab { 0u64 } else { init_slots }),
@@ -281,11 +294,10 @@ priv fn kw_sync_tail_ts(mut kw: KeyedSlidingWindow, idx: u64, new_ts: i64) {
     }
 }
 
-priv fn kw_remove_slot(mut kw: KeyedSlidingWindow, idx: u64) {
+@inline
+priv fn kw_free_slot_body(mut kw: KeyedSlidingWindow, idx: u64) {
     kw_lru_unlink(mut kw, idx)
     kw_heap_remove(mut kw, idx)
-    let _ = kw.index.remove(kw.slots[idx].key)
-    kw.slots[idx].active = false
     kw.slots[idx].key = ""
     kw.slots[idx].head = 0u64
     kw.slots[idx].count = 0u64
@@ -296,6 +308,11 @@ priv fn kw_remove_slot(mut kw: KeyedSlidingWindow, idx: u64) {
     }
     kw.free_slots.push(idx)
     if kw.active_keys > 0u64 { kw.active_keys -= 1u64 }
+}
+
+priv fn kw_remove_slot(mut kw: KeyedSlidingWindow, idx: u64) {
+    let _ = kw.index.remove(kw.slots[idx].key)
+    kw_free_slot_body(mut kw, idx)
 }
 
 /// Pops all expired slots (`tail_ts <= cutoff`) from the expiry min-heap in O(k log M),
@@ -334,13 +351,7 @@ priv fn kw_alloc_slot(mut kw: KeyedSlidingWindow, key: str, now_ms: i64) -> u64 
     let idx = if kw.free_slots.len() > 0u64 {
         let popped = kw.free_slots.pop() ?? 0u64
         kw.slots[popped].key = key.clone()
-        kw.slots[popped].head = 0u64
-        kw.slots[popped].count = 0u64
         kw.slots[popped].tail_ts = now_ms
-        kw.slots[popped].lru_prev = KW_NONE
-        kw.slots[popped].lru_next = KW_NONE
-        kw.slots[popped].heap_pos = KW_NONE
-        kw.slots[popped].active = true
         popped
     } else {
         let new_idx = kw.slots.len()
@@ -352,7 +363,6 @@ priv fn kw_alloc_slot(mut kw: KeyedSlidingWindow, key: str, now_ms: i64) -> u64 
             lru_prev: KW_NONE,
             lru_next: KW_NONE,
             heap_pos: KW_NONE,
-            active: true,
         })
         if kw.use_slab {
             kw_append_slab_chunk(mut kw)
@@ -371,7 +381,7 @@ priv fn kw_alloc_slot(mut kw: KeyedSlidingWindow, key: str, now_ms: i64) -> u64 
 @inline
 priv fn kw_eval_slab(mut kw: KeyedSlidingWindow, idx: u64, now_ms: i64) -> RateLimitDecision {
     let cutoff = sat_sub_i64(now_ms, kw.window_ms)
-    let base = idx * kw.slab_stride
+    let base = idx << kw.slab_shift
     let mask = kw.slab_mask
     let head = kw.slots[idx].head
     let count = kw.slots[idx].count
@@ -382,13 +392,7 @@ priv fn kw_eval_slab(mut kw: KeyedSlidingWindow, idx: u64, now_ms: i64) -> RateL
     if count >= kw.limit {
         kw.slots[idx].head = head
         kw.slots[idx].count = count
-        let oldest = kw.slab[base + head]
-        let wait = remaining_until_i64(oldest, now_ms, kw.window_ms)
-        return RateLimitDecision {
-            ok: false,
-            remaining: 0u64,
-            retry_after_ms: if wait > 0i64 { wait } else { 1i64 },
-        }
+        return kw_deny_decision(kw.slab[base + head], now_ms, kw.window_ms)
     }
     if count > 0u64 && now_ms < kw.slab[base + ((head + count - 1u64) & mask)] {
         slab_insert_sorted(mut kw.slab, base, head, count, mask, now_ms)
@@ -419,13 +423,7 @@ priv fn kw_eval_dyn_ring(mut r: RingWindow, limit: u64, window_ms: i64, now_ms: 
     r.head = head
     r.count = count
     if count >= limit {
-        let oldest = r.buf[head]
-        let wait = remaining_until_i64(oldest, now_ms, window_ms)
-        return RateLimitDecision {
-            ok: false,
-            remaining: 0u64,
-            retry_after_ms: if wait > 0i64 { wait } else { 1i64 },
-        }
+        return kw_deny_decision(r.buf[head], now_ms, window_ms)
     }
     if count > mask {
         ring_grow(mut r)
@@ -444,6 +442,77 @@ priv fn kw_eval_dyn_ring(mut r: RingWindow, limit: u64, window_ms: i64, now_ms: 
     }
 }
 
+@inline
+priv fn kw_peek_slab(mut kw: KeyedSlidingWindow, idx: u64, now_ms: i64, cutoff: i64) -> RateLimitDecision {
+    let base = idx << kw.slab_shift
+    let head = kw.slots[idx].head
+    let count = kw.slots[idx].count
+    if count == 0u64 {
+        kw_remove_slot(mut kw, idx)
+        return RateLimitDecision { ok: true, remaining: kw.limit, retry_after_ms: 0i64 }
+    }
+    let oldest = kw.slab[base + head]
+    if oldest <= cutoff {
+        let mask = kw.slab_mask
+        while count > 0u64 && kw.slab[base + head] <= cutoff {
+            head = (head + 1u64) & mask
+            count -= 1u64
+        }
+        if count == 0u64 {
+            kw_remove_slot(mut kw, idx)
+            return RateLimitDecision { ok: true, remaining: kw.limit, retry_after_ms: 0i64 }
+        }
+        kw.slots[idx].head = head
+        kw.slots[idx].count = count
+        oldest = kw.slab[base + head]
+    }
+    if count >= kw.limit {
+        return kw_deny_decision(oldest, now_ms, kw.window_ms)
+    }
+    RateLimitDecision {
+        ok: true,
+        remaining: kw.limit - count,
+        retry_after_ms: 0i64,
+    }
+}
+
+@inline
+priv fn kw_peek_dyn_ring(
+    mut r: RingWindow,
+    limit: u64,
+    window_ms: i64,
+    now_ms: i64,
+    cutoff: i64,
+) -> RateLimitDecision {
+    let count = r.count
+    if count == 0u64 {
+        return RateLimitDecision { ok: true, remaining: limit, retry_after_ms: 0i64 }
+    }
+    let head = r.head
+    let oldest = r.buf[head]
+    if oldest <= cutoff {
+        let mask = r.mask
+        while count > 0u64 && r.buf[head] <= cutoff {
+            head = (head + 1u64) & mask
+            count -= 1u64
+        }
+        r.head = head
+        r.count = count
+        if count == 0u64 {
+            return RateLimitDecision { ok: true, remaining: limit, retry_after_ms: 0i64 }
+        }
+        oldest = r.buf[head]
+    }
+    if count >= limit {
+        return kw_deny_decision(oldest, now_ms, window_ms)
+    }
+    RateLimitDecision {
+        ok: true,
+        remaining: limit - count,
+        retry_after_ms: 0i64,
+    }
+}
+
 /// Evaluates and records a sliding-window hit for `key` at `now_ms`,
 /// bounding tracked keys to `max_keys` via min-heap expiry pruning + O(1) exact LRU eviction.
 @inline
@@ -451,12 +520,22 @@ pub fn KeyedSlidingWindow.allow(mut kw: KeyedSlidingWindow, key: str, now_ms: i6
     if kw.limit == 0u64 {
         return RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: kw.window_ms }
     }
-    let idx = if kw.index.lookup(key) is .Some(found) {
-        kw_lru_touch(mut kw, found)
-        found
-    } else {
-        kw_alloc_slot(mut kw, key, now_ms)
+    let .Some(idx) = kw.index.lookup(key) else {
+        let idx = kw_alloc_slot(mut kw, key, now_ms)
+        if kw.use_slab {
+            kw.slab[idx << kw.slab_shift] = now_ms
+            kw.slots[idx].count = 1u64
+        } else {
+            kw.dyn_rings[idx].buf[0u64] = now_ms
+            kw.dyn_rings[idx].count = 1u64
+        }
+        return RateLimitDecision {
+            ok: true,
+            remaining: kw.limit - 1u64,
+            retry_after_ms: 0i64,
+        }
     }
+    kw_lru_touch(mut kw, idx)
     if kw.use_slab {
         kw_eval_slab(mut kw, idx, now_ms)
     } else {
@@ -468,4 +547,47 @@ pub fn KeyedSlidingWindow.allow(mut kw: KeyedSlidingWindow, key: str, now_ms: i6
         }
         dec
     }
+}
+
+/// Inspects current sliding-window status for `key` at `now_ms` without recording a hit or allocating a slot.
+/// Prunes expired timestamps for present keys and reclaims fully-expired slots automatically.
+@inline
+pub fn KeyedSlidingWindow.peek(mut kw: KeyedSlidingWindow, key: str, now_ms: i64) -> RateLimitDecision {
+    if kw.limit == 0u64 {
+        return RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: kw.window_ms }
+    }
+    if kw.active_keys == 0u64 {
+        return RateLimitDecision { ok: true, remaining: kw.limit, retry_after_ms: 0i64 }
+    }
+    let .Some(idx) = kw.index.lookup(key) else {
+        return RateLimitDecision { ok: true, remaining: kw.limit, retry_after_ms: 0i64 }
+    }
+    let cutoff = sat_sub_i64(now_ms, kw.window_ms)
+    if kw.slots[idx].tail_ts <= cutoff {
+        kw_remove_slot(mut kw, idx)
+        return RateLimitDecision { ok: true, remaining: kw.limit, retry_after_ms: 0i64 }
+    }
+    if kw.use_slab {
+        kw_peek_slab(mut kw, idx, now_ms, cutoff)
+    } else {
+        let dec = kw_peek_dyn_ring(mut kw.dyn_rings[idx], kw.limit, kw.window_ms, now_ms, cutoff)
+        if kw.dyn_rings[idx].count == 0u64 {
+            kw_remove_slot(mut kw, idx)
+        }
+        dec
+    }
+}
+
+/// Removes all tracked sliding-window history for `key` (e.g., resetting a lockout after valid login).
+/// Returns `true` if `key` was present and cleared, or `false` if not tracked.
+@inline
+pub fn KeyedSlidingWindow.clear(mut kw: KeyedSlidingWindow, key: str) -> bool {
+    if kw.active_keys == 0u64 {
+        return false
+    }
+    let .Some(idx) = kw.index.remove(key) else {
+        return false
+    }
+    kw_free_slot_body(mut kw, idx)
+    true
 }

@@ -1,0 +1,301 @@
+namespace bloodkit.resilience_core
+
+test "bootstrap bloodkit.resilience_core package_name and saturating math" {
+    assert package_name() == "bloodkit.resilience_core"
+    let max_i: i64 = 9_223_372_036_854_775_807i64
+    let min_i: i64 = -9_223_372_036_854_775_807i64 - 1i64
+    assert sat_add_i64(max_i, 10i64) == max_i
+    assert sat_add_i64(min_i, -10i64) == min_i
+    assert sat_sub_i64(min_i, 10i64) == min_i
+    assert sat_sub_i64(max_i, -10i64) == max_i
+    assert remaining_until_i64(1000i64, 1400i64, 1000i64) == 600i64
+    assert remaining_until_i64(1000i64, 2000i64, 1000i64) == 0i64
+    assert remaining_until_i64(1000i64, 500i64, 1000i64) == 1500i64
+}
+
+test "resilience_core cap-free TokenBucket, SlidingWindow, CircuitBreaker, backoff, and Retry-After" {
+    let tb = TokenBucket.new(4.0, 2.0, 1000i64)
+    assert tb.allow(1000i64, 3.0)
+    assert !tb.allow(1000i64, 2.0)
+    assert tb.allow(1500i64, 2.0)
+
+    let sw = SlidingWindow.new(2u64, 1000i64)
+    assert sw.check_and_record(100i64)
+    assert sw.check_and_record(200i64)
+    assert !sw.check_and_record(500i64)
+    assert sw.current_count() == 2u64
+    assert sw.check_and_record(1100i64)
+
+    let cb = CircuitBreaker.new(2u32, 3000i64, 1u32)
+    cb.half_open_probe_timeout_ms = 500i64
+    assert cb.state() == .Closed
+    cb.record_failure(1000i64)
+    cb.record_failure(1100i64)
+    assert cb.state() == .Open
+    assert cb.retry_after_ms(2100i64) == 2000i64
+    assert cb.allow_with_info(4100i64) == ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
+    assert cb.state() == .HalfOpen
+    assert !cb.allow_request(4200i64)
+    cb.release_probe()
+    assert cb.allow_request(4201i64)
+    cb.record_success()
+    assert cb.state() == .Closed
+
+    let d = backoff_delay_ms(2u32, 100u64, 5000u64, 99u64)
+    assert d >= 200u64 && d <= 400u64
+
+    assert parse_retry_after_ms("30", 1_000i64, 0u64) == 30_000u64
+    assert retry_after_ms("Wed, 21 Oct 2015 07:28:00 GMT", 1_445_412_420_000i64, 0u64) == 60_000u64
+}
+
+test "cl-af43: KeyedSlidingWindow peek and clear on slab (limit <= 64) for login brute-force lockouts" {
+    let kw = KeyedSlidingWindow.new(3u64, 60_000i64, 3u64)
+
+    // Missing key: peek MUST NOT allocate a slot or mutate active_keys
+    assert kw.peek("alice", 1_000i64) == RateLimitDecision { ok: true, remaining: 3u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 0u64
+    assert !kw.clear("alice")
+
+    // Record 2 failed login attempts, peek must NOT record a 3rd hit
+    assert kw.allow("alice", 1_000i64) == RateLimitDecision { ok: true, remaining: 2u64, retry_after_ms: 0i64 }
+    assert kw.allow("alice", 2_000i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw.peek("alice", 2_500i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw.peek("alice", 2_600i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 1u64
+
+    // 3rd failed login triggers lockout; peek reports locked out with exact retry_after_ms
+    assert kw.allow("alice", 3_000i64) == RateLimitDecision { ok: true, remaining: 0u64, retry_after_ms: 0i64 }
+    // oldest = 1_000 -> 1_000 + 60_000 - 10_000 = 51_000
+    assert kw.peek("alice", 10_000i64) == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 51_000i64 }
+    // Exact boundary 1ms before expiry -> retry_after_ms == 1
+    assert kw.peek("alice", 60_999i64) == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 1i64 }
+
+    // Partial expiry during peek: at 61_000, hit at 1_000 expires; 2_000 and 3_000 remain -> ok, remaining 1
+    assert kw.peek("alice", 61_000i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 1u64
+    // Full expiry during peek: at 63_000 (tail_ts 3_000 <= cutoff 3_000), slot is reclaimed!
+    assert kw.peek("alice", 63_000i64) == RateLimitDecision { ok: true, remaining: 3u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 0u64
+    assert !kw.clear("alice")
+
+    // clear() resets active lockout immediately and returns true once
+    assert kw.allow("bob", 100_000i64).ok
+    assert kw.allow("bob", 100_100i64).ok
+    assert kw.allow("bob", 100_200i64).ok
+    assert !kw.peek("bob", 100_300i64).ok
+    assert kw.key_count() == 1u64
+    assert kw.clear("bob")
+    assert kw.key_count() == 0u64
+    assert !kw.clear("bob")
+    assert kw.peek("bob", 100_300i64) == RateLimitDecision { ok: true, remaining: 3u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 0u64
+
+    // limit == 0 fails closed on peek without allocating slots
+    let kw0 = KeyedSlidingWindow.new(0u64, 5_000i64, 4u64)
+    assert kw0.peek("x", 100i64) == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 5_000i64 }
+    assert kw0.key_count() == 0u64
+    assert !kw0.clear("x")
+}
+
+test "cl-af43: KeyedSlidingWindow peek and clear on dyn_ring (limit > 64) + LRU/heap consistency" {
+    // 1. Dynamic ring path (limit = 70 > 64)
+    let kw_dyn = KeyedSlidingWindow.new(70u64, 1_000i64, 3u64)
+    assert kw_dyn.peek("heavy", 1_000i64) == RateLimitDecision { ok: true, remaining: 70u64, retry_after_ms: 0i64 }
+    assert kw_dyn.key_count() == 0u64
+
+    let i: i64 = 0i64
+    while i < 70i64 {
+        assert kw_dyn.allow("heavy", 1_000i64 + i).ok
+        i += 1i64
+    }
+    // Locked out: oldest = 1000 -> 1000 + 1000 - 1500 = 500
+    assert kw_dyn.peek("heavy", 1_500i64) == RateLimitDecision { ok: false, remaining: 0u64, retry_after_ms: 500i64 }
+    // Partial prune on dyn_ring: at t=2010 (cutoff=1010), 1000..1010 (11 entries) expire -> 59 remain -> remaining=11
+    assert kw_dyn.peek("heavy", 2_010i64) == RateLimitDecision { ok: true, remaining: 11u64, retry_after_ms: 0i64 }
+    assert kw_dyn.key_count() == 1u64
+    // Full expiry via peek reclaims dyn_ring slot (tail_ts=1069 <= cutoff=1069 at t=2069)
+    assert kw_dyn.peek("heavy", 2_069i64) == RateLimitDecision { ok: true, remaining: 70u64, retry_after_ms: 0i64 }
+    assert kw_dyn.key_count() == 0u64
+
+    // Reuse freed dyn_ring slot and test clear()
+    assert kw_dyn.allow("heavy2", 3_000i64) == RateLimitDecision { ok: true, remaining: 69u64, retry_after_ms: 0i64 }
+    assert kw_dyn.allow("heavy2", 3_001i64) == RateLimitDecision { ok: true, remaining: 68u64, retry_after_ms: 0i64 }
+    assert kw_dyn.peek("heavy2", 3_002i64) == RateLimitDecision { ok: true, remaining: 68u64, retry_after_ms: 0i64 }
+    assert kw_dyn.clear("heavy2")
+    assert kw_dyn.key_count() == 0u64
+    assert kw_dyn.peek("heavy2", 3_003i64) == RateLimitDecision { ok: true, remaining: 70u64, retry_after_ms: 0i64 }
+
+    // 2. Interleaved allow / peek / clear / eviction preserves LRU and expiry-heap invariants
+    let kw = KeyedSlidingWindow.new(2u64, 500i64, 3u64)
+    assert kw.allow("k1", 100i64).ok
+    assert kw.allow("k2", 200i64).ok
+    assert kw.allow("k3", 300i64).ok
+    assert kw.key_count() == 3u64
+
+    // Peeking unknown keys must NOT evict k1/k2/k3 even at max_keys
+    assert kw.peek("unknown-1", 350i64) == RateLimitDecision { ok: true, remaining: 2u64, retry_after_ms: 0i64 }
+    assert kw.peek("unknown-2", 350i64) == RateLimitDecision { ok: true, remaining: 2u64, retry_after_ms: 0i64 }
+    assert kw.key_count() == 3u64
+
+    // Peeking k1 must NOT refresh k1's LRU recency: k1 stays LRU!
+    assert kw.peek("k1", 360i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    // Adding k4 at t=370 (none expired) must evict LRU (k1), keeping k2 and k3!
+    assert kw.allow("k4", 370i64).ok
+    assert kw.key_count() == 3u64
+    assert kw.peek("k1", 375i64) == RateLimitDecision { ok: true, remaining: 2u64, retry_after_ms: 0i64 }
+    assert kw.peek("k2", 375i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw.peek("k3", 375i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw.peek("k4", 375i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+
+    // Clear middle LRU node (k3), head node (k2), and tail node (k4) cleanly
+    assert kw.clear("k3")
+    assert kw.key_count() == 2u64
+    assert kw.allow("k5", 380i64).ok
+    assert kw.key_count() == 3u64
+    // Clear LRU head (k2) and LRU tail (k5)
+    assert kw.clear("k2")
+    assert kw.clear("k5")
+    assert kw.key_count() == 1u64
+    assert kw.peek("k4", 385i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    // Clear final remaining slot (k4)
+    assert kw.clear("k4")
+    assert kw.key_count() == 0u64
+
+    // Reuse freed slots after full drain and verify expiry-heap still prunes cleanly
+    assert kw.allow("r1", 1_000i64).ok
+    assert kw.allow("r2", 1_100i64).ok
+    assert kw.allow("r3", 1_200i64).ok
+    // Advance r1 tail_ts lazily so heap entry is stale (1000 < 1400), then clear r2 (middle of heap)
+    assert kw.allow("r1", 1_400i64).ok
+    assert kw.clear("r2")
+    assert kw.allow("r4", 1_450i64).ok
+    // At t=1750 (cutoff=1250): r3 (1200) expired, r1 (1400) & r4 (1450) live -> adding r5 prunes r3!
+    assert kw.allow("r5", 1_750i64).ok
+    assert kw.key_count() == 3u64
+    assert kw.peek("r3", 1_750i64) == RateLimitDecision { ok: true, remaining: 2u64, retry_after_ms: 0i64 }
+    assert kw.peek("r1", 1_750i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+    assert kw.peek("r4", 1_750i64) == RateLimitDecision { ok: true, remaining: 1u64, retry_after_ms: 0i64 }
+}
+
+priv fn sort_u64_median(mut xs: Vec<u64>) -> u64 {
+    let i: u64 = 1u64
+    while i < xs.len() {
+        let v = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > v {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = v
+        i += 1u64
+    }
+    xs[xs.len() / 2u64]
+}
+
+test "bench cl-af43 KeyedSlidingWindow peek + clear hot path (slab and dyn_ring)" {
+    provide { std.sys.Host } {
+        let clean_keys: Vec<str> = Vec.with_capacity(64u64)
+        let locked_keys: Vec<str> = Vec.with_capacity(64u64)
+        let churn_keys: Vec<str> = Vec.with_capacity(64u64)
+        let k: u64 = 0u64
+        while k < 64u64 {
+            clean_keys.push("clean-user-${k}")
+            locked_keys.push("locked-user-${k}")
+            churn_keys.push("churn-user-${k}")
+            k += 1u64
+        }
+
+        let slab_samples: Vec<u64> = Vec.with_capacity(5u64)
+        let dyn_samples: Vec<u64> = Vec.with_capacity(5u64)
+        let run: u64 = 0u64
+        while run < 5u64 {
+            // Slab hot path (limit=5, typical login brute-force lockout)
+            let kw = KeyedSlidingWindow.new(5u64, 900_000i64, 512u64)
+            let m: u64 = 0u64
+            while m < 64u64 {
+                let a: i64 = 0i64
+                while a < 5i64 {
+                    let _ = kw.allow(locked_keys[m], 10_000i64 + a)
+                    a += 1i64
+                }
+                m += 1u64
+            }
+            let t0 = std.sys.Clock.now()
+            let hits: u64 = 0u64
+            let i: u64 = 0u64
+            while i < 100_000u64 {
+                let idx = i & 63u64
+                let now = 20_000i64 + i.to_i64()
+                if kw.peek(clean_keys[idx], now).ok { hits += 1u64 }
+                if !kw.peek(locked_keys[idx], now).ok { hits += 1u64 }
+                if (i & 7u64) == 0u64 {
+                    let _ = kw.allow(churn_keys[idx], now)
+                    if kw.clear(churn_keys[idx]) { hits += 1u64 }
+                }
+                i += 1u64
+            }
+            let slab_ns = std.sys.Clock.now() - t0
+            assert hits == 212_500u64 && kw.key_count() == 64u64
+            slab_samples.push(slab_ns)
+
+            // Dyn-ring hot path (limit=80 > 64)
+            let kw_d = KeyedSlidingWindow.new(80u64, 900_000i64, 512u64)
+            let md: u64 = 0u64
+            while md < 16u64 {
+                let ad: i64 = 0i64
+                while ad < 80i64 {
+                    let _ = kw_d.allow(locked_keys[md], 10_000i64 + ad)
+                    ad += 1i64
+                }
+                md += 1u64
+            }
+            let t1 = std.sys.Clock.now()
+            let dhits: u64 = 0u64
+            let j: u64 = 0u64
+            while j < 100_000u64 {
+                let idx = j & 15u64
+                let now = 20_000i64 + j.to_i64()
+                if kw_d.peek(clean_keys[idx], now).ok { dhits += 1u64 }
+                if !kw_d.peek(locked_keys[idx], now).ok { dhits += 1u64 }
+                if (j & 7u64) == 0u64 {
+                    let _ = kw_d.allow(churn_keys[idx], now)
+                    if kw_d.clear(churn_keys[idx]) { dhits += 1u64 }
+                }
+                j += 1u64
+            }
+            let dyn_ns = std.sys.Clock.now() - t1
+            assert dhits == 212_500u64 && kw_d.key_count() == 16u64
+            dyn_samples.push(dyn_ns)
+            run += 1u64
+        }
+
+        let slab_med_ns = sort_u64_median(mut slab_samples)
+        let dyn_med_ns = sort_u64_median(mut dyn_samples)
+        // Also measure empty-table peek fast path (0 tracked keys, 100k ops)
+        let empty_samples: Vec<u64> = Vec.with_capacity(5u64)
+        let erun: u64 = 0u64
+        while erun < 5u64 {
+            let kw_e = KeyedSlidingWindow.new(5u64, 900_000i64, 512u64)
+            let te = std.sys.Clock.now()
+            let e_ok: u64 = 0u64
+            let ei: u64 = 0u64
+            while ei < 100_000u64 {
+                if kw_e.peek(clean_keys[ei & 63u64], 20_000i64 + ei.to_i64()).ok { e_ok += 1u64 }
+                ei += 1u64
+            }
+            let e_ns = std.sys.Clock.now() - te
+            assert e_ok == 100_000u64 && kw_e.key_count() == 0u64
+            empty_samples.push(e_ns)
+            erun += 1u64
+        }
+        let empty_med_ns = sort_u64_median(mut empty_samples)
+        // 225,000 total ops per 100k loop (100k clean peek + 100k locked peek + 12.5k allow + 12.5k clear)
+        let slab_us = slab_med_ns / 1_000u64
+        let slab_ns_op = slab_med_ns / 225_000u64
+        let dyn_us = dyn_med_ns / 1_000u64
+        let dyn_ns_op = dyn_med_ns / 225_000u64
+        let empty_us = empty_med_ns / 1_000u64
+        let empty_ns_op = empty_med_ns / 100_000u64
+        let _ = try std.sys.Stdio.write_out("BENCH_PEEK_CLEAR slab_225k_us=${slab_us} slab_ns_op=${slab_ns_op} dyn_225k_us=${dyn_us} dyn_ns_op=${dyn_ns_op} empty_100k_us=${empty_us} empty_ns_op=${empty_ns_op}\n")
+    }
+}

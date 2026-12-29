@@ -1,0 +1,394 @@
+namespace bloodkit.resilience_core
+
+priv const I64_MAX: i64 = 9_223_372_036_854_775_807i64
+priv const I64_MIN: i64 = -9_223_372_036_854_775_807i64 - 1i64
+priv const U32_MAX: u32 = 4_294_967_295u32
+
+@derive(Eq, Show)
+pub struct ResilienceError {
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct TokenBucket {
+    pub capacity: f64
+    pub refill_per_sec: f64
+    pub tokens: f64
+    pub last_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct SlidingWindow {
+    pub limit: u64
+    pub window_ms: i64
+    priv timestamps: Vec<i64>
+    priv head: u64 = 0u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+@derive(Copy, Eq, Show)
+pub struct ProbeDecision {
+    pub allowed: bool
+    pub is_probe: bool
+    pub retry_after_ms: i64
+}
+
+@derive(Eq, Show)
+pub struct CircuitBreaker {
+    pub failure_threshold: u32
+    pub recovery_ms: i64
+    pub half_open_successes: u32
+    pub half_open_max_probes: u32 = 1u32
+    pub half_open_probe_timeout_ms: i64 = 0i64
+    priv current_state: CircuitState
+    priv consecutive_failures: u32
+    priv consecutive_half_open_ok: u32
+    priv half_open_in_flight: u32 = 0u32
+    priv half_open_probe_started_ms: i64 = 0i64
+    priv opened_at_ms: i64
+}
+
+pub fn package_name() -> str {
+    "bloodkit.resilience_core"
+}
+
+@inline
+priv fn is_finite_f64(x: f64) -> bool {
+    x == x && (x - x) == 0.0
+}
+
+@inline
+pub fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > I64_MAX - b { return I64_MAX }
+    if b < 0i64 && a < I64_MIN - b { return I64_MIN }
+    a + b
+}
+
+@inline
+pub fn sat_sub_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a < I64_MIN + b { return I64_MIN }
+    if b < 0i64 && a > I64_MAX + b { return I64_MAX }
+    a - b
+}
+
+@inline
+priv fn has_elapsed_i64(start_ms: i64, now_ms: i64, duration_ms: i64) -> bool {
+    if duration_ms <= 0i64 { return now_ms >= start_ms }
+    if now_ms < start_ms { return false }
+    if start_ms >= 0i64 || now_ms < 0i64 {
+        return now_ms - start_ms >= duration_ms
+    }
+    let neg_part = 0i64 - (start_ms + 1i64)
+    now_ms >= duration_ms || neg_part >= duration_ms - now_ms - 1i64
+}
+
+/// Computes exact remaining milliseconds until `start_ms + duration_ms` is reached from `now_ms`.
+/// Returns `0i64` if already elapsed; otherwise returns `>= 1i64` without intermediate i64 overflow.
+@inline
+pub fn remaining_until_i64(start_ms: i64, now_ms: i64, duration_ms: i64) -> i64 {
+    if now_ms >= start_ms {
+        if duration_ms <= 0i64 { return 0i64 }
+        if start_ms >= 0i64 || now_ms < 0i64 {
+            let elapsed = now_ms - start_ms
+            return if elapsed >= duration_ms { 0i64 } else { duration_ms - elapsed }
+        }
+        let neg_part = 0i64 - (start_ms + 1i64)
+        if now_ms >= duration_ms || neg_part >= duration_ms - now_ms - 1i64 {
+            return 0i64
+        }
+        return duration_ms - now_ms - neg_part - 1i64
+    }
+    let skew = sat_sub_i64(start_ms, now_ms)
+    let rem = sat_add_i64(duration_ms, skew)
+    if rem > 0i64 { rem } else { 1i64 }
+}
+
+pub fn TokenBucket.new(capacity: f64, refill_per_sec: f64, now_ms: i64) -> TokenBucket {
+    let cap = if is_finite_f64(capacity) && capacity > 0.0 { capacity } else { 1.0 }
+    let rate = if is_finite_f64(refill_per_sec) && refill_per_sec >= 0.0 { refill_per_sec } else { 0.0 }
+    TokenBucket {
+        capacity: cap,
+        refill_per_sec: rate,
+        tokens: cap,
+        last_ms: now_ms,
+    }
+}
+
+/// Refills tokens based on elapsed time and consumes `cost` if available.
+@inline
+pub fn TokenBucket.allow(mut b: TokenBucket, now_ms: i64, cost: f64) -> bool {
+    if !is_finite_f64(cost) { return false }
+    if cost <= 0.0 { return true }
+    if now_ms > b.last_ms {
+        let elapsed_ms = now_ms.to_f64() - b.last_ms.to_f64()
+        let refilled = b.tokens + elapsed_ms * (b.refill_per_sec * 0.001)
+        b.tokens = if is_finite_f64(refilled) && refilled <= b.capacity { refilled } else { b.capacity }
+        b.last_ms = now_ms
+    }
+    if b.tokens >= cost {
+        b.tokens = b.tokens - cost
+        true
+    } else {
+        false
+    }
+}
+
+pub fn SlidingWindow.new(limit: u64, window_ms: i64) -> SlidingWindow {
+    let win = if window_ms > 0i64 { window_ms } else { 1i64 }
+    SlidingWindow {
+        limit: limit,
+        window_ms: win,
+        timestamps: Vec.with_capacity(if limit > 0u64 && limit <= 1024u64 { limit } else { 16u64 }),
+        head: 0u64,
+    }
+}
+
+priv fn compact_sliding_window(mut w: SlidingWindow, cutoff: i64) {
+    let kept = Vec.with_capacity<i64>(w.timestamps.len() - w.head + 1u64)
+    let i = w.head
+    let n = w.timestamps.len()
+    while i < n {
+        let ts = w.timestamps[i]
+        if ts > cutoff { kept.push(ts) }
+        i += 1u64
+    }
+    w.timestamps = move kept
+    w.head = 0u64
+}
+
+priv fn insert_sorted_ts(mut w: SlidingWindow, ts: i64) {
+    w.timestamps.push(ts)
+    let i = w.timestamps.len() - 1u64
+    while i > w.head && w.timestamps[i - 1u64] > ts {
+        w.timestamps[i] = w.timestamps[i - 1u64]
+        i -= 1u64
+    }
+    w.timestamps[i] = ts
+}
+
+/// Prunes expired timestamps and records `now_ms` if under the window limit.
+pub fn SlidingWindow.check_and_record(mut w: SlidingWindow, now_ms: i64) -> bool {
+    let cutoff = sat_sub_i64(now_ms, w.window_ms)
+    let n = w.timestamps.len()
+    while w.head < n && w.timestamps[w.head] <= cutoff {
+        w.head += 1u64
+    }
+    if w.head > 0u64 && (w.head == n || w.head * 2u64 >= n) {
+        compact_sliding_window(mut w, cutoff)
+    }
+    if w.timestamps.len() - w.head >= w.limit {
+        return false
+    }
+    if w.timestamps.len() > w.head && now_ms < w.timestamps[w.timestamps.len() - 1u64] {
+        insert_sorted_ts(mut w, now_ms)
+    } else {
+        w.timestamps.push(now_ms)
+    }
+    true
+}
+
+@inline
+pub fn SlidingWindow.current_count(w: SlidingWindow) -> u64 {
+    w.timestamps.len() - w.head
+}
+
+pub fn CircuitBreaker.new(
+    failure_threshold: u32,
+    recovery_ms: i64,
+    half_open_successes: u32,
+) -> CircuitBreaker {
+    let f_thresh = if failure_threshold > 0u32 { failure_threshold } else { 1u32 }
+    let rec = if recovery_ms > 0i64 { recovery_ms } else { 1000i64 }
+    let ho = if half_open_successes > 0u32 { half_open_successes } else { 1u32 }
+    CircuitBreaker {
+        failure_threshold: f_thresh,
+        recovery_ms: rec,
+        half_open_successes: ho,
+        half_open_max_probes: 1u32,
+        half_open_probe_timeout_ms: 0i64,
+        current_state: .Closed,
+        consecutive_failures: 0u32,
+        consecutive_half_open_ok: 0u32,
+        half_open_in_flight: 0u32,
+        half_open_probe_started_ms: 0i64,
+        opened_at_ms: 0i64,
+    }
+}
+
+@inline
+pub fn CircuitBreaker.state(cb: CircuitBreaker) -> CircuitState {
+    cb.current_state
+}
+
+@inline
+priv fn cb_probe_timed_out_with(cb: CircuitBreaker, probe_timeout_ms: i64, now_ms: i64) -> bool {
+    cb.half_open_in_flight > 0u32
+        && probe_timeout_ms > 0i64
+        && has_elapsed_i64(cb.half_open_probe_started_ms, now_ms, probe_timeout_ms)
+}
+
+@inline
+priv fn cb_probe_timed_out(cb: CircuitBreaker, now_ms: i64) -> bool {
+    cb_probe_timed_out_with(cb, cb.half_open_probe_timeout_ms, now_ms)
+}
+
+/// Returns remaining ms until the breaker can admit a request using explicit override config values.
+@inline
+pub fn CircuitBreaker.retry_after_ms_with(
+    cb: CircuitBreaker,
+    recovery_ms: i64,
+    half_open_max_probes: u32,
+    half_open_probe_timeout_ms: i64,
+    now_ms: i64,
+) -> i64 {
+    let max_probes = if half_open_max_probes > 0u32 { half_open_max_probes } else { 1u32 }
+    match cb.current_state {
+        .Closed => 0i64
+        .Open => remaining_until_i64(cb.opened_at_ms, now_ms, recovery_ms)
+        .HalfOpen => {
+            if cb.half_open_in_flight < max_probes || cb_probe_timed_out_with(cb, half_open_probe_timeout_ms, now_ms) {
+                0i64
+            } else {
+                1i64
+            }
+        }
+    }
+}
+
+/// Returns remaining ms until the breaker can admit a request (`0i64` when Closed or probe slot free,
+/// remaining recovery ms when Open, `1i64` when HalfOpen probe slots are saturated).
+@inline
+pub fn CircuitBreaker.retry_after_ms(cb: CircuitBreaker, now_ms: i64) -> i64 {
+    cb.retry_after_ms_with(cb.recovery_ms, cb.half_open_max_probes, cb.half_open_probe_timeout_ms, now_ms)
+}
+
+/// Checks whether a request is allowed, returning whether it holds a half-open probe slot
+/// and the exact `retry_after_ms` when denied. Reclaims timed-out half-open probes automatically.
+@inline
+pub fn CircuitBreaker.allow_with_info(mut cb: CircuitBreaker, now_ms: i64) -> ProbeDecision {
+    let max_probes = if cb.half_open_max_probes > 0u32 { cb.half_open_max_probes } else { 1u32 }
+    match cb.current_state {
+        .Closed => ProbeDecision { allowed: true, is_probe: false, retry_after_ms: 0i64 }
+        .HalfOpen => {
+            if cb_probe_timed_out(cb, now_ms) {
+                cb.half_open_in_flight = 0u32
+                cb.half_open_probe_started_ms = 0i64
+            }
+            if cb.half_open_in_flight < max_probes {
+                cb.half_open_in_flight += 1u32
+                if cb.half_open_in_flight == 1u32 || now_ms > cb.half_open_probe_started_ms {
+                    cb.half_open_probe_started_ms = now_ms
+                }
+                ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
+            } else {
+                ProbeDecision { allowed: false, is_probe: false, retry_after_ms: 1i64 }
+            }
+        }
+        .Open => {
+            let rem = remaining_until_i64(cb.opened_at_ms, now_ms, cb.recovery_ms)
+            if rem == 0i64 {
+                cb.current_state = .HalfOpen
+                cb.consecutive_half_open_ok = 0u32
+                cb.half_open_in_flight = 1u32
+                cb.half_open_probe_started_ms = now_ms
+                ProbeDecision { allowed: true, is_probe: true, retry_after_ms: 0i64 }
+            } else {
+                ProbeDecision { allowed: false, is_probe: false, retry_after_ms: rem }
+            }
+        }
+    }
+}
+
+@inline
+pub fn CircuitBreaker.allow_request(mut cb: CircuitBreaker, now_ms: i64) -> bool {
+    cb.allow_with_info(now_ms).allowed
+}
+
+/// Releases an in-flight half-open probe slot when a probe is cancelled or abandoned,
+/// saturating at `0u32` so the breaker never wedges in `HalfOpen`.
+@inline
+pub fn CircuitBreaker.release_probe(mut cb: CircuitBreaker) {
+    if cb.current_state is .HalfOpen && cb.half_open_in_flight > 0u32 {
+        cb.half_open_in_flight -= 1u32
+        if cb.half_open_in_flight == 0u32 {
+            cb.half_open_probe_started_ms = 0i64
+        }
+    }
+}
+
+@inline
+pub fn CircuitBreaker.record_success(mut cb: CircuitBreaker) {
+    match cb.current_state {
+        .Closed => {
+            cb.consecutive_failures = 0u32
+        }
+        .HalfOpen => {
+            if cb.half_open_in_flight > 0u32 { cb.half_open_in_flight -= 1u32 }
+            if cb.half_open_in_flight == 0u32 { cb.half_open_probe_started_ms = 0i64 }
+            if cb.consecutive_half_open_ok < U32_MAX { cb.consecutive_half_open_ok += 1u32 }
+            if cb.consecutive_half_open_ok >= cb.half_open_successes {
+                cb.current_state = .Closed
+                cb.consecutive_failures = 0u32
+                cb.consecutive_half_open_ok = 0u32
+                cb.half_open_in_flight = 0u32
+                cb.half_open_probe_started_ms = 0i64
+            }
+        }
+        .Open => ()
+    }
+}
+
+@inline
+pub fn CircuitBreaker.record_failure(mut cb: CircuitBreaker, now_ms: i64) {
+    match cb.current_state {
+        .Closed => {
+            if cb.consecutive_failures < U32_MAX { cb.consecutive_failures += 1u32 }
+            if cb.consecutive_failures >= cb.failure_threshold {
+                cb.current_state = .Open
+                cb.opened_at_ms = now_ms
+                cb.half_open_in_flight = 0u32
+                cb.half_open_probe_started_ms = 0i64
+            }
+        }
+        .HalfOpen => {
+            cb.current_state = .Open
+            cb.opened_at_ms = now_ms
+            cb.consecutive_half_open_ok = 0u32
+            cb.half_open_in_flight = 0u32
+            cb.half_open_probe_started_ms = 0i64
+        }
+        .Open => {
+            if now_ms > cb.opened_at_ms {
+                cb.opened_at_ms = now_ms
+            }
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn splitmix64(x: u64) -> u64 {
+    let z = x + 0x9E37_79B9_7F4A_7C15u64
+    let z1 = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    let z2 = (z1 ^ (z1 >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Computes deterministic exponential backoff with equal jitter strictly bounded by `[cap/2, cap]`.
+pub fn backoff_delay_ms(attempt: u32, base_ms: u64, max_ms: u64, seed: u64) -> u64 {
+    if max_ms == 0u64 || base_ms == 0u64 { return 0u64 }
+    let shift: u64 = if attempt > 63u32 { 63u64 } else { attempt.to_u64() }
+    let raw = if base_ms > (max_ms >> shift) { max_ms } else { base_ms << shift }
+    let cap = if raw > max_ms { max_ms } else { raw }
+    let half = cap / 2u64
+    let span = cap - half + 1u64
+    let mixed = splitmix64(seed ^ (attempt.to_u64() * 0x9E37_79B1u64))
+    half + (mixed % span)
+}

@@ -1,4 +1,4 @@
-namespace bloodkit.resilience
+namespace bloodkit.resilience_core
 
 priv const DEFAULT_RETRY_AFTER_MAX_MS: u64 = 86_400_000u64
 priv const DEFAULT_RETRY_AFTER_MAX_SECS: u64 = 86_400u64
