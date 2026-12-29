@@ -59,7 +59,7 @@
     },
     {
       "id": "test-core",
-      "cmd": "blood test packages/vault packages/otel-sink packages/proc packages/resilience-core packages/resilience packages/mcp packages/mcp-client packages/tz",
+      "cmd": "blood test packages/vault packages/otel-sink packages/proc packages/fs packages/resilience-core packages/resilience packages/mcp packages/mcp-client packages/tz",
       "inputs": [
         "workspace.blood",
         "package.lock",
@@ -67,6 +67,7 @@
         "packages/vault/",
         "packages/otel-sink/",
         "packages/proc/",
+        "packages/fs/",
         "packages/resilience-core/",
         "packages/resilience/",
         "packages/mcp/",

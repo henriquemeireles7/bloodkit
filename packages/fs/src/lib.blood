@@ -1,0 +1,451 @@
+namespace bloodkit.fs
+
+// ---------------------------------------------------------------------------
+// Hardened Temp Paths, O_CREAT|O_EXCL 0600 TempFile & Linear TempDir Guards
+// ---------------------------------------------------------------------------
+
+priv const TEMP_FILE_MODE: u32 = 0x180u32 // 0o600
+priv const TEMP_RANDOM_BYTES: u64 = 16u64
+priv const TEMP_CREATE_RETRIES: u64 = 8u64
+priv const MAX_PREFIX_LEN: u64 = 64u64
+priv const MAX_EXT_LEN: u64 = 16u64
+priv const HEX_DIGITS: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+// Bitmasks for safe filename label bytes: [0-9] (48..57), '-' (45) in lo; [A-Z] (65..90), '_' (95), [a-z] (97..122) in hi.
+priv const LABEL_LO_MASK: u64 = 0x03FF_2000_0000_0000u64
+priv const LABEL_HI_MASK: u64 = 0x07FF_FFFE_87FF_FFFEu64
+
+pub fn package_name() -> str {
+    "bloodkit.fs"
+}
+
+// ---------------------------------------------------------------------------
+// Single-Pass Zero-Alloc Path & Label Validators
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn is_alnum_or_sep(b: u8) -> bool {
+    if b < 64u8 {
+        ((LABEL_LO_MASK >> b.to_u64()) & 1u64) != 0u64
+    } else if b < 128u8 {
+        ((LABEL_HI_MASK >> (b - 64u8).to_u64()) & 1u64) != 0u64
+    } else {
+        false
+    }
+}
+
+/// Validates an absolute directory path in a single pass with zero allocations,
+/// returning the normalized length with trailing slashes stripped.
+priv fn validate_temp_dir_len(bs: [u8]) -> Result<u64, str> {
+    let n = bs.len
+    if n == 0u64 { return .Err("temp directory must not be empty") }
+    if bs[0u64] <= 32u8 || bs[n - 1u64] <= 32u8 {
+        return .Err("temp directory must not have leading or trailing whitespace")
+    }
+    if bs[0u64] != '/' {
+        return .Err("temp directory must be an absolute path")
+    }
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 || b == '\\' {
+            return .Err("temp directory contains forbidden control or backslash bytes")
+        }
+        if b == '/' {
+            if i - seg_start == 2u64 && bs[seg_start] == '.' && bs[seg_start + 1u64] == '.' {
+                return .Err("temp directory must not contain '..' segments")
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if n - seg_start == 2u64 && bs[seg_start] == '.' && bs[seg_start + 1u64] == '.' {
+        return .Err("temp directory must not contain '..' segments")
+    }
+    let end = n
+    while end > 1u64 && bs[end - 1u64] == '/' { end -= 1u64 }
+    if end == 1u64 {
+        return .Err("temp directory cannot be filesystem root '/'")
+    }
+    .Ok(end)
+}
+
+/// Validates an absolute temporary directory path (`TMPDIR` or explicit target dir).
+/// Rejects relative paths, `"/"`, control/NUL bytes, backslashes, whitespace padding,
+/// and `..` traversal segments.
+pub fn validate_temp_dir(dir: str) -> Result<str, str> {
+    let bs: [u8] = dir
+    let end = validate_temp_dir_len(bs)?
+    if end == bs.len { .Ok(dir.clone()) } else { .Ok(dir[0u64..end].clone()) }
+}
+
+priv fn validate_prefix_ok(prefix: str) -> Result<bool, str> {
+    let bs: [u8] = prefix
+    let n = bs.len
+    if n == 0u64 { return .Ok(false) }
+    if n > MAX_PREFIX_LEN { return .Err("temp prefix exceeds 64 bytes") }
+    if bs[0u64] == '.' || bs[0u64] == '-' {
+        return .Err("temp prefix must not start with '.' or '-'")
+    }
+    let prev_dot = false
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == '.' {
+            if prev_dot { return .Err("temp prefix contains '..'") }
+            prev_dot = true
+        } else {
+            if !is_alnum_or_sep(b) {
+                return .Err("temp prefix contains invalid filename characters")
+            }
+            prev_dot = false
+        }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn validate_ext_offset(ext: str) -> Result<u64, str> {
+    let bs: [u8] = ext
+    let n = bs.len
+    if n == 0u64 { return .Ok(0u64) }
+    let start: u64 = if bs[0u64] == '.' { 1u64 } else { 0u64 }
+    let rem = n - start
+    if rem == 0u64 { return .Err("temp extension must not be a bare dot") }
+    if rem > MAX_EXT_LEN { return .Err("temp extension exceeds 16 bytes") }
+    let i = start
+    while i < n {
+        if !is_alnum_or_sep(bs[i]) {
+            return .Err("temp extension contains invalid characters")
+        }
+        i += 1u64
+    }
+    .Ok(start)
+}
+
+priv fn validate_child_name_ok(name: str) -> Result<bool, str> {
+    let bs: [u8] = name
+    let n = bs.len
+    if n == 0u64 || n > 128u64 { return .Err("child name must be 1..=128 bytes") }
+    if (n == 1u64 && bs[0u64] == '.') || (n == 2u64 && bs[0u64] == '.' && bs[1u64] == '.') {
+        return .Err("child name cannot be '.' or '..'")
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
+            return .Err("child name contains path separator or control byte")
+        }
+        i += 1u64
+    }
+    .Ok(true)
+}
+
+priv fn verify_existing_dir_len(dir: str) -> Result<u64, str> needs { std.sys.Fs } {
+    let bs: [u8] = dir
+    let end = validate_temp_dir_len(bs)?
+    let clean = if end == bs.len { dir } else { dir[0u64..end] }
+    let st = match try std.sys.Fs.stat(clean) {
+        .Ok(meta) => meta
+        .Err(_) => return .Err("temp directory does not exist or is unreadable")
+    }
+    if !(st.kind is .Dir) {
+        return .Err("temp directory path is not a directory")
+    }
+    .Ok(end)
+}
+
+/// Resolves and validates a base temp directory from an optional `TMPDIR` value
+/// (falling back to `/tmp` when `.None` or empty). Fails closed if malformed or not a directory.
+pub fn temp_dir_from(raw_tmpdir: Option<str>) -> Result<str, str> needs { std.sys.Fs } {
+    let raw = match raw_tmpdir {
+        .Some(v) => if v.is_empty() { "/tmp" } else { v }
+        .None => "/tmp"
+    }
+    let end = verify_existing_dir_len(raw)?
+    let bs: [u8] = raw
+    if end == bs.len { .Ok(raw.clone()) } else { .Ok(raw[0u64..end].clone()) }
+}
+
+/// Resolves and validates the base temp directory from `TMPDIR` (falling back to `/tmp`
+/// when `TMPDIR` is unset or empty). Fails closed if `TMPDIR` is malformed or not a directory.
+pub fn temp_dir() -> Result<str, str> needs { std.sys.Env, std.sys.Fs } {
+    temp_dir_from(std.sys.Env.var("TMPDIR"))
+}
+
+// ---------------------------------------------------------------------------
+// Fast Single-Buffer Random Hex Path Builder
+// ---------------------------------------------------------------------------
+
+priv fn push_hex_16(mut out: std.bytes.Bytes, raw: [u8]) {
+    let buf: [u8; 32] = [0u8; 32]
+    let i: u64 = 0u64
+    while i < TEMP_RANDOM_BYTES {
+        let b = raw[i]
+        let o = i << 1u64
+        buf[o] = HEX_DIGITS[(b >> 4u8).to_u64()]
+        buf[o + 1u64] = HEX_DIGITS[(b & 0x0Fu8).to_u64()]
+        i += 1u64
+    }
+    out.push_bytes(buf)
+}
+
+priv fn format_temp_path_slices(
+    base: str,
+    base_len: u64,
+    clean_prefix: str,
+    ext: str,
+    ext_off: u64,
+) -> Result<str, str> needs { std.sys.Random } {
+    let rnd = match try std.sys.Random.bytes(TEMP_RANDOM_BYTES) {
+        .Ok(bs) => bs
+        .Err(_) => return .Err("failed generating cryptographic random temp suffix")
+    }
+    if rnd.len() < TEMP_RANDOM_BYTES {
+        return .Err("short random byte read for temp suffix")
+    }
+    let ext_len = ext.len() - ext_off
+    let ext_extra = if ext_len == 0u64 { 0u64 } else { 1u64 + ext_len }
+    let total = base_len + 1u64 + clean_prefix.len() + 1u64 + (TEMP_RANDOM_BYTES * 2u64) + ext_extra
+    let out = std.bytes.Bytes.with_capacity(total)
+    let base_bs: [u8] = base
+    out.push_bytes(base_bs[0u64..base_len])
+    out.push_byte('/')
+    out.push_str(clean_prefix)
+    out.push_byte('-')
+    push_hex_16(mut out, rnd.view_of())
+    if ext_len > 0u64 {
+        let ext_bs: [u8] = ext
+        out.push_byte('.')
+        out.push_bytes(ext_bs[ext_off..ext_bs.len])
+    }
+    .Ok(std.bytes.Bytes.into_str_lossy(move out))
+}
+
+/// Builds a unique temp file path under a validated `TMPDIR` (or `/tmp`) with a
+/// 128-bit cryptographic random hex suffix. Does not create the file on disk;
+/// prefer `TempFile.create` for atomic `O_CREAT|O_EXCL` creation and cleanup.
+pub fn temp_path(prefix: str, ext: str) -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base = temp_dir()?
+    let p = if validate_prefix_ok(prefix)? { prefix } else { "tmp" }
+    let ext_off = validate_ext_offset(ext)?
+    format_temp_path_slices(base, base.len(), p, ext, ext_off)
+}
+
+/// Builds a unique temp file path inside an explicit validated directory `dir`
+/// without reading `TMPDIR` (safe under `Env.Empty`).
+pub fn temp_path_in(dir: str, prefix: str, ext: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    let base_len = verify_existing_dir_len(dir)?
+    let p = if validate_prefix_ok(prefix)? { prefix } else { "tmp" }
+    let ext_off = validate_ext_offset(ext)?
+    format_temp_path_slices(dir, base_len, p, ext, ext_off)
+}
+
+// ---------------------------------------------------------------------------
+// Linear TempFile Guard (Atomic O_CREAT|O_EXCL 0600 + Delete on Close)
+// ---------------------------------------------------------------------------
+
+pub linear struct TempFile {
+    priv path_str: str
+    priv keep_on_close: bool
+}
+
+priv fn create_temp_file_core(
+    base: str,
+    base_len: u64,
+    clean_prefix: str,
+    ext: str,
+    ext_off: u64,
+    data: [u8],
+    write_data: bool,
+) -> Result<TempFile, str> needs { std.sys.Fs, std.sys.Random } {
+    let attempt: u64 = 0u64
+    while attempt < TEMP_CREATE_RETRIES {
+        let candidate = format_temp_path_slices(base, base_len, clean_prefix, ext, ext_off)?
+        let fd_res = try std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(candidate),
+            .CreateNew,
+            TEMP_FILE_MODE,
+        )
+        match move fd_res {
+            .Ok(fd) => {
+                let wr_ok = if write_data && data.len > 0u64 {
+                    (try std.sys.Fs.write_all(fd, data)).is_ok()
+                } else {
+                    true
+                }
+                let cl_ok = (try std.sys.Fs.close(move fd)).is_ok()
+                if !wr_ok || !cl_ok {
+                    let _ = try std.sys.Fs.remove(candidate)
+                    return .Err("failed writing or closing temp file")
+                }
+                return .Ok(TempFile { path_str: candidate, keep_on_close: false })
+            }
+            .Err(err) => {
+                if err.kind is .Exists {
+                    attempt += 1u64
+                    continue
+                }
+                return .Err("failed creating 0600 temp file")
+            }
+        }
+    }
+    .Err("exhausted retries creating unique temp file")
+}
+
+/// Atomically creates a `0600` (`O_CREAT|O_EXCL`) empty temp file under validated `TMPDIR` (or `/tmp`).
+pub fn TempFile.create(prefix: str, ext: str) -> Result<TempFile, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base = temp_dir()?
+    let p = if validate_prefix_ok(prefix)? { prefix } else { "tmp" }
+    let ext_off = validate_ext_offset(ext)?
+    create_temp_file_core(base, base.len(), p, ext, ext_off, [], false)
+}
+
+/// Atomically creates a `0600` (`O_CREAT|O_EXCL`) empty temp file inside explicit `dir`.
+pub fn TempFile.create_in(dir: str, prefix: str, ext: str) -> Result<TempFile, str> needs { std.sys.Fs, std.sys.Random } {
+    let base_len = verify_existing_dir_len(dir)?
+    let p = if validate_prefix_ok(prefix)? { prefix } else { "tmp" }
+    let ext_off = validate_ext_offset(ext)?
+    create_temp_file_core(dir, base_len, p, ext, ext_off, [], false)
+}
+
+/// Atomically creates a `0600` (`O_CREAT|O_EXCL`) temp file under validated `TMPDIR` and writes `data`.
+pub fn TempFile.create_with_bytes(
+    prefix: str,
+    ext: str,
+    data: [u8],
+) -> Result<TempFile, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base = temp_dir()?
+    let p = if validate_prefix_ok(prefix)? { prefix } else { "tmp" }
+    let ext_off = validate_ext_offset(ext)?
+    create_temp_file_core(base, base.len(), p, ext, ext_off, data, true)
+}
+
+/// Atomically creates a `0600` (`O_CREAT|O_EXCL`) temp file inside explicit `dir` and writes `data`.
+pub fn TempFile.create_with_bytes_in(
+    dir: str,
+    prefix: str,
+    ext: str,
+    data: [u8],
+) -> Result<TempFile, str> needs { std.sys.Fs, std.sys.Random } {
+    let base_len = verify_existing_dir_len(dir)?
+    let p = if validate_prefix_ok(prefix)? { prefix } else { "tmp" }
+    let ext_off = validate_ext_offset(ext)?
+    create_temp_file_core(dir, base_len, p, ext, ext_off, data, true)
+}
+
+pub fn TempFile.path(tf: TempFile) -> str {
+    tf.path_str.clone()
+}
+
+/// Marks this `TempFile` to survive `close()` without deletion.
+pub fn TempFile.keep(mut tf: TempFile) {
+    tf.keep_on_close = true
+}
+
+/// Consumes the linear `TempFile` guard without deleting the file and returns its path.
+pub fn TempFile.persist(move tf: TempFile) -> str {
+    let TempFile { path_str, keep_on_close: _ } = move tf
+    path_str
+}
+
+/// Consumes the linear `TempFile` guard and removes the file unless `keep()` was called.
+/// Succeeds cleanly if the file was already removed or renamed away.
+pub fn TempFile.close(move tf: TempFile) -> Result<bool, str> needs { std.sys.Fs } {
+    let TempFile { path_str, keep_on_close } = move tf
+    if keep_on_close { return .Ok(false) }
+    match try std.sys.Fs.remove(path_str) {
+        .Ok(_) => .Ok(true)
+        .Err(err) => {
+            if err.kind is .NotFound { .Ok(false) } else { .Err("failed removing temp file") }
+        }
+    }
+}
+
+/// Best-effort linear cleanup suitable for `defer TempFile.close_quiet(move tf)`.
+pub fn TempFile.close_quiet(move tf: TempFile) needs { std.sys.Fs } {
+    let _ = TempFile.close(move tf)
+}
+
+// ---------------------------------------------------------------------------
+// Linear TempDir Guard (Atomic mkdir + Recursive Cleanup on Close)
+// ---------------------------------------------------------------------------
+
+pub linear struct TempDir {
+    priv path_str: str
+    priv keep_on_close: bool
+}
+
+priv fn create_temp_dir_core(base: str, base_len: u64, clean_prefix: str) -> Result<TempDir, str> needs { std.sys.Fs, std.sys.Random } {
+    let attempt: u64 = 0u64
+    while attempt < TEMP_CREATE_RETRIES {
+        let candidate = format_temp_path_slices(base, base_len, clean_prefix, "", 0u64)?
+        match try std.sys.Fs.create_dir(candidate) {
+            .Ok(_) => return .Ok(TempDir { path_str: candidate, keep_on_close: false })
+            .Err(err) => {
+                if err.kind is .Exists {
+                    attempt += 1u64
+                    continue
+                }
+                return .Err("failed creating temp directory")
+            }
+        }
+    }
+    .Err("exhausted retries creating unique temp directory")
+}
+
+/// Atomically creates a unique temp directory under validated `TMPDIR` (or `/tmp`).
+pub fn TempDir.create(prefix: str) -> Result<TempDir, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let base = temp_dir()?
+    let p = if validate_prefix_ok(prefix)? { prefix } else { "tmp" }
+    create_temp_dir_core(base, base.len(), p)
+}
+
+/// Atomically creates a unique temp directory inside explicit validated `dir`.
+pub fn TempDir.create_in(dir: str, prefix: str) -> Result<TempDir, str> needs { std.sys.Fs, std.sys.Random } {
+    let base_len = verify_existing_dir_len(dir)?
+    let p = if validate_prefix_ok(prefix)? { prefix } else { "tmp" }
+    create_temp_dir_core(dir, base_len, p)
+}
+
+pub fn TempDir.path(td: TempDir) -> str {
+    td.path_str.clone()
+}
+
+/// Returns a validated single-segment child path inside this `TempDir`.
+pub fn TempDir.child_path(td: TempDir, name: str) -> Result<str, str> {
+    let _ = validate_child_name_ok(name)?
+    .Ok("${td.path_str}/${name}")
+}
+
+/// Marks this `TempDir` to survive `close()` without deletion.
+pub fn TempDir.keep(mut td: TempDir) {
+    td.keep_on_close = true
+}
+
+/// Consumes the linear `TempDir` guard without deleting the directory and returns its path.
+pub fn TempDir.persist(move td: TempDir) -> str {
+    let TempDir { path_str, keep_on_close: _ } = move td
+    path_str
+}
+
+/// Consumes the linear `TempDir` guard and recursively removes the directory tree
+/// unless `keep()` was called. Succeeds cleanly if already removed.
+pub fn TempDir.close(move td: TempDir) -> Result<bool, str> needs { std.sys.Fs } {
+    let TempDir { path_str, keep_on_close } = move td
+    if keep_on_close { return .Ok(false) }
+    match try std.sys.Fs.remove_tree(path_str) {
+        .Ok(_) => .Ok(true)
+        .Err(err) => {
+            if err.kind is .NotFound { .Ok(false) } else { .Err("failed removing temp directory") }
+        }
+    }
+}
+
+/// Best-effort linear cleanup suitable for `defer TempDir.close_quiet(move td)`.
+pub fn TempDir.close_quiet(move td: TempDir) needs { std.sys.Fs } {
+    let _ = TempDir.close(move td)
+}

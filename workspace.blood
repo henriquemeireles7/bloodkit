@@ -5,6 +5,7 @@ Workspace {
         "packages/mcp",
         "packages/mcp-client",
         "packages/proc",
+        "packages/fs",
         "packages/vault",
         "packages/otel-sink",
         "packages/browser",

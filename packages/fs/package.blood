@@ -1,0 +1,7 @@
+Package {
+    name: "bloodkit.fs"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Random]
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    deps: []
+}
