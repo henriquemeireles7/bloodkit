@@ -1,0 +1,123 @@
+namespace bloodkit.mcp
+
+priv fn run_money_gate_bench_once() -> (u64, u64, u64) needs { std.sys.Clock } {
+    let tok = "Fk9!mP2#qR7@vX4+wZ8%nB3^cL6&jH1*"
+    let policy = MoneyGatePolicy { expected_token: tok.clone() }
+    let iters: u64 = 100_000u64
+
+    let ok1: u64 = 0u64
+    let t0 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < iters {
+        if is_strong_approval_token(tok, policy) { ok1 += 1u64 }
+        i += 1u64
+    }
+    let w1_ns = std.sys.Clock.now() - t0
+    assert ok1 == iters
+
+    let ok2: u64 = 0u64
+    let t1 = std.sys.Clock.now()
+    i = 0u64
+    while i < iters {
+        let d = check_money_gate(policy, "stripe_charge", "billing", "charge invoice 42", tok)
+        if d.allowed && d.money_gated { ok2 += 1u64 }
+        i += 1u64
+    }
+    let w2_ns = std.sys.Clock.now() - t1
+    assert ok2 == iters
+
+    let ok3: u64 = 0u64
+    let t2 = std.sys.Clock.now()
+    i = 0u64
+    while i < iters {
+        let d = check_money_gate(policy, "list_docs", "read", "fetch readme summary", "")
+        if d.allowed && !d.money_gated { ok3 += 1u64 }
+        i += 1u64
+    }
+    let w3_ns = std.sys.Clock.now() - t2
+    assert ok3 == iters
+
+    (w1_ns, w2_ns, w3_ns)
+}
+
+priv fn sort5(mut arr: [u64; 5]) {
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let j = i + 1u64
+        while j < 5u64 {
+            if arr[j] < arr[i] {
+                let tmp = arr[i]
+                arr[i] = arr[j]
+                arr[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn bench_money_gate_5x() -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let w1: [u64; 5] = [0u64; 5]
+    let w2: [u64; 5] = [0u64; 5]
+    let w3: [u64; 5] = [0u64; 5]
+    let r: u64 = 0u64
+    while r < 5u64 {
+        let (a, b, c) = run_money_gate_bench_once()
+        w1[r] = a
+        w2[r] = b
+        w3[r] = c
+        r += 1u64
+    }
+    sort5(mut w1)
+    sort5(mut w2)
+    sort5(mut w3)
+    std.sys.Stdio.eprintln(
+        "BENCH money_gate median5 (100k): W1_token=${w1[2u64] / 1000u64}us (${w1[2u64] / 100_000u64}ns/op) W2_live_spend=${w2[2u64] / 1000u64}us (${w2[2u64] / 100_000u64}ns/op) W3_non_money=${w3[2u64] / 1000u64}us (${w3[2u64] / 100_000u64}ns/op)",
+    )
+    w1[2u64] > 0u64 && w2[2u64] > 0u64 && w3[2u64] > 0u64
+}
+
+test "cl-c8b8: is_strong_approval_token rejects all 13 weak placeholders, periodic periods 1..8, runs>=4, and accepts strong tokens" {
+    let policy = MoneyGatePolicy {}
+    assert is_strong_approval_token("Fk9!mP2#qR7@vX4+wZ8%nB3^cL6&jH1*", policy)
+
+    // All 13 weak placeholder substrings (mixed case) must be rejected even inside a high-entropy token
+    let weak_words: Vec<str> = [
+        "ApPrOvEd", "OvErRiDe", "ByPaSs", "PaSsWoRd", "12345678",
+        "ChAnGeMe", "PlAcEhOlDeR", "DuMmY", "DeFaUlT", "ExAmPlE",
+        "TeSt-ToKeN", "TeSt_ToKeN", "AdMiN",
+    ]
+    for w in weak_words {
+        assert !is_strong_approval_token("Fk9!mP2#${w}@vX4+wZ8%nB3^cL6&", policy)
+        assert !is_strong_approval_token("${w}Fk9!mP2#qR7@vX4+wZ8%nB3^", policy)
+        assert !is_strong_approval_token("Fk9!mP2#qR7@vX4+wZ8%nB3^${w}", policy)
+    }
+
+    // Periodic tokens of period 1..8 must be rejected (period 8 needs 8 distinct chars -> 24 chars)
+    assert !is_strong_approval_token("Ab1!Cd2@Ab1!Cd2@Ab1!Cd2@", policy)
+    assert !is_strong_approval_token("Ab1!Cd2Ab1!Cd2Ab1!Cd2Ab1!Cd2", policy)
+    assert !is_strong_approval_token("Ab1!CdAb1!CdAb1!CdAb1!Cd", policy)
+    // Period 9 is NOT rejected (only periods 1..8 are periodic)
+    assert is_strong_approval_token("Ab1!Cd2@eAb1!Cd2@eAb1!Cd2@e", policy)
+
+    // Run length >= 4 rejected; run length 3 accepted
+    assert !is_strong_approval_token("Fk9!mP2#AAAAvX4+wZ8%nB3^cL6&", policy)
+    assert is_strong_approval_token("Fk9!mP2#AAAvX4+wZ8%nB3^cL6&", policy)
+
+    // R2 regression: shared-bit 2-byte LUT pairs must NOT false-positive non-placeholder words
+    assert is_strong_approval_token("Fk9!mP2#apmin4+wZ8%nB3^cL6&jH1*", policy)
+    assert is_strong_approval_token("Fk9!mP2#plssword+wZ8%nB3^cL6&jH", policy)
+    assert is_strong_approval_token("Fk9!mP2#dufault4+wZ8%nB3^cL6&jH", policy)
+    assert is_strong_approval_token("Fk9!mP2#txst_token+wZ8%nB3^cL6&", policy)
+
+    // Control / whitespace / non-ASCII rejected
+    assert !is_strong_approval_token("Fk9!mP2# qR7@vX4+wZ8%nB3^cL6&", policy)
+    assert !is_strong_approval_token("Fk9!mP2#\tqR7@vX4+wZ8%nB3^cL6&", policy)
+    assert !is_strong_approval_token("Fk9!mP2#ñR7@vX4+wZ8%nB3^cL6&", policy)
+}
+
+test "bench: money_gate 5-run median" {
+    provide { std.sys.Host } {
+        assert bench_money_gate_5x()
+    }
+}

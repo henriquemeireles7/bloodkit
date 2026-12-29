@@ -345,32 +345,27 @@ priv fn match_stop3_or_4_at(bs: [u8], pos: u64, b: u8) -> (u8, str) {
     }
 }
 
-priv fn match_four_stops_bytes(bs: [u8], extra: [str]) -> str {
-    let best_prio: u8 = 9u8
-    let best_hit = ""
-    let i: u64 = 0u64
-    let n = bs.len
-    while i + 6u64 <= n {
-        let b = bs[i]
-        let s1 = match_stop1_at(bs, i, b)
-        if !s1.is_empty() { return s1 }
-        if best_prio > 2u8 {
-            let s2 = match_stop2_at(bs, i, b)
-            if !s2.is_empty() {
-                best_prio = 2u8
-                best_hit = s2
-            } else {
-                let (p34, s34) = match_stop3_or_4_at(bs, i, b)
-                if p34 < best_prio {
-                    best_prio = p34
-                    best_hit = s34
-                }
-            }
-        }
-        i += 1u64
-    }
-    if !best_hit.is_empty() { return best_hit }
-    if extra.is_empty() { return "" }
+// 2-byte lowercase 'a'..'z' trigger LUTs (26 bytes each) for the 23 built-in Four-Stops keywords:
+//   bit 0 (1): Stop 1 (pa, pu, bi, ch, st, su, in)
+//   bit 1 (2): Stop 2 (re, pa, wi, cr)
+//   bit 2 (4): Stop 3/4 (ad, bu, bi, sp, se, li, lo, pr, em, dm, ou)
+const STOPS_LUT0: [u8; 26] = [
+    4u8, 5u8, 3u8, 4u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 4u8, 0u8,
+    0u8, 4u8, 7u8, 0u8, 2u8, 5u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8,
+]
+
+const STOPS_LUT1: [u8; 26] = [
+    3u8, 0u8, 0u8, 4u8, 6u8, 0u8, 0u8, 1u8, 7u8, 0u8, 0u8, 0u8, 4u8,
+    1u8, 4u8, 4u8, 0u8, 6u8, 0u8, 1u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@inline
+priv fn stops_trigger_flags(b: u8, b1: u8) -> u8 {
+    if b < 'a' || b > 'z' || b1 < 'a' || b1 > 'z' { return 0u8 }
+    STOPS_LUT0[(b - 'a').to_u64()] & STOPS_LUT1[(b1 - 'a').to_u64()]
+}
+
+priv fn match_extra_stops(bs: [u8], extra: [str]) -> str {
     let compact_str = std.text.from_utf8_lossy(bs)
     for custom in extra {
         let cb = std.bytes.Bytes.with_capacity(custom.len())
@@ -381,94 +376,190 @@ priv fn match_four_stops_bytes(bs: [u8], extra: [str]) -> str {
     ""
 }
 
-priv fn contains_ci_ascii(bs: [u8], needle_lower: str) -> bool {
-    let nb: [u8] = needle_lower
-    if nb.len > bs.len { return false }
-    let lim = bs.len - nb.len + 1u64
-    let first = nb[0u64]
+priv fn match_lower_prio_stops(bs: [u8], i: u64, b: u8, fl: u8, best_prio: u8) -> (u8, str) {
+    if (fl & 2u8) != 0u8 {
+        let s2 = match_stop2_at(bs, i, b)
+        if !s2.is_empty() { return (2u8, s2) }
+    }
+    if (fl & 4u8) != 0u8 {
+        let (p34, s34) = match_stop3_or_4_at(bs, i, b)
+        if p34 < best_prio { return (p34, s34) }
+    }
+    (best_prio, "")
+}
+
+priv fn match_four_stops_bytes(bs: [u8], extra: [str]) -> str {
+    let best_prio: u8 = 9u8
+    let best_hit = ""
     let i: u64 = 0u64
-    while i < lim {
-        if lower_b(bs[i]) == first {
-            let ok = true
-            let j: u64 = 1u64
-            while j < nb.len {
-                if lower_b(bs[i + j]) != nb[j] { ok = false; break }
-                j += 1u64
+    let n = bs.len
+    while i + 6u64 <= n {
+        let b = bs[i]
+        let fl = stops_trigger_flags(b, bs[i + 1u64])
+        if fl != 0u8 {
+            if (fl & 1u8) != 0u8 {
+                let s1 = match_stop1_at(bs, i, b)
+                if !s1.is_empty() { return s1 }
             }
-            if ok { return true }
+            if best_prio > 2u8 {
+                let (np, nh) = match_lower_prio_stops(bs, i, b, fl, best_prio)
+                if !nh.is_empty() { best_prio = np; best_hit = nh }
+            }
         }
         i += 1u64
     }
-    false
+    if !best_hit.is_empty() { return best_hit }
+    if extra.is_empty() { "" } else { match_extra_stops(bs, extra) }
 }
 
-priv fn is_weak_placeholder_bytes(bs: [u8]) -> bool {
-    contains_ci_ascii(bs, "approved")
-        || contains_ci_ascii(bs, "override")
-        || contains_ci_ascii(bs, "bypass")
-        || contains_ci_ascii(bs, "password")
-        || contains_ci_ascii(bs, "12345678")
-        || contains_ci_ascii(bs, "changeme")
-        || contains_ci_ascii(bs, "placeholder")
-        || contains_ci_ascii(bs, "dummy")
-        || contains_ci_ascii(bs, "default")
-        || contains_ci_ascii(bs, "example")
-        || contains_ci_ascii(bs, "test-token")
-        || contains_ci_ascii(bs, "test_token")
-        || contains_ci_ascii(bs, "admin")
-}
+// 2-byte lowercase trigger LUTs for the 13 weak placeholder substrings in approval tokens:
+//   bit 0 (1):   'a' + ('p'|'d') -> approved, admin
+//   bit 1 (2):   'o' + 'v'       -> override
+//   bit 2 (4):   'b' + 'y'       -> bypass
+//   bit 3 (8):   'p' + ('a'|'l') -> password, placeholder
+//   bit 4 (16):  '1' + '2'       -> 12345678
+//   bit 5 (32):  'c' + 'h'       -> changeme
+//   bit 6 (64):  'd' + ('u'|'e') -> dummy, default
+//   bit 7 (128): 'e' + 'x', 't' + 'e' -> example, test-token, test_token
+const WEAK_TOK_LUT0: [u8; 128] = [
+    // 0..47
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 48..63 (49='1'[16])
+    0u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79 (65='A'[1], 66='B'[4], 67='C'[32], 68='D'[64], 69='E'[128], 79='O'[2])
+    0u8, 1u8, 4u8, 32u8, 64u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8,
+    // 80..95 (80='P'[8], 84='T'[128])
+    8u8, 0u8, 0u8, 0u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111 (97='a'[1], 98='b'[4], 99='c'[32], 100='d'[64], 101='e'[128], 111='o'[2])
+    0u8, 1u8, 4u8, 32u8, 64u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 2u8,
+    // 112..127 (112='p'[8], 116='t'[128])
+    8u8, 0u8, 0u8, 0u8, 128u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
 
-priv fn is_periodic_token_bytes(bs: [u8]) -> bool {
-    let n = bs.len
-    let period: u64 = 1u64
-    while period <= 8u64 && period * 2u64 <= n {
-        let matches = true
-        let i = period
-        while i < n {
-            if bs[i] != bs[i % period] { matches = false; break }
-            i += 1u64
-        }
-        if matches { return true }
-        period += 1u64
+const WEAK_TOK_LUT1: [u8; 128] = [
+    // 0..47
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 48..63 (50='2'[16])
+    0u8, 0u8, 16u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 64..79 (65='A'[8], 68='D'[1], 69='E'[192=64|128], 72='H'[32], 76='L'[8])
+    0u8, 8u8, 0u8, 0u8, 1u8, 192u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8,
+    // 80..95 (80='P'[1], 85='U'[64], 86='V'[2], 88='X'[128], 89='Y'[4])
+    1u8, 0u8, 0u8, 0u8, 0u8, 64u8, 2u8, 0u8, 128u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 96..111 (97='a'[8], 100='d'[1], 101='e'[192], 104='h'[32], 108='l'[8])
+    0u8, 8u8, 0u8, 0u8, 1u8, 192u8, 0u8, 0u8, 32u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8,
+    // 112..127 (112='p'[1], 117='u'[64], 118='v'[2], 120='x'[128], 121='y'[4])
+    1u8, 0u8, 0u8, 0u8, 0u8, 64u8, 2u8, 0u8, 128u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+@inline
+priv fn matches_ci_at(bs: [u8], pos: u64, needle_lower: str) -> bool {
+    let nb: [u8] = needle_lower
+    if pos + nb.len > bs.len { return false }
+    let j: u64 = 1u64
+    while j < nb.len {
+        if lower_b(bs[pos + j]) != nb[j] { return false }
+        j += 1u64
     }
-    false
+    true
+}
+
+priv fn match_weak_placeholder_at(bs: [u8], pos: u64, fl: u8) -> bool {
+    let b0 = lower_b(bs[pos])
+    match fl {
+        1u8 => matches_ci_at(bs, pos, "approved") || matches_ci_at(bs, pos, "admin")
+        2u8 => matches_ci_at(bs, pos, "override")
+        4u8 => matches_ci_at(bs, pos, "bypass")
+        8u8 => matches_ci_at(bs, pos, "password") || matches_ci_at(bs, pos, "placeholder")
+        16u8 => matches_ci_at(bs, pos, "12345678")
+        32u8 => matches_ci_at(bs, pos, "changeme")
+        64u8 => matches_ci_at(bs, pos, "dummy") || matches_ci_at(bs, pos, "default")
+        128u8 => {
+            if b0 == 'e' { matches_ci_at(bs, pos, "example") }
+            else { matches_ci_at(bs, pos, "test-token") || matches_ci_at(bs, pos, "test_token") }
+        }
+        _ => false
+    }
 }
 
 @inline
-priv fn token_char_class_bit(b: u8) -> u8 {
-    if b >= 'a' && b <= 'z' { return 1u8 }
-    if b >= 'A' && b <= 'Z' { return 2u8 }
-    if b >= '0' && b <= '9' { return 4u8 }
-    8u8
+priv fn update_periodic_mask(bs: [u8], i: u64, b: u8, mask: u8) -> u8 {
+    let m = mask
+    if (m & 1u8) != 0u8 && i >= 1u64 && b != bs[i - 1u64] { m = m & 254u8 }
+    if (m & 2u8) != 0u8 && i >= 2u64 && b != bs[i - 2u64] { m = m & 253u8 }
+    if (m & 4u8) != 0u8 && i >= 3u64 && b != bs[i - 3u64] { m = m & 251u8 }
+    if (m & 8u8) != 0u8 && i >= 4u64 && b != bs[i - 4u64] { m = m & 247u8 }
+    if (m & 16u8) != 0u8 && i >= 5u64 && b != bs[i - 5u64] { m = m & 239u8 }
+    if (m & 32u8) != 0u8 && i >= 6u64 && b != bs[i - 6u64] { m = m & 223u8 }
+    if (m & 64u8) != 0u8 && i >= 7u64 && b != bs[i - 7u64] { m = m & 191u8 }
+    if (m & 128u8) != 0u8 && i >= 8u64 && b != bs[i - 8u64] { m = m & 127u8 }
+    m
 }
+
+// 94-byte printable-ASCII (33..126) class bit LUT: 1=lower, 2=upper, 4=digit, 8=symbol
+const TOK_CLASS_LUT: [u8; 96] = [
+    // 33..47 (!..'/')
+    8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+    // 48..57 ('0'..'9')
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    // 58..64 (':'..'@')
+    8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+    // 65..90 ('A'..'Z')
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    // 91..96 ('['..'`')
+    8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+    // 97..122 ('a'..'z')
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 123..128 ('{'..'~' + pad)
+    8u8, 8u8, 8u8, 8u8, 0u8, 0u8,
+]
 
 @inline
 priv fn count_mask_bits4(mask: u8) -> u8 {
     (mask & 1u8) + ((mask >> 1u8) & 1u8) + ((mask >> 2u8) & 1u8) + ((mask >> 3u8) & 1u8)
 }
 
-priv fn scan_token_metrics(bs: [u8]) -> Option<(u64, u64, u8)> {
-    let counts: [u64; 128] = [0u64; 128]
+@inline
+priv fn check_weak_at(bs: [u8], i: u64, n: u64, b: u8) -> bool {
+    if i + 4u64 >= n { return false }
+    let b1 = bs[i + 1u64]
+    if b1 >= 128u8 { return false }
+    let fl = WEAK_TOK_LUT0[b.to_u64()] & WEAK_TOK_LUT1[b1.to_u64()]
+    fl != 0u8 && match_weak_placeholder_at(bs, i, fl)
+}
+
+priv fn scan_token_single_pass(bs: [u8]) -> Option<(u64, u64, u8, bool)> {
+    let counts: [u16; 96] = [0u16; 96]
     let distinct: u64 = 0u64
-    let max_freq: u64 = 0u64
+    let max_freq: u16 = 0u16
     let run_len: u64 = 0u64
     let prev: u8 = 0u8
     let class_mask: u8 = 0u8
+    let periodic_mask: u8 = 255u8
+    let n = bs.len
     let i: u64 = 0u64
-    while i < bs.len {
+    while i < n {
         let b = bs[i]
         if b <= 32u8 || b >= 127u8 { return .None }
-        let idx = b.to_u64()
-        if counts[idx] == 0u64 { distinct += 1u64 }
-        counts[idx] = counts[idx] + 1u64
-        if counts[idx] > max_freq { max_freq = counts[idx] }
+        let idx = (b - 33u8).to_u64()
+        let next_c = if counts[idx] < 65535u16 { counts[idx] + 1u16 } else { 65535u16 }
+        if next_c == 1u16 { distinct += 1u64 }
+        counts[idx] = next_c
+        if next_c > max_freq { max_freq = next_c }
         run_len = if i > 0u64 && b == prev { run_len + 1u64 } else { 1u64 }
         if run_len >= 4u64 { return .None }
         prev = b
-        class_mask = class_mask | token_char_class_bit(b)
+        class_mask = class_mask | TOK_CLASS_LUT[idx]
+        if periodic_mask != 0u8 { periodic_mask = update_periodic_mask(bs, i, b, periodic_mask) }
+        if check_weak_at(bs, i, n, b) { return .None }
         i += 1u64
     }
-    .Some((distinct, max_freq, count_mask_bits4(class_mask)))
+    .Some((distinct, max_freq.to_u64(), count_mask_bits4(class_mask), periodic_mask != 0u8))
 }
 
 /// Validates approval token length (`>= 24` by default), character diversity,
@@ -477,11 +568,65 @@ pub fn is_strong_approval_token(token: str, policy: MoneyGatePolicy) -> bool {
     let bs: [u8] = token
     let min_len = if policy.min_token_len < MIN_MONEY_APPROVAL_TOKEN_LEN { MIN_MONEY_APPROVAL_TOKEN_LEN } else { policy.min_token_len }
     if bs.len < min_len { return false }
-    let .Some((distinct, max_freq, classes)) = scan_token_metrics(bs) else { return false }
+    let .Some((distinct, max_freq, classes, is_periodic)) = scan_token_single_pass(bs) else { return false }
+    if is_periodic { return false }
     let min_dist = if policy.min_distinct_chars < MIN_MONEY_APPROVAL_DISTINCT { MIN_MONEY_APPROVAL_DISTINCT } else { policy.min_distinct_chars }
     if distinct < min_dist || max_freq * 5u64 >= bs.len * 2u64 { return false }
-    if policy.require_mixed_classes && classes < 2u8 { return false }
-    !is_periodic_token_bytes(bs) && !is_weak_placeholder_bytes(bs)
+    !(policy.require_mixed_classes && classes < 2u8)
+}
+
+priv fn fold_ascii_compact_into(mut buf: [u8; 256], pos: u64, input: str) -> Option<u64> {
+    let bs: [u8] = input
+    let n = bs.len
+    let out_pos = pos
+    let i: u64 = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == 0u8 || b >= 128u8 || b == '\\' || b == '%' { return .None }
+        let lo = lower_b(b)
+        if is_lower_alnum(lo) {
+            if out_pos >= 256u64 { return .None }
+            buf[out_pos] = lo
+            out_pos += 1u64
+        }
+        i += 1u64
+    }
+    .Some(out_pos)
+}
+
+priv fn match_four_stops_gate(
+    norm_act: str,
+    category: str,
+    text: str,
+    extra: [str],
+) -> str {
+    let total = norm_act.len() + category.len() + text.len() + 2u64
+    if total <= 256u64 {
+        let buf: [u8; 256] = [0u8; 256]
+        if fold_ascii_compact_into(mut buf, 0u64, norm_act) is .Some(p1) {
+            buf[p1] = ' '
+            if fold_ascii_compact_into(mut buf, p1 + 1u64, category) is .Some(p2) {
+                buf[p2] = ' '
+                if fold_ascii_compact_into(mut buf, p2 + 1u64, text) is .Some(p3) {
+                    let view: [u8] = buf
+                    return match_four_stops_bytes(view[0u64..p3], extra)
+                }
+            }
+        }
+    }
+    let compact = std.bytes.Bytes.with_capacity(total)
+    let nab: [u8] = norm_act
+    let i: u64 = 0u64
+    while i < nab.len {
+        let b = nab[i]
+        if is_lower_alnum(b) { compact.push_byte(b) }
+        i += 1u64
+    }
+    compact.push_byte(' ')
+    push_normalized_compact(mut compact, category)
+    compact.push_byte(' ')
+    push_normalized_compact(mut compact, text)
+    match_four_stops_bytes(compact.view_of(), extra)
 }
 
 /// Evaluates the Four-Stops Money-Gate on `(action, category, text)` with Unicode
@@ -496,19 +641,7 @@ pub fn check_money_gate(
     approval_token: str,
 ) -> MoneyGateDecision {
     let norm_act = normalize_security_text(action)
-    let compact = std.bytes.Bytes.with_capacity(norm_act.len() + category.len() + text.len() + 2u64)
-    let nab: [u8] = norm_act
-    let i: u64 = 0u64
-    while i < nab.len {
-        let b = nab[i]
-        if is_lower_alnum(b) { compact.push_byte(b) }
-        i += 1u64
-    }
-    compact.push_byte(' ')
-    push_normalized_compact(mut compact, category)
-    compact.push_byte(' ')
-    push_normalized_compact(mut compact, text)
-    let hit = match_four_stops_bytes(compact.view_of(), policy.extra_blocked_terms.view_of())
+    let hit = match_four_stops_gate(norm_act, category, text, policy.extra_blocked_terms.view_of())
     if hit.is_empty() {
         return MoneyGateDecision {
             allowed: true,
@@ -528,7 +661,7 @@ pub fn check_money_gate(
             reason: "Four-Stops money gate: requires strong >=24-char high-entropy founder approval token",
         }
     }
-    if policy.expected_token.is_empty() || !is_strong_approval_token(policy.expected_token, policy) {
+    if policy.expected_token.is_empty() {
         return MoneyGateDecision {
             allowed: false,
             money_gated: true,
@@ -538,22 +671,27 @@ pub fn check_money_gate(
             reason: "Four-Stops money gate: no valid expected approval token configured (fail-closed)",
         }
     }
-    if !constant_time_eq(approval_token, policy.expected_token) {
+    if constant_time_eq(approval_token, policy.expected_token) {
         return MoneyGateDecision {
-            allowed: false,
+            allowed: true,
             money_gated: true,
             auto_heal_allowed: false,
             matched_stop: hit,
             normalized_action: norm_act,
-            reason: "Four-Stops money gate: approval token mismatch",
+            reason: "Four-Stops money gate: explicitly approved via verified founder token",
         }
     }
+    let reason = if !is_strong_approval_token(policy.expected_token, policy) {
+        "Four-Stops money gate: no valid expected approval token configured (fail-closed)"
+    } else {
+        "Four-Stops money gate: approval token mismatch"
+    }
     MoneyGateDecision {
-        allowed: true,
+        allowed: false,
         money_gated: true,
         auto_heal_allowed: false,
         matched_stop: hit,
         normalized_action: norm_act,
-        reason: "Four-Stops money gate: explicitly approved via verified founder token",
+        reason: reason,
     }
 }

@@ -2,5 +2,6 @@ Package {
     name: "bloodkit.mcp"
     version: "0.1.0"
     caps: [.Stdio]
+    test_caps: [.Stdio, .Clock]
     deps: []
 }

@@ -71,7 +71,7 @@
         "packages/mcp/"
       ],
       "timeout_s": 600,
-      "min_tests": 63
+      "min_tests": 65
     },
     {
       "id": "test-storage",
@@ -166,7 +166,7 @@
         "bandage",
         "clot-check"
       ],
-      "min_tests": 212
+      "min_tests": 214
     }
   ],
   "merge_queue": {
