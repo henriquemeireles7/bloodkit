@@ -295,3 +295,388 @@ test "cl-bd8e: a child killed at timeout_ms reports timed_out, not spawn failed"
         assert !missing.ok && !missing.timed_out && missing.blocked_reason.starts_with("spawn failed")
     }
 }
+
+priv fn write_exec_script(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let bytes: Vec<u8> = []
+    let raw: [u8] = content
+    for b in raw { bytes.push(b) }
+    let wr = try std.sys.Fs.write(path, bytes)
+    if wr is .Err(_) { return false }
+    let chmod_pol = ProcPolicy { allowed_bins: ["chmod"] }
+    let r = run_sandboxed(chmod_pol, "chmod", ["0700", path.clone()])
+    r.ok
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+priv fn assert_detached_none(move opt: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match move opt {
+        .Some(c) => { std.sys.IoChild.abort(move c); assert false }
+        .None => {}
+    }
+}
+
+priv fn assert_detached_err(move res: Result<std.sys.IoChild, str>) needs { std.sys.Process } {
+    match move res {
+        .Ok(c) => { std.sys.IoChild.abort(move c); assert false }
+        .Err(_) => {}
+    }
+}
+
+test "cl-4460: merge_env_pairs honors inherit_env allowlist, extra_env overrides, dedup, and fail-closed validation" {
+    let host: Vec<(str, str)> = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/tester"),
+        ("USER", "tester"),
+        ("API_KEY", "placeholder-secret"),
+        ("MY_SECRET", "placeholder-secret"),
+        ("LD_PRELOAD", "/tmp/evil.so"),
+        ("GZIP", "-6"),
+    ]
+
+    // Inherited allowlist restricts host vars AND still scrubs sensitive keys listed in allowlist
+    let allow: Vec<str> = ["PATH", "API_KEY", "MY_SECRET", "LD_PRELOAD"]
+    let extra: Vec<(str, str)> = [("GZIP", "-1"), ("CUSTOM_FLAG", "yes"), ("CUSTOM_FLAG", "final")]
+    let merged = match merge_env_pairs(host.view_of(), allow.view_of(), extra.view_of()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert merged.len() == 3u64
+    assert merged[0u64] == "PATH=/usr/bin:/bin"
+    assert merged[1u64] == "GZIP=-1"
+    assert merged[2u64] == "CUSTOM_FLAG=final"
+
+    // Empty allowlist inherits all non-sensitive host vars while overriding matching extra_env keys
+    let over: Vec<(str, str)> = [("GZIP", "-9")]
+    let merged_all = match merge_env_pairs(host.view_of(), [], over.view_of()) {
+        .Ok(v) => v
+        .Err(_) => { assert false; return }
+    }
+    assert merged_all.len() == 4u64
+    assert merged_all[0u64] == "PATH=/usr/bin:/bin"
+    assert merged_all[1u64] == "HOME=/home/tester"
+    assert merged_all[2u64] == "USER=tester"
+    assert merged_all[3u64] == "GZIP=-9"
+
+    // Invalid keys, NUL values, and sensitive extra_env keys fail closed
+    assert merge_env_pairs(host.view_of(), [], [("", "1")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [("BAD=KEY", "1")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [("BAD\x00KEY", "1")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [("BAD\nKEY", "1")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [(" BAD", "1")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [("BAD\x7fKEY", "1")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [("GOOD_KEY", "val\x00nul")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [("API_KEY", "placeholder")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [("MY_SECRET", "placeholder")]) is .Err(_)
+    assert merge_env_pairs(host.view_of(), [], [("LD_PRELOAD", "/tmp/x.so")]) is .Err(_)
+
+    // Exhaustive 0..255 bitmask parity for is_meta_byte and is_prog_bad_byte
+    let bi: u64 = 0u64
+    while bi < 256u64 {
+        let b = bi.to_u8()
+        let ref_meta = if b < 32u8 { b != '\t' }
+            else if b == 127u8 { true }
+            else if b > '}' { false }
+            else {
+                b == ';' || b == '|' || b == '&' || b == '`' || b == '$'
+                    || b == '(' || b == ')' || b == '<' || b == '>' || b == '{' || b == '}'
+            }
+        assert is_meta_byte(b) == ref_meta
+        let ref_prog_bad = b <= 32u8 || b == 127u8 || b == '\\' || ref_meta
+        assert is_prog_bad_byte(b) == ref_prog_bad
+        bi += 1u64
+    }
+}
+
+test "cl-4460: live run_sandboxed_env passes extra_env, enforces inherit_env, cwd, timeout, and signal exit codes" {
+    provide { std.sys.Host } {
+        // 1. Live extra_env + inherit_env allowlist via printenv
+        let env_pol = ProcPolicy {
+            allowed_bins: ["printenv"],
+            inherit_env: ["PATH", "API_KEY", "SECRET"],
+            max_output_bytes: 65_536u64,
+        }
+        let env_res = match run_sandboxed_env(
+            env_pol,
+            "printenv",
+            [],
+            [("BLOODKIT_ENV_TEST", "value_4460"), ("BLOODKIT_STAGE", "live")],
+        ) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert env_res.ok && env_res.exit_code == 0i32 && env_res.signal == 0i32 && !env_res.timed_out
+        let saw_test = false
+        let saw_stage = false
+        for line in env_res.stdout.lines() {
+            if line.is_empty() { continue }
+            if line == "BLOODKIT_ENV_TEST=value_4460" { saw_test = true }
+            if line == "BLOODKIT_STAGE=live" { saw_stage = true }
+            let eq = std.text.find(line, "=") ?? line.len()
+            let key = line[0u64..eq].clone()
+            assert !is_sensitive_env_key(key)
+            assert key == "PATH" || key == "BLOODKIT_ENV_TEST" || key == "BLOODKIT_STAGE"
+        }
+        assert saw_test && saw_stage
+
+        // 2. Invalid extra_env keys/values rejected before spawn
+        assert run_sandboxed_env(env_pol, "printenv", [], [("", "x")]) is .Err(_)
+        assert run_sandboxed_env(env_pol, "printenv", [], [("A=B", "x")]) is .Err(_)
+        assert run_sandboxed_env(env_pol, "printenv", [], [("A\x00B", "x")]) is .Err(_)
+        assert run_sandboxed_env(env_pol, "printenv", [], [("A\x1bB", "x")]) is .Err(_)
+        assert run_sandboxed_env(env_pol, "printenv", [], [("SAFE", "a\x00b")]) is .Err(_)
+        assert run_sandboxed_env(env_pol, "printenv", [], [("API_KEY", "x")]) is .Err(_)
+
+        // 3. cwd honored
+        let cwd_pol = ProcPolicy { allowed_bins: ["pwd"], cwd: "/tmp" }
+        let cwd_res = match run_sandboxed_env(cwd_pol, "pwd", [], []) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        let expected_tmp = match try std.sys.Fs.resolve("/tmp") {
+            .Ok(p) => p
+            .Err(_) => "/tmp"
+        }
+        assert cwd_res.ok && cwd_res.exit_code == 0i32 && cwd_res.stdout.trim() == expected_tmp
+
+        // 4. Timeout sets timed_out: true
+        let to_pol = ProcPolicy { allowed_bins: ["sleep"], timeout_ms: 250u64 }
+        let to_res = match run_sandboxed_env(to_pol, "sleep", ["5"], []) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert !to_res.ok && to_res.timed_out && to_res.exit_code == -1i32
+
+        // 5. Real OS signal termination sets positive signal and negative exit_code
+        let pid = std.sys.Process.pid()
+        let sig15_script = "/tmp/bloodkit-proc-sig15-${pid}"
+        let sig9_script = "/tmp/bloodkit-proc-sig9-${pid}"
+        defer {
+            remove_if_exists(sig15_script)
+            remove_if_exists(sig9_script)
+        }
+        assert write_exec_script(sig15_script, "#!/bin/sh\nkill -15 $$$$\n")
+        assert write_exec_script(sig9_script, "#!/bin/sh\nkill -9 $$$$\n")
+
+        let sig_pol = ProcPolicy { allowed_bins: [sig15_script.clone(), sig9_script.clone()], timeout_ms: 5_000u64 }
+        let r15 = match run_sandboxed_env(sig_pol, sig15_script, [], []) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert !r15.ok && !r15.timed_out && r15.signal == 15i32 && r15.exit_code == -15i32
+
+        let r9 = match run_sandboxed_env(sig_pol, sig9_script, [], []) {
+            .Ok(r) => r
+            .Err(_) => { assert false; return }
+        }
+        assert !r9.ok && !r9.timed_out && r9.signal == 9i32 && r9.exit_code == -9i32
+    }
+}
+
+test "cl-4460: live spawn_detached and spawn_detached_env return immediately with scrubbed env and clean reap" {
+    provide { std.sys.Host } {
+        // Blocked shell and unlisted bin return .None / .Err
+        let block_pol = ProcPolicy { allowed_bins: ["sleep", "/bin/sh"] }
+        assert_detached_none(move spawn_detached(block_pol, "/bin/sh", ["x"]))
+        assert_detached_none(move spawn_detached(block_pol, "echo", ["x"]))
+        assert_detached_err(move spawn_detached_env(block_pol, "sleep", ["1"], [("BAD=KEY", "1")]))
+
+        // Non-waiting detached spawn of sleep 10 returns immediately while child is running
+        let sleep_pol = ProcPolicy { allowed_bins: ["sleep"] }
+        let t0 = std.sys.Clock.now()
+        let child_opt = spawn_detached(sleep_pol, "sleep", ["10"])
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert elapsed_ms < 2_000u64
+        match move child_opt {
+            .Some(child) => {
+                let cpid = std.sys.IoChild.pid(child)
+                assert cpid > 0u32
+                std.sys.IoChild.abort(move child)
+            }
+            .None => assert false
+        }
+
+        // Detached child receives scrubbed env + inherit_env allowlist + extra_env overrides
+        let pid = std.sys.Process.pid()
+        let env_script = "/tmp/bloodkit-proc-detenv-${pid}"
+        let env_out = "/tmp/bloodkit-proc-detenv-out-${pid}.txt"
+        defer {
+            remove_if_exists(env_script)
+            remove_if_exists(env_out)
+        }
+        assert write_exec_script(env_script, "#!/bin/sh\nprintenv > \"$1\"\n")
+        let det_pol = ProcPolicy {
+            allowed_bins: [env_script.clone()],
+            inherit_env: ["PATH", "API_KEY", "SECRET"],
+            cwd: "/tmp",
+        }
+        let det_res = spawn_detached_env(
+            det_pol,
+            env_script,
+            [env_out.clone()],
+            [("BLOODKIT_DETACHED_OK", "yes_4460")],
+        )
+        match move det_res {
+            .Ok(child) => {
+                let exit = match try std.sys.IoChild.wait(move child) {
+                    .Ok(e) => e
+                    .Err(_) => { assert false; return }
+                }
+                assert exit is .Code { code: 0u8 }
+            }
+            .Err(_) => { assert false; return }
+        }
+        let dump_opt: Option<str> = try std.sys.Fs.read_text(env_out)
+        let dump = match dump_opt {
+            .Some(s) => s
+            .None => { assert false; return }
+        }
+        let saw_det = false
+        for line in dump.lines() {
+            if line.is_empty() { continue }
+            if line == "BLOODKIT_DETACHED_OK=yes_4460" { saw_det = true }
+            let eq = std.text.find(line, "=") ?? line.len()
+            let key = line[0u64..eq].clone()
+            assert !is_sensitive_env_key(key)
+        }
+        assert saw_det
+    }
+}
+
+priv fn make_bench_host_env() -> Vec<(str, str)> {
+    [
+        ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"),
+        ("HOME", "/home/user"),
+        ("USER", "user"),
+        ("LOGNAME", "user"),
+        ("SHELL", "/bin/bash"),
+        ("TERM", "xterm-256color"),
+        ("LANG", "C.UTF-8"),
+        ("LC_ALL", "C.UTF-8"),
+        ("TZ", "UTC"),
+        ("TMPDIR", "/tmp"),
+        ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ("XDG_CONFIG_HOME", "/home/user/.config"),
+        ("XDG_CACHE_HOME", "/home/user/.cache"),
+        ("XDG_DATA_HOME", "/home/user/.local/share"),
+        ("EDITOR", "vim"),
+        ("PAGER", "less"),
+        ("COLORTERM", "truecolor"),
+        ("PWD", "/home/user/workspace/project"),
+        ("OLDPWD", "/home/user/workspace"),
+        ("SHLVL", "2"),
+        ("HOSTNAME", "fleet-node-01"),
+        ("ARCH", "x86_64"),
+        ("RUST_LOG", "info"),
+        ("BLOOD_JOBS", "4"),
+        ("BLOOD_CACHE_DIR", "/home/user/.cache/blood"),
+        ("CARGO_HOME", "/home/user/.cargo"),
+        ("GOPATH", "/home/user/go"),
+        ("GZIP", "-6"),
+        ("NO_COLOR", "1"),
+        ("CI", "true"),
+        ("GITHUB_TOKEN", "placeholder-secret"),
+        ("AWS_SECRET_ACCESS_KEY", "placeholder-secret"),
+        ("ANTHROPIC_API_KEY", "placeholder-secret"),
+        ("OPENAI_API_KEY", "placeholder-secret"),
+        ("STRIPE_API_KEY", "placeholder-secret"),
+        ("DATABASE_URL", "postgres://user:pass@localhost/db"),
+        ("LD_PRELOAD", "/tmp/hook.so"),
+        ("DYLD_INSERT_LIBRARIES", "/tmp/hook.dylib"),
+        ("BASH_ENV", "/tmp/env.sh"),
+        ("NODE_OPTIONS", "--max-old-space-size=4096"),
+    ]
+}
+
+priv fn median5(mut vals: Vec<u64>) -> u64 {
+    let i: u64 = 0u64
+    while i < vals.len() {
+        let j = i + 1u64
+        while j < vals.len() {
+            if vals[j] < vals[i] {
+                let tmp = vals[i]
+                vals[i] = vals[j]
+                vals[j] = tmp
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    vals[vals.len() / 2u64]
+}
+
+test "bench: merge_env_pairs and validate_command hot path" {
+    provide { std.sys.Host } {
+        let host = make_bench_host_env()
+        let allow: Vec<str> = ["PATH", "HOME", "LANG", "TMPDIR", "BLOOD_JOBS"]
+        let extra: Vec<(str, str)> = [
+            ("GZIP", "-1"),
+            ("BLOOD_JOBS", "2"),
+            ("BLOODSERVER_SLOT", "3"),
+            ("LC_ALL", "C"),
+            ("NO_COLOR", "1"),
+            ("CUSTOM_TRACE_ID", "tr_0123456789abcdef"),
+        ]
+        let pol = ProcPolicy {
+            allowed_bins: ["ssh", "rsync", "git", "blood", "printenv"],
+            allow_leading_dash_args: true,
+            cwd: "/home/user/workspace/project",
+        }
+        let args: Vec<str> = [
+            "-az", "--checksum", "--delete",
+            "--exclude=.git/", "--exclude=target/", "--exclude=build/",
+            "-e", "ssh -i /home/user/.ssh/id_ed25519 -o BatchMode=yes",
+            "/home/user/workspace/project/", "fleet@10.0.0.2:/srv/work/project/",
+        ]
+
+        // Warmup
+        let w: u64 = 0u64
+        let kept_total: u64 = 0u64
+        let ok_cmds: u64 = 0u64
+        while w < 500u64 {
+            if merge_env_pairs(host.view_of(), [], extra.view_of()) is .Ok(v) { kept_total += v.len() }
+            if validate_command(pol, "rsync", args.view_of()) is .Ok(_) { ok_cmds += 1u64 }
+            w += 1u64
+        }
+
+        let rounds: u64 = 5_000u64
+        let env_samples: Vec<u64> = []
+        let cmd_samples: Vec<u64> = []
+        let s: u64 = 0u64
+        while s < 5u64 {
+            let t0 = std.sys.Clock.now()
+            let r: u64 = 0u64
+            while r < rounds {
+                if merge_env_pairs(host.view_of(), [], extra.view_of()) is .Ok(v) {
+                    kept_total += v.len()
+                }
+                if merge_env_pairs(host.view_of(), allow.view_of(), extra.view_of()) is .Ok(v) {
+                    kept_total += v.len()
+                }
+                r += 1u64
+            }
+            env_samples.push((std.sys.Clock.now() - t0) / (rounds * 2u64))
+
+            let t1 = std.sys.Clock.now()
+            let c: u64 = 0u64
+            while c < rounds * 5u64 {
+                if validate_command(pol, "rsync", args.view_of()) is .Ok(_) {
+                    ok_cmds += 1u64
+                }
+                c += 1u64
+            }
+            cmd_samples.push((std.sys.Clock.now() - t1) / (rounds * 5u64))
+            s += 1u64
+        }
+
+        let env_med = median5(mut env_samples)
+        let cmd_med = median5(mut cmd_samples)
+        std.sys.Stdio.eprintln(
+            "BENCH proc median5: merge_env_pairs=${env_med} ns/op | validate_command=${cmd_med} ns/op",
+        )
+        assert kept_total > 0u64
+        assert ok_cmds == 500u64 + 5u64 * rounds * 5u64
+    }
+}

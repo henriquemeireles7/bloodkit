@@ -8,6 +8,11 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 262_144u64
 pub const DEFAULT_PROC_TIMEOUT_MS: u64 = 10_000u64
 pub const MAX_PROC_TIMEOUT_MS: u64 = 86_400_000u64
 priv const U64_MAX: u64 = 18_446_744_073_709_551_615u64
+priv const INVALID_ENV_KEY_LO_MASK: u64 = 0x2000_0001_FFFF_FFFFu64
+priv const META_LO_MASK: u64 = 0x5800_0350_FFFF_FDFFu64
+priv const META_HI_MASK: u64 = 0xB800_0001_0000_0000u64
+priv const PROG_BAD_LO_MASK: u64 = 0x5800_0351_FFFF_FFFFu64
+priv const PROG_BAD_HI_MASK: u64 = 0xB800_0001_1000_0000u64
 
 @derive(Eq, Show)
 pub struct ProcPolicy {
@@ -18,12 +23,14 @@ pub struct ProcPolicy {
     pub max_output_bytes: u64 = DEFAULT_MAX_OUTPUT_BYTES
     pub timeout_ms: u64 = DEFAULT_PROC_TIMEOUT_MS
     pub cwd: str = ""
+    pub inherit_env: Vec<str> = []
 }
 
 @derive(Eq, Show)
 pub struct ProcResult {
     pub ok: bool = false
     pub exit_code: i32 = -1i32
+    pub signal: i32 = 0i32
     pub stdout: str = ""
     pub stderr: str = ""
     pub stdout_truncated: bool = false
@@ -189,6 +196,7 @@ priv fn matches_sensitive_prefix_or_exact_r_z(bs: [u8], s: u64, e: u64, c0: u8) 
 }
 
 priv fn matches_sensitive_suffix_bytes(bs: [u8], s: u64, e: u64) -> bool {
+    if e - s < 4u64 { return false }
     match upper_ascii_byte(bs[e - 1u64]) {
         'N' => ends_upper_ci(bs, s, e, "_TOKEN")
         'T' => ends_upper_ci(bs, s, e, "_SECRET")
@@ -202,11 +210,17 @@ priv fn matches_sensitive_suffix_bytes(bs: [u8], s: u64, e: u64) -> bool {
     }
 }
 
+@inline
 priv fn has_invalid_env_key_byte(bs: [u8]) -> bool {
     let i: u64 = 0u64
-    while i < bs.len {
+    let n = bs.len
+    while i < n {
         let b = bs[i]
-        if b <= 32u8 || b == 127u8 || b == '=' { return true }
+        if b < 64u8 {
+            if (INVALID_ENV_KEY_LO_MASK & (1u64 << b.to_u64())) != 0u64 { return true }
+        } else if b == 127u8 {
+            return true
+        }
         i += 1u64
     }
     false
@@ -228,6 +242,10 @@ priv fn has_nul_byte(bs: [u8]) -> bool {
 pub fn is_sensitive_env_key(key: str) -> bool {
     let bs: [u8] = key
     if bs.len == 0u64 || has_invalid_env_key_byte(bs) { return true }
+    is_sensitive_env_key_valid_bytes(bs)
+}
+
+priv fn is_sensitive_env_key_valid_bytes(bs: [u8]) -> bool {
     let s: u64 = 0u64
     let e = bs.len
     let c0 = upper_ascii_byte(bs[s])
@@ -241,6 +259,15 @@ pub fn is_sensitive_env_key(key: str) -> bool {
     matches_sensitive_suffix_bytes(bs, s, e)
 }
 
+@inline
+priv fn format_env_entry(key: str, val: str) -> str {
+    let b = std.text.Builder.with_capacity(key.len() + val.len() + 1u64)
+    b.push_str(key)
+    b.push_byte('=')
+    b.push_str(val)
+    b.finish()
+}
+
 /// Pure helper filtering `(key, value)` env pairs into `"KEY=VALUE"` entries with
 /// all sensitive or malformed variables stripped (skips redundant UTF-8 re-validation).
 pub fn filter_env_pairs(pairs: [(str, str)]) -> Vec<str> {
@@ -248,11 +275,7 @@ pub fn filter_env_pairs(pairs: [(str, str)]) -> Vec<str> {
     for pair in pairs {
         let vb: [u8] = pair.1
         if !is_sensitive_env_key(pair.0) && !has_nul_byte(vb) {
-            let b = std.text.Builder.with_capacity(pair.0.len() + pair.1.len() + 1u64)
-            b.push_str(pair.0)
-            b.push_byte('=')
-            b.push_str(pair.1)
-            kept.push(b.finish())
+            kept.push(format_env_entry(pair.0, pair.1))
         }
     }
     kept
@@ -385,11 +408,24 @@ pub fn is_blocked_shell_bin(bin: str) -> bool {
 
 @inline
 priv fn is_meta_byte(b: u8) -> bool {
-    if b < 32u8 { return b != '\t' }
-    if b == 127u8 { return true }
-    if b > '}' { return false }
-    b == ';' || b == '|' || b == '&' || b == '`' || b == '$'
-        || b == '(' || b == ')' || b == '<' || b == '>' || b == '{' || b == '}'
+    if b < 64u8 {
+        (META_LO_MASK & (1u64 << b.to_u64())) != 0u64
+    } else if b < 128u8 {
+        (META_HI_MASK & (1u64 << (b - 64u8).to_u64())) != 0u64
+    } else {
+        false
+    }
+}
+
+@inline
+priv fn is_prog_bad_byte(b: u8) -> bool {
+    if b < 64u8 {
+        (PROG_BAD_LO_MASK & (1u64 << b.to_u64())) != 0u64
+    } else if b < 128u8 {
+        (PROG_BAD_HI_MASK & (1u64 << (b - 64u8).to_u64())) != 0u64
+    } else {
+        false
+    }
 }
 
 pub fn has_shell_metachars(s: str) -> bool {
@@ -443,13 +479,12 @@ priv fn list_contains_exact(items: [str], needle: str) -> bool {
     false
 }
 
-priv fn validate_one_arg(policy: ProcPolicy, arg: str) -> Result<bool, str> {
+priv fn validate_one_arg(allow_dash: bool, check_trav: bool, arg: str) -> Result<bool, str> {
     let bs: [u8] = arg
     let n = bs.len
-    if !policy.allow_leading_dash_args && n > 0u64 && bs[0u64] == '-' {
+    if !allow_dash && n > 0u64 && bs[0u64] == '-' {
         return .Err("blocked leading-dash argument injection: ${arg}")
     }
-    let check_trav = !policy.allow_path_traversal
     let i: u64 = 0u64
     while i < n {
         let b = bs[i]
@@ -474,7 +509,7 @@ priv fn scan_program_bytes(bs: [u8]) -> Result<u64, str> {
     let i: u64 = 0u64
     while i < n {
         let b = bs[i]
-        if b <= 32u8 || b == 127u8 || b == '\\' || is_meta_byte(b) {
+        if is_prog_bad_byte(b) {
             return .Err("blocked shell metacharacter, whitespace, or control byte in executable")
         }
         if b == '/' {
@@ -538,8 +573,10 @@ pub fn validate_command(policy: ProcPolicy, program: str, args: [str]) -> Result
             return .Err("subcommand not in allowlist")
         }
     }
+    let allow_dash = policy.allow_leading_dash_args
+    let check_trav = !policy.allow_path_traversal
     for a in args {
-        let _ = validate_one_arg(policy, a)?
+        let _ = validate_one_arg(allow_dash, check_trav, a)?
     }
     .Ok(true)
 }
@@ -548,54 +585,6 @@ pub fn truncate_output_utf8(s: str, max_bytes: u64) -> (str, bool) {
     if max_bytes == 0u64 || s.len() <= max_bytes { return (s.clone(), false) }
     let cut = s.floor_char_boundary(max_bytes)
     (s[0u64..cut].clone(), true)
-}
-
-/// Runs an allowlisted subprocess with scrubbed environment, timeout, and bounded
-/// stdout/stderr capture to prevent child OOM DoS.
-pub fn run_sandboxed(
-    policy: ProcPolicy,
-    program: str,
-    args: [str],
-) -> ProcResult needs { std.sys.Env, std.sys.Process } {
-    if validate_command(policy, program, args) is .Err(reason) {
-        return ProcResult { ok: false, exit_code: -1i32, blocked_reason: reason }
-    }
-    let cmd = std.sys.command(program)
-    for a in args { cmd.args.push(a.clone()) }
-    if !policy.cwd.is_empty() { cmd.cwd = policy.cwd.clone() }
-    let raw_t_ms = if policy.timeout_ms == 0u64 { DEFAULT_PROC_TIMEOUT_MS } else { policy.timeout_ms }
-    let t_ms = if raw_t_ms > MAX_PROC_TIMEOUT_MS { MAX_PROC_TIMEOUT_MS } else { raw_t_ms }
-    std.sys.timeout(mut cmd, t_ms * 1_000_000u64)
-    scrub_child_env(mut cmd)
-
-    let out = match try std.sys.Process.run_status(cmd) {
-        .Ok(o) => o
-        .Err(std.sys.IoError { kind, path }) => {
-            if kind is .TimedOut {
-                return ProcResult { ok: false, exit_code: -1i32, timed_out: true, elapsed_ms: t_ms }
-            }
-            return ProcResult { ok: false, exit_code: -1i32, blocked_reason: "spawn failed: ${path}" }
-        }
-    }
-    let cap = if policy.max_output_bytes == 0u64 { DEFAULT_MAX_OUTPUT_BYTES } else { policy.max_output_bytes }
-    let (stdout_cap, out_trunc) = truncate_output_utf8(out.stdout, cap)
-    let (stderr_cap, err_trunc) = truncate_output_utf8(out.stderr, cap)
-    let code = match out.status {
-        .Code { code } => code.to_i32()
-        .Signal { number } => 0i32 - number.to_i32()
-        .Unknown => -1i32
-    }
-    ProcResult {
-        ok: code == 0i32 && !out.timed_out,
-        exit_code: code,
-        stdout: stdout_cap,
-        stderr: stderr_cap,
-        stdout_truncated: out_trunc,
-        stderr_truncated: err_trunc,
-        timed_out: out.timed_out,
-        elapsed_ms: out.elapsed_ms,
-        blocked_reason: "",
-    }
 }
 
 // ---------------------------------------------------------------------------

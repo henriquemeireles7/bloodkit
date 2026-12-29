@@ -1,0 +1,269 @@
+namespace bloodkit.proc
+
+// ---------------------------------------------------------------------------
+// Sandboxed Env Merging, Synchronous Execution & Detached Subprocess Spawn
+// ---------------------------------------------------------------------------
+
+priv fn validate_extra_env_pair(key: str, val: str) -> Result<bool, str> {
+    let kb: [u8] = key
+    if kb.len == 0u64 || has_invalid_env_key_byte(kb) {
+        return .Err("invalid environment variable key")
+    }
+    if is_sensitive_env_key_valid_bytes(kb) {
+        return .Err("blocked sensitive environment variable key: ${key}")
+    }
+    let vb: [u8] = val
+    if has_nul_byte(vb) {
+        return .Err("NUL byte in environment variable value")
+    }
+    .Ok(true)
+}
+
+priv fn pair_list_has_key(pairs: [(str, str)], needle: str) -> bool {
+    let nb: [u8] = needle
+    let nlen = nb.len
+    for p in pairs {
+        let pb: [u8] = p.0
+        if pb.len == nlen && std.bytes.eq(pb, nb) { return true }
+    }
+    false
+}
+
+priv fn pair_list_has_key_after(pairs: [(str, str)], needle: str, start: u64) -> bool {
+    let nb: [u8] = needle
+    let nlen = nb.len
+    let i = start
+    let n = pairs.len
+    while i < n {
+        let pb: [u8] = pairs[i].0
+        if pb.len == nlen && std.bytes.eq(pb, nb) { return true }
+        i += 1u64
+    }
+    false
+}
+
+@inline
+priv fn key_bloom_bits(bs: [u8]) -> u64 {
+    let n = bs.len
+    if n == 0u64 { return 0u64 }
+    let b0 = bs[0u64].to_u64()
+    let bl = bs[n - 1u64].to_u64()
+    let h1 = (b0 * 31u64 + n) & 63u64
+    let h2 = (bl * 17u64 + n * 7u64) & 63u64
+    (1u64 << h1) | (1u64 << h2)
+}
+
+priv fn build_str_list_bloom(items: [str]) -> u64 {
+    let mask: u64 = 0u64
+    for it in items {
+        let bs: [u8] = it
+        mask |= key_bloom_bits(bs)
+    }
+    mask
+}
+
+priv fn validate_and_index_extra(extra_env: [(str, str)]) -> Result<(u64, u64), str> {
+    let extra_mask: u64 = 0u64
+    let extra_dup_mask: u64 = 0u64
+    for pair in extra_env {
+        let _ = validate_extra_env_pair(pair.0, pair.1)?
+        let kb: [u8] = pair.0
+        let bits = key_bloom_bits(kb)
+        if (extra_mask & bits) == bits { extra_dup_mask |= bits }
+        extra_mask |= bits
+    }
+    .Ok((extra_mask, extra_dup_mask))
+}
+
+priv fn append_extra_dedup(
+    mut kept: Vec<str>,
+    extra_env: [(str, str)],
+    extra_dup_mask: u64,
+) {
+    let i: u64 = 0u64
+    let n = extra_env.len
+    while i < n {
+        let pair = extra_env[i]
+        let kb: [u8] = pair.0
+        let bits = key_bloom_bits(kb)
+        let dup = extra_dup_mask != 0u64
+            && (extra_dup_mask & bits) == bits
+            && pair_list_has_key_after(extra_env, pair.0, i + 1u64)
+        if !dup {
+            kept.push(format_env_entry(pair.0, pair.1))
+        }
+        i += 1u64
+    }
+}
+
+/// Merges scrubbed host environment variables (optionally restricted to keys in
+/// `inherit_allowlist`) with validated `extra_env` overrides into `"KEY=VALUE"` entries.
+/// Sensitive or malformed host variables are always scrubbed even when listed in
+/// `inherit_allowlist`. Invalid, NUL-containing, or sensitive `extra_env` entries fail closed.
+pub fn merge_env_pairs(
+    host_vars: [(str, str)],
+    inherit_allowlist: [str],
+    extra_env: [(str, str)],
+) -> Result<Vec<str>, str> {
+    let filter_allow = inherit_allowlist.len > 0u64
+    let has_extra = extra_env.len > 0u64
+    if !filter_allow && !has_extra {
+        return .Ok(filter_env_pairs(host_vars))
+    }
+    let (extra_mask, extra_dup_mask) = validate_and_index_extra(extra_env)?
+    if filter_allow {
+        let allow_mask = build_str_list_bloom(inherit_allowlist)
+        let kept = Vec.with_capacity<str>(inherit_allowlist.len + extra_env.len)
+        for pair in host_vars {
+            let kb: [u8] = pair.0
+            let bits = key_bloom_bits(kb)
+            if (allow_mask & bits) != bits || !list_contains_exact(inherit_allowlist, pair.0) { continue }
+            if has_extra && (extra_mask & bits) == bits && pair_list_has_key(extra_env, pair.0) { continue }
+            let vb: [u8] = pair.1
+            if !is_sensitive_env_key(pair.0) && !has_nul_byte(vb) {
+                kept.push(format_env_entry(pair.0, pair.1))
+            }
+        }
+        append_extra_dedup(mut kept, extra_env, extra_dup_mask)
+        return .Ok(kept)
+    }
+    let kept = Vec.with_capacity<str>(host_vars.len + extra_env.len)
+    for pair in host_vars {
+        let kb: [u8] = pair.0
+        let bits = key_bloom_bits(kb)
+        if (extra_mask & bits) == bits && pair_list_has_key(extra_env, pair.0) { continue }
+        let vb: [u8] = pair.1
+        if !is_sensitive_env_key(pair.0) && !has_nul_byte(vb) {
+            kept.push(format_env_entry(pair.0, pair.1))
+        }
+    }
+    append_extra_dedup(mut kept, extra_env, extra_dup_mask)
+    .Ok(kept)
+}
+
+priv fn prepare_sandboxed_command(
+    policy: ProcPolicy,
+    program: str,
+    args: [str],
+    extra_env: [(str, str)],
+) -> Result<std.sys.Command, str> needs { std.sys.Env } {
+    let _ = validate_command(policy, program, args)?
+    let vars = std.sys.Env.vars()
+    let env_entries = merge_env_pairs(vars.view_of(), policy.inherit_env.view_of(), extra_env)?
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    if !policy.cwd.is_empty() { cmd.cwd = policy.cwd.clone() }
+    cmd.env = .Some(env_entries)
+    .Ok(cmd)
+}
+
+priv fn clamp_timeout_ms(policy: ProcPolicy) -> u64 {
+    let raw = if policy.timeout_ms == 0u64 { DEFAULT_PROC_TIMEOUT_MS } else { policy.timeout_ms }
+    if raw > MAX_PROC_TIMEOUT_MS { MAX_PROC_TIMEOUT_MS } else { raw }
+}
+
+/// Runs an allowlisted subprocess with scrubbed environment (honoring `policy.inherit_env`
+/// when non-empty), validated `extra_env` overrides, `cwd`, timeout, bounded stdout/stderr
+/// capture, and explicit signal termination reporting (`ProcResult.signal`).
+pub fn run_sandboxed_env(
+    policy: ProcPolicy,
+    program: str,
+    args: [str],
+    extra_env: [(str, str)],
+) -> Result<ProcResult, str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = prepare_sandboxed_command(policy, program, args, extra_env)?
+    let t_ms = clamp_timeout_ms(policy)
+    std.sys.timeout(mut cmd, t_ms * 1_000_000u64)
+
+    let out = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) => o
+        .Err(std.sys.IoError { kind, path }) => {
+            if kind is .TimedOut {
+                return .Ok(ProcResult {
+                    ok: false,
+                    exit_code: -1i32,
+                    signal: 0i32,
+                    timed_out: true,
+                    elapsed_ms: t_ms,
+                })
+            }
+            return .Err("spawn failed: ${path}")
+        }
+    }
+    let cap = if policy.max_output_bytes == 0u64 { DEFAULT_MAX_OUTPUT_BYTES } else { policy.max_output_bytes }
+    let (stdout_cap, out_trunc) = truncate_output_utf8(out.stdout, cap)
+    let (stderr_cap, err_trunc) = truncate_output_utf8(out.stderr, cap)
+    let (code, sig) = match out.status {
+        .Code { code } => (code.to_i32(), 0i32)
+        .Signal { number } => (0i32 - number.to_i32(), number.to_i32())
+        .Unknown => (-1i32, 0i32)
+    }
+    .Ok(ProcResult {
+        ok: code == 0i32 && sig == 0i32 && !out.timed_out,
+        exit_code: code,
+        signal: sig,
+        stdout: stdout_cap,
+        stderr: stderr_cap,
+        stdout_truncated: out_trunc,
+        stderr_truncated: err_trunc,
+        timed_out: out.timed_out,
+        elapsed_ms: out.elapsed_ms,
+        blocked_reason: "",
+    })
+}
+
+/// Runs an allowlisted subprocess with scrubbed environment, timeout, and bounded
+/// stdout/stderr capture to prevent child OOM DoS.
+pub fn run_sandboxed(
+    policy: ProcPolicy,
+    program: str,
+    args: [str],
+) -> ProcResult needs { std.sys.Env, std.sys.Process } {
+    match run_sandboxed_env(policy, program, args, []) {
+        .Ok(res) => res
+        .Err(reason) => ProcResult { ok: false, exit_code: -1i32, blocked_reason: reason }
+    }
+}
+
+priv fn detached_spawn_options() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+}
+
+/// Spawns an allowlisted subprocess detached (non-waiting) in its own session/process group
+/// with scrubbed environment, optional inherited env allowlist, validated `extra_env` pairs,
+/// `cwd`, and `/dev/null` stdio so it never blocks on parent pipes.
+pub fn spawn_detached_env(
+    policy: ProcPolicy,
+    program: str,
+    args: [str],
+    extra_env: [(str, str)],
+) -> Result<std.sys.IoChild, str> needs { std.sys.Env, std.sys.Process } {
+    let cmd = prepare_sandboxed_command(policy, program, args, extra_env)?
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    cmd.timeout_ns = 0u64
+    match move try std.sys.spawn_io(cmd, detached_spawn_options()) {
+        .Ok(child) => .Ok(move child)
+        .Err(std.sys.IoError { kind: _, path }) => .Err("spawn failed: ${path}")
+    }
+}
+
+/// Spawns an allowlisted subprocess detached (non-waiting) with scrubbed environment
+/// and `/dev/null` stdio. Returns `.Some(child)` on success or `.None` if blocked or failed.
+pub fn spawn_detached(
+    policy: ProcPolicy,
+    program: str,
+    args: [str],
+) -> Option<std.sys.IoChild> needs { std.sys.Env, std.sys.Process } {
+    match move spawn_detached_env(policy, program, args, []) {
+        .Ok(child) => .Some(move child)
+        .Err(_) => .None
+    }
+}
