@@ -1,0 +1,133 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// Independent-Cursor Tracked Migrations (SAVEPOINT-Isolated, Host-Tx Safe)
+// ---------------------------------------------------------------------------
+
+priv fn cursor_table_exists(
+    mut db: bsqlite.Database,
+    cursor_table: str,
+) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rs = db.query_params(
+        "SELECT 1 FROM sqlite_master WHERE name = ?1 LIMIT 1",
+        [sql_text(cursor_table)],
+    )?
+    !rs.rows.is_empty()
+}
+
+priv fn read_cursor_version_sql(
+    mut db: bsqlite.Database,
+    select_sql: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    // Uses db.query so repeated warm checks hit bsqlite's DirectRead cache.
+    let rs = db.query(select_sql)?
+    if rs.rows.is_empty() { 0i64 } else { row_i64(rs.rows[0u64], 0u64) }
+}
+
+/// Returns the highest recorded migration version in `cursor_table`, or `0` if
+/// `cursor_table` does not yet exist (without mutating the database).
+/// Fails with `bsqlite.Error.Usage` if `cursor_table` is not a strict SQL identifier.
+pub fn current_tracked_version(
+    mut db: bsqlite.Database,
+    cursor_table: str,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_safe_ident(cursor_table) {
+        fail bsqlite.Error.Usage
+    }
+    let select_sql = "SELECT version FROM ${cursor_table} ORDER BY version DESC LIMIT 1"
+    match try read_cursor_version_sql(mut db, select_sql) {
+        .Ok(v) => v
+        .Err(.NotFound) => {
+            if cursor_table_exists(mut db, cursor_table)? {
+                fail bsqlite.Error.NotFound
+            }
+            0i64
+        }
+        .Err(e) => fail e
+    }
+}
+
+priv fn rollback_savepoint_quiet(mut db: bsqlite.Database, sp: str) needs { std.sys.Fs } {
+    let _rb = try db.exec("ROLLBACK TO ${sp}")
+    let _rel = try db.exec("RELEASE ${sp}")
+}
+
+priv fn run_tracked_migrations_body(
+    mut db: bsqlite.Database,
+    migrations: [Migration],
+    cursor_table: str,
+    select_sql: str,
+    latest: i64,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS ${cursor_table} (version INTEGER PRIMARY KEY)")?
+    let current = read_cursor_version_sql(mut db, select_sql)?
+    if current > latest {
+        fail bsqlite.Error.Usage
+    }
+    if current == latest {
+        return 0u64
+    }
+    let highest = current
+    let applied = 0u64
+    for m in migrations {
+        if m.version <= current { continue }
+        if !m.sql.trim().is_empty() {
+            let _ = db.exec(m.sql)?
+        }
+        highest = m.version
+        applied += 1u64
+    }
+    let _ = db.exec_params(
+        "INSERT OR REPLACE INTO ${cursor_table}(version) VALUES (?1)",
+        [sql_int(highest)],
+    )?
+    applied
+}
+
+/// Applies pending monotonically-versioned migrations tracked in an independent
+/// `cursor_table (version INTEGER PRIMARY KEY)` inside a `SAVEPOINT`.
+/// Works both standalone and nested inside an active host transaction without
+/// touching `PRAGMA user_version`. Fast-paths with a single read-only check when
+/// already up to date. Rejects unsafe `cursor_table` identifiers and schema
+/// downgrades (`current > latest`) with `bsqlite.Error.Usage`.
+pub fn apply_migrations_tracked(
+    mut db: bsqlite.Database,
+    migrations: [Migration],
+    cursor_table: str,
+) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !is_safe_ident(cursor_table) {
+        fail bsqlite.Error.Usage
+    }
+    if migrations.is_empty() {
+        return 0u64
+    }
+    let latest = validate_migrations(migrations)?
+    let select_sql = "SELECT version FROM ${cursor_table} ORDER BY version DESC LIMIT 1"
+    // Read-only fast path: avoids opening a SAVEPOINT or taking a write lock when up to date.
+    match try read_cursor_version_sql(mut db, select_sql) {
+        .Ok(cur) => {
+            if cur > latest { fail bsqlite.Error.Usage }
+            if cur == latest { return 0u64 }
+        }
+        .Err(.NotFound) => ()
+        .Err(e) => fail e
+    }
+    let sp = "bk_mig_${cursor_table}"
+    let _ = db.exec("SAVEPOINT ${sp}")?
+    let run_res = try run_tracked_migrations_body(mut db, migrations, cursor_table, select_sql, latest)
+    match run_res {
+        .Ok(applied) => {
+            match try db.exec("RELEASE ${sp}") {
+                .Ok(_) => applied
+                .Err(e) => {
+                    rollback_savepoint_quiet(mut db, sp)
+                    fail e
+                }
+            }
+        }
+        .Err(e) => {
+            rollback_savepoint_quiet(mut db, sp)
+            fail e
+        }
+    }
+}

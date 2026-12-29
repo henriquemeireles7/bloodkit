@@ -1,0 +1,429 @@
+namespace bloodkit.sqlite
+
+// ---------------------------------------------------------------------------
+// Tracked Migrations (cl-2859) & Trusted Local WAL Opener (cl-aa02) Tests
+// ---------------------------------------------------------------------------
+
+priv fn sample_wf_migrations() -> Vec<Migration> {
+    [
+        Migration {
+            version: 1i64,
+            sql: "CREATE TABLE wf_instances (id TEXT PRIMARY KEY, state TEXT NOT NULL)",
+        },
+        Migration {
+            version: 2i64,
+            sql: "CREATE INDEX idx_wf_state ON wf_instances(state)",
+        },
+    ]
+}
+
+priv fn sample_crm_migrations() -> Vec<Migration> {
+    [
+        Migration {
+            version: 1i64,
+            sql: "CREATE TABLE crm_leads (id INTEGER PRIMARY KEY, email TEXT NOT NULL)",
+        },
+        Migration {
+            version: 2i64,
+            sql: "   \n\t  ",
+        },
+        Migration {
+            version: 3i64,
+            sql: "CREATE INDEX idx_crm_email ON crm_leads(email)",
+        },
+    ]
+}
+
+priv fn make_overflow_payload(target_bytes: u64, tag: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(target_bytes + 64u64)
+    b.push_str(tag)
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    while b.len() < target_bytes {
+        b.push_str(chunk)
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+test "cl-2859: standalone tracked migrations preserve host user_version and are idempotent" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let _ = db.exec("PRAGMA user_version = 42")?
+        assert current_tracked_version(mut db, "workflow_schema")? == 0i64
+        // Reading missing cursor table must NOT mutate DB or create table
+        let check_missing = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name = 'workflow_schema'")?
+        assert row_i64(check_missing.rows[0u64], 0u64) == 0i64
+
+        let migs = sample_wf_migrations()
+        assert apply_migrations_tracked(mut db, migs.view_of(), "workflow_schema")? == 2u64
+        assert current_tracked_version(mut db, "workflow_schema")? == 2i64
+        assert current_user_version(mut db)? == 42i64
+
+        // Idempotent second call
+        assert apply_migrations_tracked(mut db, migs.view_of(), "workflow_schema")? == 0u64
+        assert current_tracked_version(mut db, "workflow_schema")? == 2i64
+        assert current_user_version(mut db)? == 42i64
+
+        // Incremental v3 upgrade
+        migs.push(Migration { version: 3i64, sql: "ALTER TABLE wf_instances ADD COLUMN meta TEXT DEFAULT ''" })
+        assert apply_migrations_tracked(mut db, migs.view_of(), "workflow_schema")? == 1u64
+        assert current_tracked_version(mut db, "workflow_schema")? == 3i64
+        assert current_user_version(mut db)? == 42i64
+    }
+}
+
+test "cl-2859: tracked migrations inside host BEGIN IMMEDIATE commit and rollback cleanly" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-tracked-tx-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db = open_wal_db_trusted(std.path.join(dir.path(), "host.db"))?
+        defer bsqlite.Database.close(move db)
+
+        let _ = db.exec("PRAGMA user_version = 17; CREATE TABLE host_events (id INTEGER PRIMARY KEY, label TEXT NOT NULL)")?
+        let wf = sample_wf_migrations()
+
+        // 1. Inside host tx -> host rollback must undo tracked migrations too
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT INTO host_events (id, label) VALUES (1, 'will-rollback')")?
+        assert apply_migrations_tracked(mut db, wf.view_of(), "wf_schema")? == 2u64
+        assert db.is_in_transaction()
+        assert current_tracked_version(mut db, "wf_schema")? == 2i64
+        let _ = db.exec("INSERT INTO wf_instances (id, state) VALUES ('w1', 'open')")?
+        let _ = db.exec("ROLLBACK")?
+        assert !db.is_in_transaction()
+        assert current_tracked_version(mut db, "wf_schema")? == 0i64
+        assert current_user_version(mut db)? == 17i64
+        let r0 = db.query("SELECT COUNT(*) FROM host_events")?
+        assert row_i64(r0.rows[0u64], 0u64) == 0i64
+
+        // 2. Inside host tx -> host commit persists both host writes and tracked schema
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT INTO host_events (id, label) VALUES (2, 'committed')")?
+        assert apply_migrations_tracked(mut db, wf.view_of(), "wf_schema")? == 2u64
+        let _ = db.exec("INSERT INTO wf_instances (id, state) VALUES ('w2', 'active')")?
+        let _ = db.exec("COMMIT")?
+        assert !db.is_in_transaction()
+        assert current_tracked_version(mut db, "wf_schema")? == 2i64
+        assert current_user_version(mut db)? == 17i64
+        let r1 = db.query("SELECT COUNT(*) FROM wf_instances")?
+        assert row_i64(r1.rows[0u64], 0u64) == 1i64
+    }
+}
+
+test "cl-2859: failed mid-sequence tracked migration rolls back only savepoint leaving host tx intact" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let _ = db.exec("CREATE TABLE host_ledger (id INTEGER PRIMARY KEY, amt INTEGER NOT NULL)")?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT INTO host_ledger (id, amt) VALUES (1, 500)")?
+
+        let broken: Vec<Migration> = [
+            Migration { version: 1i64, sql: "CREATE TABLE partial_should_rollback (id INTEGER PRIMARY KEY)" },
+            Migration { version: 2i64, sql: "THIS IS NOT VALID SQL SYNTAX" },
+        ]
+        assert (try apply_migrations_tracked(mut db, broken.view_of(), "broken_schema")) is .Err(_)
+
+        // Host tx must still be open and its earlier write intact; partial_should_rollback & cursor rolled back
+        assert db.is_in_transaction()
+        assert current_tracked_version(mut db, "broken_schema")? == 0i64
+        let partial_tbl = db.query("SELECT COUNT(*) FROM sqlite_master WHERE name = 'partial_should_rollback'")?
+        assert row_i64(partial_tbl.rows[0u64], 0u64) == 0i64
+        let _ = db.exec("INSERT INTO host_ledger (id, amt) VALUES (2, 700)")?
+        let _ = db.exec("COMMIT")?
+
+        let total = db.query("SELECT SUM(amt) FROM host_ledger")?
+        assert row_i64(total.rows[0u64], 0u64) == 1_200i64
+    }
+}
+
+test "cl-2859: two independent attached schemas on same host DB keep independent cursors" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let _ = db.exec("PRAGMA user_version = 99")?
+        let wf = sample_wf_migrations()
+        let crm = sample_crm_migrations()
+
+        assert apply_migrations_tracked(mut db, wf.view_of(), "wf_schema")? == 2u64
+        assert apply_migrations_tracked(mut db, crm.view_of(), "crm_schema")? == 3u64
+
+        assert current_tracked_version(mut db, "wf_schema")? == 2i64
+        assert current_tracked_version(mut db, "crm_schema")? == 3i64
+        assert current_user_version(mut db)? == 99i64
+
+        // Re-running either is an independent no-op
+        assert apply_migrations_tracked(mut db, wf.view_of(), "wf_schema")? == 0u64
+        assert apply_migrations_tracked(mut db, crm.view_of(), "crm_schema")? == 0u64
+    }
+}
+
+test "cl-2859 red-team: SQLi cursor names, downgrade guard, invalid versions, and colliding table" {
+    provide { std.sys.Host } {
+        let db = open_memory_db()?
+        defer bsqlite.Database.close(move db)
+
+        let empty_migs: Vec<Migration> = []
+        let wf = sample_wf_migrations()
+        let bad_idents: [str] = ["a; DROP TABLE x", "", "1bad", "a.b", "a\"b", "bad-name", "bad space"]
+        for name in bad_idents {
+            assert (try current_tracked_version(mut db, name)) is .Err(.Usage)
+            assert (try apply_migrations_tracked(mut db, empty_migs.view_of(), name)) is .Err(.Usage)
+            assert (try apply_migrations_tracked(mut db, wf.view_of(), name)) is .Err(.Usage)
+        }
+
+        // Non-monotonic, duplicate, zero, negative, and oversized versions rejected
+        let zero_m: Vec<Migration> = [Migration { version: 0i64, sql: "CREATE TABLE t0 (id INT)" }]
+        let neg_m: Vec<Migration> = [Migration { version: -1i64, sql: "CREATE TABLE tn (id INT)" }]
+        let ooo_m: Vec<Migration> = [
+            Migration { version: 2i64, sql: "CREATE TABLE ta (id INT)" },
+            Migration { version: 1i64, sql: "CREATE TABLE tb (id INT)" },
+        ]
+        let dup_m: Vec<Migration> = [
+            Migration { version: 1i64, sql: "CREATE TABLE tc (id INT)" },
+            Migration { version: 1i64, sql: "CREATE TABLE td (id INT)" },
+        ]
+        assert (try apply_migrations_tracked(mut db, zero_m.view_of(), "valid_cur")) is .Err(.Usage)
+        assert (try apply_migrations_tracked(mut db, neg_m.view_of(), "valid_cur")) is .Err(.Usage)
+        assert (try apply_migrations_tracked(mut db, ooo_m.view_of(), "valid_cur")) is .Err(.Usage)
+        assert (try apply_migrations_tracked(mut db, dup_m.view_of(), "valid_cur")) is .Err(.Usage)
+
+        // Downgrade guard: apply up to v2, then try calling with only v1
+        assert apply_migrations_tracked(mut db, wf.view_of(), "wf_cur")? == 2u64
+        let older: Vec<Migration> = [
+            Migration { version: 1i64, sql: "CREATE TABLE wf_instances (id TEXT PRIMARY KEY, state TEXT NOT NULL)" },
+        ]
+        assert (try apply_migrations_tracked(mut db, older.view_of(), "wf_cur")) is .Err(.Usage)
+        assert current_tracked_version(mut db, "wf_cur")? == 2i64
+
+        // Downgrade inside an active host transaction must not corrupt host tx
+        let _ = db.exec("CREATE TABLE host_ok (id INTEGER PRIMARY KEY)")?
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        let _ = db.exec("INSERT INTO host_ok (id) VALUES (1)")?
+        assert (try apply_migrations_tracked(mut db, older.view_of(), "wf_cur")) is .Err(.Usage)
+        assert db.is_in_transaction()
+        let _ = db.exec("COMMIT")?
+        let hr = db.query("SELECT COUNT(*) FROM host_ok")?
+        assert row_i64(hr.rows[0u64], 0u64) == 1i64
+
+        // Existing colliding table without a `version` column fails closed with NotFound
+        let _ = db.exec("CREATE TABLE bad_cursor (other_col INT)")?
+        assert (try current_tracked_version(mut db, "bad_cursor")) is .Err(.NotFound)
+    }
+}
+
+test "cl-aa02: open_wal_db_trusted & open_wal_db_trusted_retry validation, pragmas, clock and fail-closed corruption" {
+    provide { std.sys.Host } {
+        // Path validation & :memory:
+        let bad_empty = match move try open_wal_db_trusted("") {
+            .Ok(d) => { bsqlite.Database.close(move d); false }
+            .Err(.Usage) => true
+            .Err(_) => false
+        }
+        assert bad_empty
+        let bad_nul = match move try open_wal_db_trusted("/tmp/a\0b.db") {
+            .Ok(d) => { bsqlite.Database.close(move d); false }
+            .Err(.Usage) => true
+            .Err(_) => false
+        }
+        assert bad_nul
+
+        let mem = open_wal_db_trusted(":memory:")?
+        defer bsqlite.Database.close(move mem)
+        let rmem = mem.query("SELECT 1")?
+        assert row_i64(rmem.rows[0u64], 0u64) == 1i64
+
+        let dir = std.r#test.TempDir.with_prefix("bk-trusted-wal-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.path.join(dir.path(), "nested"), "trusted.db")
+
+        let stats = BusyStats {}
+        {
+            let db = open_wal_db_trusted_retry(db_path, 5i64, mut stats)?
+            defer bsqlite.Database.close(move db)
+            let jm = db.query("PRAGMA journal_mode")?
+            assert row_str(jm.rows[0u64], 0u64) == "wal" || row_str(jm.rows[0u64], 0u64) == "WAL"
+            let fk = db.query("PRAGMA foreign_keys")?
+            assert row_i64(fk.rows[0u64], 0u64) == 1i64
+            let bt = db.query("PRAGMA busy_timeout")?
+            assert row_i64(bt.rows[0u64], 0u64) == 5000i64
+            let clk = db.query("SELECT datetime('now')")?
+            assert row_str(clk.rows[0u64], 0u64) >= "2026-12-27 00:00:00"
+            let _ = db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 7)")?
+        }
+        assert stats.retries == 0u64
+
+        // Corrupt header still fails closed even on trusted opener
+        {
+            let fd = std.sys.Fs.open(db_path, .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let bad_magic = std.bytes.of_str("CORRUPT_HEADER!!")
+            let _ = std.sys.Fs.write_at(fd, 0u64, bad_magic.view_of())?
+        }
+        let corrupt_blocked = match move try open_wal_db_trusted(db_path) {
+            .Ok(d) => { bsqlite.Database.close(move d); false }
+            .Err(_) => true
+        }
+        assert corrupt_blocked
+    }
+}
+
+priv fn seed_overflow_pages_table(
+    mut db: bsqlite.Database,
+    sql: str,
+    payload: str,
+    lead_body: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let st = db.prepare(sql)?
+    let res = try {
+        let i = 1i64
+        while i <= 80i64 {
+            let ws = (i % 4i64) + 1i64
+            let status = if (i / 4i64) % 2i64 == 0i64 { "published" } else { "draft" }
+            st.reset(mut db)?
+            st.bind(1u32, sql_int(i))?
+            if lead_body {
+                st.bind(2u32, sql_text(payload))?
+                st.bind(3u32, sql_int(ws))?
+                st.bind(4u32, sql_text(status))?
+            } else {
+                st.bind(2u32, sql_int(ws))?
+                st.bind(3u32, sql_text(status))?
+                st.bind(4u32, sql_text(payload))?
+            }
+            while st.step(mut db)? is .Row { () }
+            i += 1i64
+        }
+    }
+    finish_statement_quiet(move st, mut db)
+    let _ = res?
+}
+
+priv fn build_overflow_bench_db(db_path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let db = open_wal_db_trusted(db_path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(
+        "CREATE TABLE pages_tail (id INTEGER PRIMARY KEY, ws INTEGER NOT NULL, status TEXT NOT NULL, body_md TEXT NOT NULL);
+         CREATE INDEX idx_tail_ws_status ON pages_tail(ws, status);
+         CREATE TABLE pages_lead (id INTEGER PRIMARY KEY, body_md TEXT NOT NULL, ws INTEGER NOT NULL, status TEXT NOT NULL);
+         CREATE INDEX idx_lead_ws_status ON pages_lead(ws, status);",
+    )?
+    let payload = make_overflow_payload(65_536u64, "page-body-")
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    seed_overflow_pages_table(mut db, "INSERT INTO pages_tail (id, ws, status, body_md) VALUES (?1, ?2, ?3, ?4)", payload, false)?
+    seed_overflow_pages_table(mut db, "INSERT INTO pages_lead (id, body_md, ws, status) VALUES (?1, ?2, ?3, ?4)", payload, true)?
+    let _ = db.exec("COMMIT")?
+    let _ = db.exec("PRAGMA wal_checkpoint(TRUNCATE)")?
+}
+
+priv fn bench_open_avg_us(db_path: str, trusted: bool, iters: i64) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    let t0 = std.sys.Clock.now()
+    let k = 0i64
+    while k < iters {
+        let d = if trusted { open_wal_db_trusted(db_path)? } else { open_wal_db(db_path)? }
+        bsqlite.Database.close(move d)
+        k += 1i64
+    }
+    (std.sys.Clock.now() - t0) / (iters.to_u64() * 1_000u64)
+}
+
+priv fn bench_query_us(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: [bsqlite.OwnedVal],
+    want_rows: u64,
+    want_count: i64,
+    iters: i64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    // 1-call warmup so cold vs warm page pool is symmetric across compared handles
+    let warm = db.query_params(sql, params)?
+    assert warm.rows.len() == want_rows
+    if want_count >= 0i64 {
+        assert row_i64(warm.rows[0u64], 0u64) == want_count
+    }
+    let t0 = std.sys.Clock.now()
+    let k = 0i64
+    while k < iters {
+        let rs = db.query_params(sql, params)?
+        assert rs.rows.len() == want_rows
+        if want_count >= 0i64 {
+            assert row_i64(rs.rows[0u64], 0u64) == want_count
+        }
+        k += 1i64
+    }
+    (std.sys.Clock.now() - t0) / 1_000u64
+}
+
+test "bench cl-aa02 + speed-rounds: multi-MB overflow WAL open, COUNT(*), trailing vs leading overflow SELECT, tracked migrations" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bk-aa02-bench-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(dir.path(), "pages_overflow.db")
+        build_overflow_bench_db(db_path)?
+
+        let open_untrusted_us = bench_open_avg_us(db_path, false, 10i64)?
+        let open_trusted_us = bench_open_avg_us(db_path, true, 10i64)?
+
+        let db_u = open_wal_db(db_path)?
+        defer bsqlite.Database.close(move db_u)
+        let db_t = open_wal_db_trusted(db_path)?
+        defer bsqlite.Database.close(move db_t)
+
+        let cnt_sql = "SELECT COUNT(*) FROM pages_tail WHERE ws = ?1 AND status = ?2"
+        let cnt_params: Vec<bsqlite.OwnedVal> = [sql_int(2i64), sql_text("published")]
+        let cnt_untrusted_us = bench_query_us(mut db_u, cnt_sql, cnt_params.view_of(), 1u64, 10i64, 40i64)?
+        let cnt_trusted_us = bench_query_us(mut db_t, cnt_sql, cnt_params.view_of(), 1u64, 10i64, 40i64)?
+        let cnt_lead_sql = "SELECT COUNT(*) FROM pages_lead WHERE ws = ?1 AND status = ?2"
+        let cnt_lead_u_us = bench_query_us(mut db_u, cnt_lead_sql, cnt_params.view_of(), 1u64, 10i64, 40i64)?
+        let cnt_lead_t_us = bench_query_us(mut db_t, cnt_lead_sql, cnt_params.view_of(), 1u64, 10i64, 40i64)?
+
+        let ws_params: Vec<bsqlite.OwnedVal> = [sql_int(2i64)]
+        let tail_untrusted_us = bench_query_us(mut db_u, "SELECT id FROM pages_tail WHERE ws = ?1", ws_params.view_of(), 20u64, -1i64, 40i64)?
+        let tail_trusted_us = bench_query_us(mut db_t, "SELECT id FROM pages_tail WHERE ws = ?1", ws_params.view_of(), 20u64, -1i64, 40i64)?
+        let lead_untrusted_us = bench_query_us(mut db_u, "SELECT id FROM pages_lead WHERE ws = ?1", ws_params.view_of(), 20u64, -1i64, 40i64)?
+        let lead_trusted_us = bench_query_us(mut db_t, "SELECT id FROM pages_lead WHERE ws = ?1", ws_params.view_of(), 20u64, -1i64, 40i64)?
+
+        let small_path = std.path.join(dir.path(), "small_wal.db")
+        {
+            let sdb = open_wal_db_trusted(small_path)?
+            defer bsqlite.Database.close(move sdb)
+            let _ = sdb.exec("CREATE TABLE s (id INTEGER PRIMARY KEY)")?
+        }
+        let small_open_50_us = bench_open_avg_us(small_path, true, 50i64)? * 50u64
+
+        let mdb = open_memory_db()?
+        defer bsqlite.Database.close(move mdb)
+        let wf = sample_wf_migrations()
+        assert apply_migrations_tracked(mut mdb, wf.view_of(), "wf_warm")? == 2u64
+        let t_warm0 = std.sys.Clock.now()
+        let k = 0i64
+        while k < 1_000i64 {
+            assert apply_migrations_tracked(mut mdb, wf.view_of(), "wf_warm")? == 0u64
+            k += 1i64
+        }
+        let mig_warm_1k_us = (std.sys.Clock.now() - t_warm0) / 1_000u64
+
+        let t_fresh0 = std.sys.Clock.now()
+        k = 0i64
+        while k < 50i64 {
+            let cur = "wf_fresh_${k}"
+            let fm: Vec<Migration> = [
+                Migration { version: 1i64, sql: "CREATE TABLE t_f_${k} (id INTEGER PRIMARY KEY, v INT)" },
+                Migration { version: 2i64, sql: "CREATE INDEX ix_f_${k} ON t_f_${k}(v)" },
+            ]
+            assert apply_migrations_tracked(mut mdb, fm.view_of(), cur)? == 2u64
+            k += 1i64
+        }
+        let mig_fresh_50_us = (std.sys.Clock.now() - t_fresh0) / 1_000u64
+
+        std.sys.Stdio.eprintln(
+            "BENCH_AA02 open_untrusted_avg_us=${open_untrusted_us} open_trusted_avg_us=${open_trusted_us} cnt_tail_u_40_us=${cnt_untrusted_us} cnt_tail_t_40_us=${cnt_trusted_us} cnt_lead_u_40_us=${cnt_lead_u_us} cnt_lead_t_40_us=${cnt_lead_t_us} tail_u_40_us=${tail_untrusted_us} tail_t_40_us=${tail_trusted_us} lead_u_40_us=${lead_untrusted_us} lead_t_40_us=${lead_trusted_us}",
+        )
+        std.sys.Stdio.eprintln(
+            "BENCH_SPEED small_open_trusted_50_us=${small_open_50_us} mig_warm_1k_us=${mig_warm_1k_us} mig_fresh_50_us=${mig_fresh_50_us}",
+        )
+    }
+}

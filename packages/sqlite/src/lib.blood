@@ -179,24 +179,10 @@ priv fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
 
 fn apply_connection_pragmas(mut db: bsqlite.Database, enable_wal: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.set_busy_timeout(std.time.millis(DEFAULT_BUSY_TIMEOUT_MS))
-    match try db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY") {
-        .Ok(_) => ()
-        .Err(.Unsupported) => {
-            let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=DEFAULT")?
-        }
-        .Err(e) => fail e
-    }
     if enable_wal {
-        let cur = db.query("PRAGMA journal_mode")?
-        let is_wal = if !cur.rows.is_empty() {
-            let mode = row_str(cur.rows[0u64], 0u64)
-            mode == "wal" || mode == "WAL"
-        } else {
-            false
-        }
-        if !is_wal {
-            let _ = db.exec("PRAGMA journal_mode=WAL")?
-        }
+        let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL")?
+    } else {
+        let _ = db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL")?
     }
 }
 
@@ -223,26 +209,50 @@ pub fn open_memory_db() -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, s
     open_memory_db_fixed_clock(std.sys.Clock.wall().ns)?
 }
 
-/// Opens a file-backed (or `:memory:`) SQLite DB with random SipKey, WAL mode,
-/// synchronous=NORMAL, temp_store=MEMORY, foreign_keys=ON, busy_timeout=5000, and live UTC wall clock.
-pub fn open_wal_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
-    if path.trim().is_empty() {
-        fail bsqlite.Error.Usage
-    }
+priv fn is_valid_db_path(path: str) -> bool {
     let pb: [u8] = path
-    if std.bytes.rfind_byte(pb, 0u8).is_some() {
+    if pb.len == 0u64 { return false }
+    let has_non_ws = false
+    let i: u64 = 0u64
+    while i < pb.len {
+        let b = pb[i]
+        if b == 0u8 { return false }
+        if b != ' ' && b != '\t' && b != '\n' && b != '\r' { has_non_ws = true }
+        i += 1u64
+    }
+    has_non_ws
+}
+
+priv fn open_raw_rw(
+    path: str,
+    key: std.crypto.SipKey,
+    trusted: bool,
+) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    if trusted {
+        bsqlite.Database.open_rw_trusted_with_key(path, key)?
+    } else {
+        bsqlite.Database.open_rw_with_key(path, key)?
+    }
+}
+
+priv fn open_wal_db_mode(
+    path: str,
+    trusted: bool,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    if !is_valid_db_path(path) {
         fail bsqlite.Error.Usage
     }
     if path == ":memory:" {
         return open_memory_db()?
     }
     let key = random_sip_key()?
-    let db = match move try bsqlite.Database.open_rw_with_key(path, key) {
+    let db = match move try open_raw_rw(path, key, trusted) {
         .Ok(opened) => move opened
-        .Err(_) => {
+        .Err(.Io) | .Err(.NotFound) => {
             ensure_parent_dir(path)
-            bsqlite.Database.open_rw_with_key(path, key)?
+            open_raw_rw(path, key, trusted)?
         }
+        .Err(e) => fail e
     }
     let res = try apply_connection_pragmas(mut db, true)
     if res is .Err(e) {
@@ -251,6 +261,23 @@ pub fn open_wal_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Cl
     }
     sync_wall_clock(mut db)
     db
+}
+
+/// Opens a file-backed (or `:memory:`) SQLite DB with random SipKey, WAL mode,
+/// synchronous=NORMAL, foreign_keys=ON, busy_timeout=5000, and live UTC wall clock.
+pub fn open_wal_db(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    open_wal_db_mode(path, false)?
+}
+
+/// Opens a caller-vouched local file-backed (or `:memory:`) SQLite DB with random SipKey,
+/// WAL mode, synchronous=NORMAL, foreign_keys=ON, busy_timeout=5000, and live UTC wall clock.
+///
+/// Strictly for caller-vouched local application databases; NEVER use on untrusted or
+/// attacker-controlled database files. Uses `bsqlite.Database.open_rw_trusted_with_key`,
+/// skipping the full-database B-tree/freelist admission walk on open and enabling `bsqlite`
+/// trusted secondary-index paths (index-only `COUNT(*)`, DML/FK secondary-index seeks).
+pub fn open_wal_db_trusted(path: str) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    open_wal_db_mode(path, true)?
 }
 
 pub fn busy_backoff_ms(attempt: i64) -> i64 {
@@ -276,23 +303,42 @@ priv fn sleep_busy_backoff(mut stats: BusyStats, attempt: i64) needs { std.sys.C
     std.time.sleep(std.time.millis(ms))
 }
 
-/// Opens a WAL DB with exponential backoff on `bsqlite.Error.Busy`, recording telemetry.
-pub fn open_wal_db_retry(
+priv fn open_wal_db_retry_mode(
     path: str,
     max_tries: i64,
     mut stats: BusyStats,
+    trusted: bool,
 ) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
     let limit = if max_tries <= 0i64 { DEFAULT_BUSY_MAX_TRIES } else { max_tries }
     let attempt = 0i64
     while attempt + 1i64 < limit {
-        match move try open_wal_db(path) {
+        match move try open_wal_db_mode(path, trusted) {
             .Ok(db) => return move db
             .Err(.Busy) => sleep_busy_backoff(mut stats, attempt)
             .Err(e) => fail e
         }
         attempt += 1i64
     }
-    open_wal_db(path)?
+    open_wal_db_mode(path, trusted)?
+}
+
+/// Opens a WAL DB with exponential backoff on `bsqlite.Error.Busy`, recording telemetry.
+pub fn open_wal_db_retry(
+    path: str,
+    max_tries: i64,
+    mut stats: BusyStats,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    open_wal_db_retry_mode(path, max_tries, mut stats, false)?
+}
+
+/// Opens a caller-vouched local WAL DB via `open_wal_db_trusted` with exponential backoff
+/// on `bsqlite.Error.Busy`, recording telemetry. Strictly for caller-vouched local files.
+pub fn open_wal_db_trusted_retry(
+    path: str,
+    max_tries: i64,
+    mut stats: BusyStats,
+) -> bsqlite.Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error } {
+    open_wal_db_retry_mode(path, max_tries, mut stats, true)?
 }
 
 // ---------------------------------------------------------------------------
